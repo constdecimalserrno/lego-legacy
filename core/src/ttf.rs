@@ -5,8 +5,14 @@
 //! `AddFontResourceA` onto DirectDraw surface device contexts with bit-exact
 //! cross-platform determinism (Golden Rule 1 & 5).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+
+/// Cap the per-font glyph rasterization cache so pathological guest heights
+/// cannot grow host memory without bound.
+const GLYPH_CACHE_CAP: usize = 4096;
 
 /// A parsed TrueType font backed by immutable font bytes.
 #[derive(Clone, Debug)]
@@ -21,9 +27,12 @@ pub struct Font {
     num_glyphs: u16,
     num_h_metrics: u16,
     cmap: Range<usize>,
+    cmap_fmt4: Option<usize>,
+    cmap_fmt0: Option<usize>,
     hmtx: Range<usize>,
     loca: Range<usize>,
     glyf: Range<usize>,
+    glyph_cache: RefCell<HashMap<(char, i32, bool), Rc<RasterGlyph>>>,
 }
 
 /// One rasterized 1-bit coverage glyph ready to blit onto a pixel buffer.
@@ -133,6 +142,9 @@ impl Font {
             .and_then(|r| parse_family_name(&d[r]))
             .unwrap_or_default();
 
+        let cmap = cmap?;
+        let (cmap_fmt4, cmap_fmt0) = find_cmap_subtables(&d[cmap.clone()]);
+
         Some(Self {
             data: bytes,
             family,
@@ -143,10 +155,13 @@ impl Font {
             index_to_loc_format,
             num_glyphs,
             num_h_metrics,
-            cmap: cmap?,
+            cmap,
+            cmap_fmt4,
+            cmap_fmt0,
             hmtx: hmtx?,
             loca: loca?,
             glyf: glyf?,
+            glyph_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -179,42 +194,15 @@ impl Font {
     #[must_use]
     pub fn glyph_id(&self, ch: char) -> u16 {
         let cmap = &self.data[self.cmap.clone()];
-        let Some(nsub) = be_u16(cmap, 2) else {
-            return 0;
-        };
         let cp = ch as u32;
-        let mut fmt4_off = None;
-        let mut fmt0_off = None;
-        for i in 0..usize::from(nsub) {
-            let rec = 4 + i * 8;
-            let (Some(pid), Some(eid), Some(sub)) = (
-                be_u16(cmap, rec),
-                be_u16(cmap, rec + 2),
-                be_u32(cmap, rec + 4),
-            ) else {
-                break;
-            };
-            let sub = sub as usize;
-            let Some(fmt) = be_u16(cmap, sub) else {
-                continue;
-            };
-            if fmt == 4 && (pid == 3 && (eid == 1 || eid == 10) || pid == 0) {
-                fmt4_off = Some(sub);
-                if pid == 3 && eid == 1 {
-                    break;
-                }
-            } else if fmt == 0 && fmt0_off.is_none() {
-                fmt0_off = Some(sub);
-            }
-        }
-        if let Some(sub) = fmt4_off {
+        if let Some(sub) = self.cmap_fmt4 {
             if cp <= 0xffff {
                 if let Some(gid) = lookup_cmap_format4(cmap, sub, cp as u16) {
                     return gid;
                 }
             }
         }
-        if let Some(sub) = fmt0_off {
+        if let Some(sub) = self.cmap_fmt0 {
             if cp < 256 {
                 if let Some(&gid) = cmap.get(sub + 6 + cp as usize) {
                     return u16::from(gid);
@@ -368,6 +356,29 @@ impl Font {
     /// `x_off`/`y_off` are relative to the baseline origin `(pen_x, baseline_y)`.
     #[must_use]
     pub fn rasterize(&self, ch: char, lf_height: i32, bold: bool) -> RasterGlyph {
+        (*self.rasterize_cached(ch, lf_height, bold)).clone()
+    }
+
+    /// Cached shared handle to [`Self::rasterize`] for repeated GDI text draws.
+    ///
+    /// Purely derived from immutable font bytes, so cached results are bit-for-bit
+    /// identical to uncached rasterization and never enter `LLSNAP v2`.
+    #[must_use]
+    pub fn rasterize_cached(&self, ch: char, lf_height: i32, bold: bool) -> Rc<RasterGlyph> {
+        let key = (ch, lf_height, bold);
+        if let Some(hit) = self.glyph_cache.borrow().get(&key) {
+            return Rc::clone(hit);
+        }
+        let glyph = Rc::new(self.rasterize_uncached(ch, lf_height, bold));
+        let mut cache = self.glyph_cache.borrow_mut();
+        if cache.len() >= GLYPH_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Rc::clone(&glyph));
+        glyph
+    }
+
+    fn rasterize_uncached(&self, ch: char, lf_height: i32, bold: bool) -> RasterGlyph {
         let gid = self.glyph_id(ch);
         let advance = self.advance_px(ch, lf_height) + i32::from(bold);
         let empty = || RasterGlyph {
@@ -533,6 +544,37 @@ impl Font {
             mask,
         }
     }
+}
+
+fn find_cmap_subtables(cmap: &[u8]) -> (Option<usize>, Option<usize>) {
+    let Some(nsub) = be_u16(cmap, 2) else {
+        return (None, None);
+    };
+    let mut fmt4_off = None;
+    let mut fmt0_off = None;
+    for i in 0..usize::from(nsub) {
+        let rec = 4 + i * 8;
+        let (Some(pid), Some(eid), Some(sub)) = (
+            be_u16(cmap, rec),
+            be_u16(cmap, rec + 2),
+            be_u32(cmap, rec + 4),
+        ) else {
+            break;
+        };
+        let sub = sub as usize;
+        let Some(fmt) = be_u16(cmap, sub) else {
+            continue;
+        };
+        if fmt == 4 && (pid == 3 && (eid == 1 || eid == 10) || pid == 0) {
+            fmt4_off = Some(sub);
+            if pid == 3 && eid == 1 {
+                break;
+            }
+        } else if fmt == 0 && fmt0_off.is_none() {
+            fmt0_off = Some(sub);
+        }
+    }
+    (fmt4_off, fmt0_off)
 }
 
 fn parse_family_name(name: &[u8]) -> Option<String> {
@@ -921,5 +963,11 @@ pub(crate) mod tests {
         let _ = font.rasterize('A', i32::MIN, true);
         let _ = font.rasterize(' ', i32::MAX, true);
         assert_eq!(fallback_scale(i32::MIN), 6);
+
+        // Cached rasterization matches uncached bit-exact and reuses the same Rc.
+        let first = font.rasterize_cached('A', -18, true);
+        let second = font.rasterize_cached('A', -18, true);
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(*first, font.rasterize_uncached('A', -18, true));
     }
 }

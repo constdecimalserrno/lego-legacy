@@ -783,10 +783,14 @@ impl TextFace {
         let mut pen_x = start_x;
         let baseline_y = top_y.saturating_add(self.ascent);
         for ch in text.chars() {
-            let glyph = if let Some(ref f) = self.font {
-                f.rasterize(ch, self.lf_height, self.bold)
+            let cached;
+            let fallback;
+            let glyph: &ttf::RasterGlyph = if let Some(ref f) = self.font {
+                cached = f.rasterize_cached(ch, self.lf_height, self.bold);
+                &cached
             } else {
-                ttf::fallback_glyph(ch, self.lf_height)
+                fallback = ttf::fallback_glyph(ch, self.lf_height);
+                &fallback
             };
             for gy in 0..glyph.height {
                 let py = baseline_y.saturating_add(glyph.y_off).saturating_add(gy);

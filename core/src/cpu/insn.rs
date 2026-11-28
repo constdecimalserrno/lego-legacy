@@ -535,6 +535,20 @@ pub enum FastOp {
     ShlRegImmNf = 143,
     ShrRegImmNf = 144,
     SarRegImmNf = 145,
+
+    // Specialized `[base + disp]` / `[disp]` 16-bit moves (`index == NO_REG && scale == 0`, #398).
+    Mov16RegMemBase = 146,
+    Mov16MemRegBase = 147,
+
+    // Promoted flat32 double-shift, 32-bit mem-reg exchange, and 16/32-bit string ops (#398).
+    /// `shrd`/`shld r32, r32, imm8` (`aux`: 0=SHRD, 1=SHLD; `imm`: count `1..=31`).
+    Dshift32RegImm = 148,
+    /// `xchg [m32], r32` (`src` = register operand; zero flag writes).
+    Xchg32MemReg = 149,
+    /// Flat32 `addr32` `stosw`/`rep stosw`/`stosd`/`rep stosd` (`aux`: bit 0 = `rep`, bit 1 = `is_32bit`).
+    Stos = 150,
+    /// Flat32 `addr32` non-`FS` `movsw`/`rep movsw`/`movsd`/`rep movsd` (`aux`: bit 0 = `rep`, bit 1 = `is_32bit`).
+    Movs = 151,
 }
 
 impl FastOp {

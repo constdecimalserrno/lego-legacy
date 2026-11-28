@@ -131,7 +131,8 @@ pub(crate) struct FastCtx {
     pub l1_cache: *mut L1Slot,
     pub outside_danger_len: u64,
     pub outside_danger_start: u32,
-    pub _pad: u32,
+    /// Guest Direction Flag (`0` = forward, `1` = backward; invariant inside `run_fast_block`).
+    pub df: u32,
     pub fpu: *mut super::x87::X87,
     /// Conservative `[code_min.saturating_sub(7), code_max)` range covering
     /// every 1..=8-byte store that could overlap a marked code page (#283).
@@ -481,7 +482,7 @@ impl Interp {
             l1_cache: self.l1.as_mut_ptr(),
             outside_danger_len,
             outside_danger_start,
-            _pad: 0,
+            df: 0,
             fpu: &raw mut cpu.fpu,
             code_bbox_start: 0,
             code_bbox_len: 0,
@@ -518,6 +519,7 @@ impl Interp {
             ctx.l1_cache = self.l1.as_mut_ptr();
             ctx.eip = cpu.eip;
             ctx.flags = native::pack_flags(&cpu.flags);
+            ctx.df = u32::from(cpu.flags.df);
             ctx.fs_base = cpu.seg_base[FS];
             ctx.remaining = count - retired;
             ctx.retired = 0;
@@ -679,6 +681,7 @@ fn overwrites_all_flags_unconditionally(op: FastOp) -> bool {
             | FastOp::Alu16RegImm
             | FastOp::Neg32Reg
             | FastOp::Neg8Reg
+            | FastOp::Dshift32RegImm
     )
 }
 
@@ -884,6 +887,7 @@ mod tests {
             assert_eq!(offset_of!(FastCtx, l1_cache), 144);
             assert_eq!(offset_of!(FastCtx, outside_danger_len), 152);
             assert_eq!(offset_of!(FastCtx, outside_danger_start), 160);
+            assert_eq!(offset_of!(FastCtx, df), 164);
             assert_eq!(offset_of!(FastCtx, fpu), 168);
             assert_eq!(offset_of!(FastCtx, code_bbox_start), 176);
             assert_eq!(offset_of!(FastCtx, code_bbox_len), 180);
@@ -2625,7 +2629,7 @@ mod tests {
                     l1_cache: interp.l1.as_mut_ptr(),
                     outside_danger_len: 0,
                     outside_danger_start: 0,
-                    _pad: 0,
+                    df: 0,
                     fpu: &raw mut cpu.fpu,
                     code_bbox_start,
                     code_bbox_len,
@@ -3311,7 +3315,7 @@ mod tests {
                 l1_cache: interp.l1.as_mut_ptr(),
                 outside_danger_len: 0,
                 outside_danger_start: 0,
-                _pad: 0,
+                df: 0,
                 fpu: &raw mut cpu.fpu,
                 code_bbox_start,
                 code_bbox_len,
@@ -3476,7 +3480,7 @@ mod tests {
             l1_cache: interp.l1.as_mut_ptr(),
             outside_danger_len: 0,
             outside_danger_start: 0,
-            _pad: 0,
+            df: 0,
             fpu: &raw mut cpu.fpu,
             code_bbox_start,
             code_bbox_len,
@@ -3582,7 +3586,7 @@ mod tests {
                     l1_cache: interp.l1.as_mut_ptr(),
                     outside_danger_len: 0,
                     outside_danger_start: 0,
-                    _pad: 0,
+                    df: 0,
                     fpu: &raw mut cpu.fpu,
                     code_bbox_start,
                     code_bbox_len,
@@ -3805,7 +3809,7 @@ mod tests {
             l1_cache: interp.l1.as_mut_ptr(),
             outside_danger_len: 0,
             outside_danger_start: 0,
-            _pad: 0,
+            df: 0,
             fpu: &raw mut cpu.fpu,
             code_bbox_start,
             code_bbox_len,
@@ -3899,6 +3903,434 @@ mod tests {
                 cpu.r[EBX] = 0x8000_000f;
                 cpu.r[ECX] = 0; // count == 0 for rol_count_0
                 assert_native_matches_rust(label, prog, cpu, &[], &[], 20, 0..0, DOS_MEMORY);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn promoted_dshift_xchg_mov16base_stos_movs_match_rust_oracle_and_stay_in_fast_loop() {
+        use crate::cpu::EDI;
+
+        let code_at = 0x0018_0000u32;
+        let data = 0x0019_0000u32;
+
+        // Helper: verify a straight-line sequence executes completely inside
+        // `run_fast_block` (`STATUS_DONE`, zero fallback) by terminating the run
+        // with `jmp +0` (`0xeb 0x00`).
+        let assert_no_fallback = |label: &str,
+                                  prog: &[u8],
+                                  init_cpu: Cpu,
+                                  init_mem: &[(u32, &[u8])],
+                                  expected_retired: u64| {
+            let mut host = Headless::new();
+            let mut arena = Arena::new(&mut host, 0x0020_0000).unwrap();
+            let mut with_jmp = prog.to_vec();
+            with_jmp.extend_from_slice(&[0xeb, 0x00]); // jmp +0 ends the run cleanly
+            arena.write(code_at, &with_jmp).unwrap();
+            for &(addr, bytes) in init_mem {
+                arena.write(addr, bytes).unwrap();
+            }
+            let mut interp = Interp::new(Mode::FLAT);
+            let _ = interp.run_at(code_at, &mut arena).unwrap();
+            let (arena_base, arena_floor, arena_len, code_bitmap) = arena.raw_parts_mut();
+            let (code_bbox_start, code_bbox_len) = encode_code_bbox(&arena).unwrap();
+            let mut cpu = init_cpu;
+            let mut fast_regs = [0u32; 9];
+            fast_regs[..8].copy_from_slice(&cpu.r);
+            let mut ctx = FastCtx {
+                regs: fast_regs.as_mut_ptr(),
+                arena_base,
+                code_bitmap,
+                arena_limit4: (arena_len - arena_floor as usize - 4) as u64,
+                remaining: expected_retired + 1,
+                retired: 0,
+                fast_insns: interp.fast_insns.as_mut_ptr(),
+                runs: interp.runs.as_ptr(),
+                directory: interp.directory.as_ptr(),
+                region_ptrs: interp.region_ptrs.as_ptr(),
+                page_ptrs: interp.page_ptrs.as_ptr(),
+                fault_pc: core::ptr::null(),
+                run_first_pc: core::ptr::null(),
+                eip: code_at,
+                flags: native::pack_flags(&cpu.flags),
+                fs_base: cpu.seg_base[FS],
+                arena_floor,
+                outside_start: 0,
+                outside_end: 0,
+                outside_len: 0,
+                run_start_eip: 0,
+                run_bytes: 0,
+                run_len: 0,
+                l1_cache: interp.l1.as_mut_ptr(),
+                outside_danger_len: 0,
+                outside_danger_start: 0,
+                df: u32::from(cpu.flags.df),
+                fpu: &raw mut cpu.fpu,
+                code_bbox_start,
+                code_bbox_len,
+            };
+            let status = unsafe { native::run_fast_block(&mut ctx) };
+            assert_eq!(
+                status, STATUS_DONE,
+                "{label}: expected STATUS_DONE without fallback, got {status}"
+            );
+            assert_eq!(
+                ctx.retired,
+                expected_retired + 1,
+                "{label}: retired mismatch"
+            );
+            assert_eq!(fast_regs[ZERO_REG], 0);
+        };
+
+        // 1. Dshift32RegImm: shrd (0f ac) and shld (0f a4) across counts 0..=32,
+        //    sign transitions, dst == src, and incoming flags.
+        for &(opcode, name) in &[(0xac_u8, "shrd"), (0xa4_u8, "shld")] {
+            for count in [0u8, 1, 2, 7, 15, 16, 30, 31, 32] {
+                for &(eax, ebx) in &[
+                    (0x0000_0000u32, 0x0000_0000u32),
+                    (0x8000_0001, 0x0000_0000),
+                    (0x7fff_fffe, 0xffff_ffff),
+                    (0xdead_beef, 0x1357_9bdf),
+                    (0x0000_0001, 0x8000_0000),
+                ] {
+                    // shrd/shld eax, ebx, count; hlt
+                    let prog = [0x0f, opcode, 0xd8, count, 0xf4];
+                    let mut cpu = Cpu {
+                        eip: code_at,
+                        flags: Flags::from_eflags(0x0002 | CF | PF | AF | ZF | SF | OF),
+                        ..Cpu::default()
+                    };
+                    cpu.r[EAX] = eax;
+                    cpu.r[EBX] = ebx;
+                    assert_native_matches_rust(
+                        &format!("{name}_c{count}_{eax:#x}_{ebx:#x}"),
+                        &prog,
+                        cpu,
+                        &[],
+                        &[],
+                        10,
+                        0..0,
+                        DOS_MEMORY,
+                    );
+                    if count == 1 || count == 16 || count == 31 {
+                        assert_no_fallback(
+                            &format!("{name}_c{count}_nofb"),
+                            &prog[..4],
+                            cpu,
+                            &[],
+                            1,
+                        );
+                    }
+                    // dst == src (eax, eax)
+                    let same = [0x0f, opcode, 0xc0, count, 0xf4];
+                    let mut cpu_same = Cpu {
+                        eip: code_at,
+                        flags: Flags::from_eflags(0x0002 | AF | CF | OF),
+                        ..Cpu::default()
+                    };
+                    cpu_same.r[EAX] = eax;
+                    assert_native_matches_rust(
+                        &format!("{name}_same_c{count}_{eax:#x}"),
+                        &same,
+                        cpu_same,
+                        &[],
+                        &[],
+                        10,
+                        0..0,
+                        DOS_MEMORY,
+                    );
+                }
+            }
+        }
+
+        // 2. Mov16RegMemBase & Mov16MemRegBase (66 8b / 66 89 with [base + disp] and [disp32])
+        //    plus unaligned offsets, cold code_bbox (`833:`), page straddle, and code-page fallback.
+        {
+            // mov ax, [esi + 2]; mov [edi + 4], ax; hlt
+            let prog = [0x66, 0x8b, 0x46, 0x02, 0x66, 0x89, 0x47, 0x04, 0xf4];
+            let mut cpu = Cpu {
+                eip: code_at,
+                ..Cpu::default()
+            };
+            cpu.r[EAX] = 0x1234_0000;
+            cpu.r[ESI] = data + 1; // odd address
+            cpu.r[EDI] = data + 0x21; // odd address
+            let init = [0x11u8, 0x22, 0x33, 0xab, 0xcd, 0x55];
+            assert_no_fallback("mov16_base_nofb", &prog[..8], cpu, &[(data, &init)], 2);
+            assert_native_matches_rust(
+                "mov16_base_parity",
+                &prog,
+                cpu,
+                &[(data, &init)],
+                &[(data, 0x40)],
+                10,
+                0..0,
+                DOS_MEMORY,
+            );
+
+            // [disp32] (`base == NO_REG`) + code_bbox hit (`833:` code page & page-straddle 0xfff).
+            let disp_bytes = (data + 8).to_le_bytes();
+            let disp_prog = [
+                0x66,
+                0x8b,
+                0x05,
+                disp_bytes[0],
+                disp_bytes[1],
+                disp_bytes[2],
+                disp_bytes[3], // mov ax, [data + 8]
+                0x66,
+                0x89,
+                0x07, // mov [edi], ax
+                0xf4,
+            ];
+            for &(label, target) in &[
+                ("mov16_disp32_code_page", code_at + 0x100),
+                ("mov16_disp32_page_straddle", code_at + 0x0fff),
+            ] {
+                let mut smc_cpu = Cpu {
+                    eip: code_at,
+                    ..Cpu::default()
+                };
+                smc_cpu.r[EDI] = target;
+                assert_native_matches_rust(
+                    label,
+                    &disp_prog,
+                    smc_cpu,
+                    &[(data + 8, &[0x34, 0x12])],
+                    &[(code_at + 0x100, 4), (code_at + 0x0ffe, 4)],
+                    10,
+                    0..0,
+                    DOS_MEMORY,
+                );
+            }
+        }
+
+        // 3. Xchg32MemReg (87 46 04 = xchg [esi + 4], eax) + all flags preserved + cold `834:` code_bbox.
+        {
+            let prog = [0x87, 0x46, 0x04, 0xf4];
+            let mut cpu = Cpu {
+                eip: code_at,
+                flags: Flags::from_eflags(0x0002 | CF | PF | AF | ZF | SF | OF),
+                ..Cpu::default()
+            };
+            cpu.r[EAX] = 0xfeed_face;
+            cpu.r[ESI] = data;
+            let init = 0x0102_0304u32.to_le_bytes();
+            assert_no_fallback(
+                "xchg32_mem_reg_nofb",
+                &prog[..3],
+                cpu,
+                &[(data + 4, &init)],
+                1,
+            );
+            assert_native_matches_rust(
+                "xchg32_mem_reg_parity",
+                &prog,
+                cpu,
+                &[(data + 4, &init)],
+                &[(data, 16)],
+                10,
+                0..0,
+                DOS_MEMORY,
+            );
+
+            for &(label, esi) in &[
+                ("xchg32_code_page", code_at + 0x100),
+                ("xchg32_page_straddle", code_at + 0x0ffa),
+            ] {
+                let mut smc_cpu = Cpu {
+                    eip: code_at,
+                    ..Cpu::default()
+                };
+                smc_cpu.r[EAX] = 0x9090_9090;
+                smc_cpu.r[ESI] = esi;
+                assert_native_matches_rust(
+                    label,
+                    &prog,
+                    smc_cpu,
+                    &[],
+                    &[(esi + 4, 8)],
+                    10,
+                    0..0,
+                    DOS_MEMORY,
+                );
+            }
+        }
+
+        // 4. Stos (stosw, rep stosw, stosd, rep stosd): ecx = 0, 1, 2, 7, 256 (fast loop),
+        //    ecx = 257 (fallback), df = 1 (fallback), code_bbox overlap (fallback),
+        //    and out-of-bounds fault (zero pre-mutation).
+        for &(label, prog, is_rep) in &[
+            ("stosw", &[0x66u8, 0xab, 0xf4][..], false),
+            ("rep_stosw", &[0xf3u8, 0x66, 0xab, 0xf4][..], true),
+            ("stosd", &[0xabu8, 0xf4][..], false),
+            ("rep_stosd", &[0xf3u8, 0xab, 0xf4][..], true),
+        ] {
+            let counts: &[u32] = if is_rep {
+                &[0, 1, 2, 7, 256, 257]
+            } else {
+                &[5]
+            };
+            for &ecx in counts {
+                for &df in &[false, true] {
+                    let mut cpu = Cpu {
+                        eip: code_at,
+                        flags: Flags::from_eflags(0x0002 | CF | ZF | if df { DF } else { 0 }),
+                        ..Cpu::default()
+                    };
+                    cpu.r[EAX] = 0x1234_abcd;
+                    cpu.r[ECX] = ecx;
+                    cpu.r[EDI] = data + 0x800;
+                    if !df && (!is_rep || ecx <= 256) {
+                        assert_no_fallback(
+                            &format!("{label}_ecx{ecx}_nofb"),
+                            &prog[..prog.len() - 1],
+                            cpu,
+                            &[],
+                            1,
+                        );
+                    }
+                    assert_native_matches_rust(
+                        &format!("{label}_ecx{ecx}_df{}", u8::from(df)),
+                        prog,
+                        cpu,
+                        &[],
+                        &[(data + 0x400, 0x1000)],
+                        10,
+                        0..0,
+                        DOS_MEMORY,
+                    );
+                }
+            }
+            // Out-of-bounds fault at arena floor edge must bail without mutating EDI/ECX.
+            let mut fault_cpu = Cpu {
+                eip: code_at,
+                ..Cpu::default()
+            };
+            fault_cpu.r[EAX] = 0x55aa_1122;
+            fault_cpu.r[ECX] = 4;
+            fault_cpu.r[EDI] = DOS_MEMORY - 2;
+            assert_native_matches_rust(
+                &format!("{label}_floor_fault"),
+                prog,
+                fault_cpu,
+                &[],
+                &[],
+                10,
+                0..0,
+                DOS_MEMORY,
+            );
+            // Code-page write overlap must bail cleanly and match rust oracle.
+            let mut smc_cpu = Cpu {
+                eip: code_at,
+                ..Cpu::default()
+            };
+            smc_cpu.r[EAX] = 0x9090_9090;
+            smc_cpu.r[ECX] = 2;
+            smc_cpu.r[EDI] = code_at + 0x100;
+            assert_native_matches_rust(
+                &format!("{label}_code_overlap"),
+                prog,
+                smc_cpu,
+                &[],
+                &[(code_at + 0x100, 16)],
+                10,
+                0..0,
+                DOS_MEMORY,
+            );
+        }
+
+        // 5. Movs (movsw, rep movsw, movsd, rep movsd): disjoint, forward overlap
+        //    (esi < edi < esi + total), backward overlap, self-copy, ecx=0/1/7/256/257,
+        //    df=1, FS-override fallback, and arena bounds fault.
+        let mut seed = vec![0u8; 0x1000];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xff) as u8;
+        }
+        for &(label, prog, is_rep) in &[
+            ("movsw", &[0x66u8, 0xa5, 0xf4][..], false),
+            ("rep_movsw", &[0xf3u8, 0x66, 0xa5, 0xf4][..], true),
+            ("movsd", &[0xa5u8, 0xf4][..], false),
+            ("rep_movsd", &[0xf3u8, 0xa5, 0xf4][..], true),
+            ("fs_rep_movsd", &[0x64u8, 0xf3, 0xa5, 0xf4][..], true),
+        ] {
+            let is_fs = label.starts_with("fs_");
+            let configs: &[(u32, u32, u32, bool)] = if is_rep {
+                &[
+                    (0, data + 0x100, data + 0x800, false),
+                    (1, data + 0x100, data + 0x800, false),
+                    (7, data + 0x101, data + 0x803, false),
+                    (256, data + 0x100, data + 0x800, false),
+                    (257, data + 0x100, data + 0x800, false),
+                    (12, data + 0x200, data + 0x204, false), // forward overlap!
+                    (12, data + 0x204, data + 0x200, false), // backward overlap!
+                    (8, data + 0x200, data + 0x200, false),  // identical src/dst
+                    (8, data + 0x300, data + 0x900, true),   // DF = 1
+                ]
+            } else {
+                &[
+                    (3, data + 0x101, data + 0x803, false),
+                    (3, data + 0x300, data + 0x900, true),
+                ]
+            };
+            for &(ecx, esi, edi, df) in configs {
+                let mut cpu = Cpu {
+                    eip: code_at,
+                    flags: Flags::from_eflags(0x0002 | SF | PF | if df { DF } else { 0 }),
+                    ..Cpu::default()
+                };
+                cpu.r[ECX] = ecx;
+                cpu.r[ESI] = esi;
+                cpu.r[EDI] = edi;
+                if is_fs {
+                    cpu.seg_base[FS] = 0x40;
+                }
+                if !is_fs && !df && (!is_rep || ecx <= 256) {
+                    assert_no_fallback(
+                        &format!("{label}_ecx{ecx}_nofb"),
+                        &prog[..prog.len() - 1],
+                        cpu,
+                        &[(data, &seed)],
+                        1,
+                    );
+                }
+                assert_native_matches_rust(
+                    &format!("{label}_ecx{ecx}_{esi:#x}_{edi:#x}_df{}", u8::from(df)),
+                    prog,
+                    cpu,
+                    &[(data, &seed)],
+                    &[(data, 0x1000)],
+                    10,
+                    0..0,
+                    DOS_MEMORY,
+                );
+            }
+            if !is_fs {
+                // Code-page overlap and ESI/EDI arena floor faults must bail pre-mutation.
+                for &(fault_label, esi, edi) in &[
+                    ("code_overlap", data + 0x100, code_at + 0x100),
+                    ("esi_floor_fault", DOS_MEMORY - 2, data + 0x800),
+                    ("edi_floor_fault", data + 0x100, DOS_MEMORY - 2),
+                ] {
+                    let mut edge_cpu = Cpu {
+                        eip: code_at,
+                        ..Cpu::default()
+                    };
+                    edge_cpu.r[ECX] = 4;
+                    edge_cpu.r[ESI] = esi;
+                    edge_cpu.r[EDI] = edi;
+                    assert_native_matches_rust(
+                        &format!("{label}_{fault_label}"),
+                        prog,
+                        edge_cpu,
+                        &[(data, &seed)],
+                        &[(code_at + 0x100, 16), (data + 0x800, 16)],
+                        10,
+                        0..0,
+                        DOS_MEMORY,
+                    );
+                }
             }
         }
     }
