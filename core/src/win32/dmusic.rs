@@ -304,9 +304,21 @@ impl DirectMusic {
 
     fn step_sequencer(&mut self, now_nanos: u64) {
         for _ in 0..256 {
-            let Some(cur) = self.playing.clone() else {
+            let Some(cur_ref) = self.playing.as_ref() else {
                 break;
             };
+            if !self.segments.contains_key(&cur_ref.seg_id) {
+                self.playing = None;
+                break;
+            }
+            let elapsed_ns = now_nanos.saturating_sub(cur_ref.anchor_nanos);
+            let cur_tick = cur_ref.anchor_tick.saturating_add(
+                nanos_to_ticks(elapsed_ns, cur_ref.millibpm).min(u64::from(u32::MAX)) as u32,
+            );
+            if cur_ref.next_measure_tick > cur_tick && cur_ref.next_beat_tick > cur_tick {
+                break;
+            }
+            let cur = cur_ref.clone();
             let Some(seg) = self.segments.get(&cur.seg_id).cloned() else {
                 self.playing = None;
                 break;
@@ -318,11 +330,6 @@ impl DirectMusic {
             let measure_ticks = (time_sig.measure_ticks() as u32).max(beat_ticks);
             let beats_per_measure = u32::from(time_sig.beats_per_measure.max(1));
             let seg_len = seg.length.max(measure_ticks);
-
-            let elapsed_ns = now_nanos.saturating_sub(cur.anchor_nanos);
-            let cur_tick = cur.anchor_tick.saturating_add(
-                nanos_to_ticks(elapsed_ns, cur.millibpm).min(u64::from(u32::MAX)) as u32,
-            );
 
             // Process measure boundary (segment switch / loop / end / measure expansion)
             // before emitting a beat at or past the same tick so old-segment beats

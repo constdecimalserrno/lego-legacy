@@ -250,10 +250,11 @@ fn encode_mem(m: MemRef) -> Option<(u8, u8, u8, i32)> {
 
 /// Compile one decoded [`Insn`] into a compact 16-byte flat32 [`FastInsn`].
 ///
-/// Real-mode execution (`mode.real`), `rep`-prefixed instructions, non-32-bit
+/// Real-mode execution (`mode.real`), non-promoted `rep` string instructions
+/// (outside flat32 `addr32` 16/32-bit `stos` and non-`FS` `movs`), non-32-bit
 /// widths (other than `nop`, `movzx`/`movsx` into 32-bit, and `x87`), and
 /// `addr16`/`base_shift` operands spill into `slow_insns` and dispatch through
-/// [`execute`], keeping 80386 conformance exact (#253).
+/// [`execute`], keeping 80386 conformance exact (#253, #398).
 #[must_use]
 pub fn compile_fast(insn: &Insn, mode: Mode, slow_insns: &mut Vec<Insn>) -> FastInsn {
     let mut make_slow = || {
@@ -262,7 +263,7 @@ pub fn compile_fast(insn: &Insn, mode: Mode, slow_insns: &mut Vec<Insn>) -> Fast
         FastInsn::slow(insn.len, idx)
     };
 
-    if mode.real || insn.rep.is_some() {
+    if mode.real {
         return make_slow();
     }
 
@@ -278,6 +279,26 @@ pub fn compile_fast(insn: &Insn, mode: Mode, slow_insns: &mut Vec<Insn>) -> Fast
         disp: 0,
         imm: 0,
     };
+
+    if let Kind::String(which @ (StringOp::Stos | StringOp::Movs)) = insn.kind {
+        if insn.addr32 && matches!(insn.width, Width::B16 | Width::B32) {
+            let fs_src = matches!(insn.src, Some(Op::Mem(m)) if m.seg == Seg::Fs);
+            if !fs_src {
+                let aux = u8::from(insn.rep.is_some()) | (u8::from(insn.width == Width::B32) << 1);
+                let op = if which == StringOp::Stos {
+                    FastOp::Stos
+                } else {
+                    FastOp::Movs
+                };
+                return FastInsn { aux, ..plain(op) };
+            }
+        }
+        return make_slow();
+    }
+
+    if insn.rep.is_some() {
+        return make_slow();
+    }
 
     let mem_insn = |op: FastOp, (base, index, scale, disp): (u8, u8, u8, i32)| FastInsn {
         op,
@@ -524,17 +545,31 @@ pub fn compile_fast(insn: &Insn, mode: Mode, slow_insns: &mut Vec<Insn>) -> Fast
                 ..plain(FastOp::Mov16RegImm)
             },
             (Kind::Mov, Some(Op::Reg(d)), Some(Op::Mem(m))) => match encode_mem(m) {
-                Some(enc) => FastInsn {
-                    dst: d,
-                    ..mem_insn(FastOp::Mov16RegMem, enc)
-                },
+                Some(enc) => {
+                    let op = if enc.1 == NO_REG && enc.2 == 0 {
+                        FastOp::Mov16RegMemBase
+                    } else {
+                        FastOp::Mov16RegMem
+                    };
+                    FastInsn {
+                        dst: d,
+                        ..mem_insn(op, enc)
+                    }
+                }
                 None => make_slow(),
             },
             (Kind::Mov, Some(Op::Mem(m)), Some(Op::Reg(s))) => match encode_mem(m) {
-                Some(enc) => FastInsn {
-                    src: s,
-                    ..mem_insn(FastOp::Mov16MemReg, enc)
-                },
+                Some(enc) => {
+                    let op = if enc.1 == NO_REG && enc.2 == 0 {
+                        FastOp::Mov16MemRegBase
+                    } else {
+                        FastOp::Mov16MemReg
+                    };
+                    FastInsn {
+                        src: s,
+                        ..mem_insn(op, enc)
+                    }
+                }
                 None => make_slow(),
             },
             (Kind::Mov, Some(Op::Mem(m)), Some(Op::Imm(imm))) => match encode_mem(m) {
@@ -1089,6 +1124,30 @@ pub fn compile_fast(insn: &Insn, mode: Mode, slow_insns: &mut Vec<Insn>) -> Fast
             src: s,
             ..plain(FastOp::Xchg32RegReg)
         },
+        (Kind::Xchg, Some(Op::Mem(m)), Some(Op::Reg(s))) => match encode_mem(m) {
+            Some(enc) => FastInsn {
+                src: s,
+                ..mem_insn(FastOp::Xchg32MemReg, enc)
+            },
+            None => make_slow(),
+        },
+        (Kind::Dshift { left }, Some(Op::Reg(d)), Some(Op::Reg(s))) => match insn.third {
+            Some(Op::Imm(c)) => {
+                let count = c & 31;
+                if count == 0 {
+                    plain(FastOp::Nop)
+                } else {
+                    FastInsn {
+                        dst: d,
+                        src: s,
+                        aux: u8::from(left),
+                        imm: count,
+                        ..plain(FastOp::Dshift32RegImm)
+                    }
+                }
+            }
+            _ => make_slow(),
+        },
         (Kind::Mul | Kind::Imul, None, Some(src)) => {
             let signed = u8::from(insn.kind == Kind::Imul);
             match src {
@@ -1637,13 +1696,13 @@ pub fn execute_straight(
             write_reg(cpu, insn.dst & 7, Width::B16, insn.imm);
             Ok(())
         }
-        FastOp::Mov16RegMem => {
+        FastOp::Mov16RegMem | FastOp::Mov16RegMemBase => {
             let ea = effective_flat32(cpu, insn);
             let v = u32::from(mem.read_u16(ea).map_err(Stop::Fault)?);
             write_reg(cpu, insn.dst & 7, Width::B16, v);
             Ok(())
         }
-        FastOp::Mov16MemReg => {
+        FastOp::Mov16MemReg | FastOp::Mov16MemRegBase => {
             let ea = effective_flat32(cpu, insn);
             let v = read_reg(cpu, insn.src & 7, Width::B16) as u16;
             mem.write_u16(ea, v).map_err(Stop::Fault)
@@ -1885,7 +1944,11 @@ pub fn execute_straight(
         | FastOp::Div32Reg
         | FastOp::Div32Mem
         | FastOp::Cmovcc32Reg
-        | FastOp::Cmovcc32Mem => execute_straight_promoted(insn, cpu, mem),
+        | FastOp::Cmovcc32Mem
+        | FastOp::Dshift32RegImm
+        | FastOp::Xchg32MemReg
+        | FastOp::Stos
+        | FastOp::Movs => execute_straight_promoted(insn, cpu, mem),
         FastOp::JmpRel
         | FastOp::JccRel
         | FastOp::CallRel
@@ -2215,6 +2278,60 @@ fn execute_straight_promoted(insn: &FastInsn, cpu: &mut Cpu, mem: &mut Arena) ->
                 cpu.r[(insn.dst & 7) as usize] = v;
             }
             Ok(())
+        }
+        FastOp::Dshift32RegImm => {
+            let d = (insn.dst & 7) as usize;
+            let a = cpu.r[d];
+            let src = cpu.r[(insn.src & 7) as usize];
+            let count = insn.imm & 31;
+            let (r, cf) = if insn.aux != 0 {
+                (
+                    (a << count) | (src >> (32 - count)),
+                    (a >> (32 - count)) & 1 != 0,
+                )
+            } else {
+                (
+                    (a >> count) | (src << (32 - count)),
+                    (a >> (count - 1)) & 1 != 0,
+                )
+            };
+            let before_sign = (a as i32) < 0;
+            cpu.flags.logic_keep_carry32(r);
+            cpu.flags.cf = cf;
+            cpu.flags.of = count == 1 && before_sign != ((r as i32) < 0);
+            cpu.r[d] = r;
+            Ok(())
+        }
+        FastOp::Xchg32MemReg => {
+            let ea = effective_flat32(cpu, insn);
+            let mem_val = read32(mem, ea)?;
+            let s = (insn.src & 7) as usize;
+            let reg_val = cpu.r[s];
+            write32(mem, ea, reg_val)?;
+            cpu.r[s] = mem_val;
+            Ok(())
+        }
+        FastOp::Stos | FastOp::Movs => {
+            let which = if insn.op == FastOp::Stos {
+                StringOp::Stos
+            } else {
+                StringOp::Movs
+            };
+            let synth = Insn {
+                kind: Kind::String(which),
+                width: if insn.aux & 2 != 0 {
+                    Width::B32
+                } else {
+                    Width::B16
+                },
+                addr32: true,
+                dst: None,
+                src: None,
+                third: None,
+                rep: (insn.aux & 1 != 0).then_some(Rep::WhileEqual),
+                len: insn.len,
+            };
+            string_op(cpu, mem, &synth, which, Mode::FLAT)
         }
         _ => unreachable!(),
     }

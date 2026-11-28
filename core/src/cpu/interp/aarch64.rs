@@ -5132,6 +5132,242 @@ pub(crate) unsafe extern "C" fn run_fast_block(ctx: *mut FastCtx) -> u32 {
         "br x1",
 
         // =====================================================================
+        // Ops 146..147: Specialized [base + disp] / [disp] Mov16RegMemBase & Mov16MemRegBase (#398)
+        // =====================================================================
+        "746:", // Mov16RegMemBase (index == NO_REG, scale == 0)
+        "ldrb w1, [x25, #4]",
+        "ldr w4, [x25, #8]",
+        "ldr w1, [x19, x1, lsl #2]",
+        "add w4, w4, w1",
+        "sub w0, w4, w22",
+        "add x1, x23, #2",
+        "cmp x0, x1",
+        "b.hi 954f",
+        "ldrh w2, [x20, x4]",
+        "ldrb w0, [x25, #2]",
+        "add x0, x19, x0, lsl #2",
+        "strh w2, [x0]",
+        "ldrb w0, [x25, #16]!",
+        "ldrsw x1, [x24, x0, lsl #2]",
+        "add x1, x24, x1",
+        "br x1",
+
+        "747:", // Mov16MemRegBase (index == NO_REG, scale == 0)
+        "ldrb w1, [x25, #4]",
+        "ldr w4, [x25, #8]",
+        "ldr w1, [x19, x1, lsl #2]",
+        "add w4, w4, w1",
+        "sub w0, w4, w22",
+        "add x1, x23, #2",
+        "cmp x0, x1",
+        "b.hi 954f",
+        "sub w0, w4, w21",
+        "cmp x0, x21, lsr #32",
+        "b.lo 833f",
+        "883:",
+        "ldrb w1, [x25, #3]",
+        "add x1, x19, x1, lsl #2",
+        "ldrh w2, [x1]",
+        "strh w2, [x20, x4]",
+        "ldrb w0, [x25, #16]!",
+        "ldrsw x1, [x24, x0, lsl #2]",
+        "add x1, x24, x1",
+        "br x1",
+
+        // =====================================================================
+        // Ops 148..151: Dshift32RegImm, Xchg32MemReg, Stos, Movs (#398)
+        // =====================================================================
+        "748:", // Dshift32RegImm (aux: 0=SHRD, 1=SHLD; imm: count 1..=31)
+        "ldrb w0, [x25, #2]",
+        "ldrb w1, [x25, #3]",
+        "ldr w2, [x19, x0, lsl #2]",   // w2 = old_dst
+        "ldr w1, [x19, x1, lsl #2]",   // w1 = src
+        "ldr w3, [x25, #12]",          // w3 = count (1..=31)
+        "ldrb w4, [x25, #7]",          // w4 = aux (0=SHRD, 1=SHLD)
+        "neg w5, w3",                  // w5 = -count (mod 32 == 32 - count)
+        "cbnz w4, 1f",
+        // SHRD
+        "lsr w4, w2, w3",
+        "lsl w1, w1, w5",
+        "orr w12, w4, w1",             // w12 = res (also lazy PF)
+        "sub w5, w3, #1",
+        "lsr w5, w2, w5",              // bit 0 = CF
+        "b 2f",
+        "1:", // SHLD
+        "lsl w4, w2, w3",
+        "lsr w1, w1, w5",
+        "orr w12, w4, w1",             // w12 = res (also lazy PF)
+        "lsr w5, w2, w5",              // bit 0 = CF
+        "2:",
+        "str w12, [x19, x0, lsl #2]",
+        "ands wzr, w12, w12",          // sets N=SF, Z=ZF, C=0, V=0
+        "mrs x28, NZCV",               // bit 0 = 0 -> lazy PF/AF
+        "mov w13, #0",                 // lazy AF = 0
+        "bfi w28, w5, #29, #1",        // CF -> bit 29
+        "eor w4, w2, w12",
+        "lsr w4, w4, #31",
+        "cmp w3, #1",
+        "csel w4, w4, wzr, eq",        // OF = (count == 1) & sign_changed
+        "bfi w28, w4, #28, #1",        // OF -> bit 28
+        "ldrb w0, [x25, #16]!",
+        "ldrsw x1, [x24, x0, lsl #2]",
+        "add x1, x24, x1",
+        "br x1",
+
+        "749:", // Xchg32MemReg
+        "ldp w0, w4, [x25, #4]",
+        "and w1, w0, #0xff",
+        "ubfx w2, w0, #8, #8",
+        "ldr w1, [x19, x1, lsl #2]",
+        "ldr w2, [x19, x2, lsl #2]",
+        "add w4, w4, w1",
+        "ubfx w1, w0, #16, #2",
+        "lsl w2, w2, w1",
+        "add w4, w4, w2",
+        "tbz w0, #23, 3f",
+        "add w4, w4, w6",
+        "3:",
+        "sub w0, w4, w22",
+        "cmp x0, x23",
+        "b.hi 954f",
+        "sub w0, w4, w21",
+        "cmp x0, x21, lsr #32",
+        "b.lo 834f",
+        "884:",
+        "ldrb w0, [x25, #3]",
+        "ldr w2, [x19, x0, lsl #2]",
+        "ldr w3, [x20, x4]",
+        "str w2, [x20, x4]",
+        "str w3, [x19, x0, lsl #2]",
+        "ldrb w0, [x25, #16]!",
+        "ldrsw x1, [x24, x0, lsl #2]",
+        "add x1, x24, x1",
+        "br x1",
+
+        "750:", // Stos (aux: bit 0 = rep, bit 1 = is_32bit)
+        "ldr w0, [x29, #164]",         // ctx.df
+        "cbnz w0, 954f",
+        "ldrb w5, [x25, #7]",          // w5 = aux
+        "mov w2, #1",
+        "tbz w5, #0, 1f",
+        "ldr w2, [x19, #4]",           // ECX
+        "cbz w2, 9f",
+        "cmp w2, #256",
+        "b.hi 954f",
+        "1:",
+        "lsl x3, x2, #1",
+        "tbz w5, #1, 2f",
+        "lsl x3, x2, #2",
+        "2:",
+        "ldr w4, [x19, #28]",          // EDI (zero-ext x4)
+        "cmp w4, w22",
+        "b.lo 954f",
+        "sub x0, x4, w22, uxtw",
+        "add x0, x0, x3",
+        "add x1, x23, #4",
+        "cmp x0, x1",
+        "b.hi 954f",
+        "mov w0, w21",                 // cb_start (zero-ext)
+        "lsr x1, x21, #32",            // cb_len
+        "add x1, x0, x1",              // cb_end
+        "cmp x4, x1",
+        "b.hs 3f",
+        "add x1, x4, x3",
+        "cmp x1, x0",
+        "b.hi 954f",
+        "3:",
+        "add w0, w4, w3",
+        "str w0, [x19, #28]",          // EDI += total_bytes
+        "tbz w5, #0, 4f",
+        "str wzr, [x19, #4]",          // ECX = 0
+        "4:",
+        "ldr w0, [x19, #0]",           // EAX
+        "add x1, x20, x4",             // dst
+        "tbnz w5, #1, 6f",
+        "5:",
+        "strh w0, [x1], #2",
+        "subs w2, w2, #1",
+        "b.ne 5b",
+        "b 9f",
+        "6:",
+        "str w0, [x1], #4",
+        "subs w2, w2, #1",
+        "b.ne 6b",
+        "9:",
+        "ldrb w0, [x25, #16]!",
+        "ldrsw x1, [x24, x0, lsl #2]",
+        "add x1, x24, x1",
+        "br x1",
+
+        "751:", // Movs (aux: bit 0 = rep, bit 1 = is_32bit; flat non-FS source)
+        "ldr w0, [x29, #164]",         // ctx.df
+        "cbnz w0, 954f",
+        "ldrb w5, [x25, #7]",          // w5 = aux
+        "mov w2, #1",
+        "tbz w5, #0, 1f",
+        "ldr w2, [x19, #4]",           // ECX
+        "cbz w2, 9f",
+        "cmp w2, #256",
+        "b.hi 954f",
+        "1:",
+        "lsl x3, x2, #1",
+        "tbz w5, #1, 2f",
+        "lsl x3, x2, #2",
+        "2:",
+        "ldr w4, [x19, #28]",          // EDI (zero-ext x4)
+        "cmp w4, w22",
+        "b.lo 954f",
+        "sub x0, x4, w22, uxtw",
+        "add x0, x0, x3",
+        "add x1, x23, #4",
+        "cmp x0, x1",
+        "b.hi 954f",
+        "mov w0, w21",                 // cb_start (zero-ext)
+        "lsr x1, x21, #32",            // cb_len
+        "add x1, x0, x1",              // cb_end
+        "cmp x4, x1",
+        "b.hs 3f",
+        "add x1, x4, x3",
+        "cmp x1, x0",
+        "b.hi 954f",
+        "3:",
+        "ldr w0, [x19, #24]",          // ESI (zero-ext x0)
+        "cmp w0, w22",
+        "b.lo 954f",
+        "sub x0, x0, w22, uxtw",
+        "add x0, x0, x3",
+        "add x1, x23, #4",
+        "cmp x0, x1",
+        "b.hi 954f",
+        "ldr w0, [x19, #24]",          // reload ESI (zero-ext x0)
+        "add w1, w0, w3",
+        "str w1, [x19, #24]",          // ESI += total_bytes
+        "add w1, w4, w3",
+        "str w1, [x19, #28]",          // EDI += total_bytes
+        "tbz w5, #0, 4f",
+        "str wzr, [x19, #4]",          // ECX = 0
+        "4:",
+        "add x0, x20, x0",             // src
+        "add x1, x20, x4",             // dst
+        "tbnz w5, #1, 6f",
+        "5:",
+        "ldrh w4, [x0], #2",
+        "strh w4, [x1], #2",
+        "subs w2, w2, #1",
+        "b.ne 5b",
+        "b 9f",
+        "6:",
+        "ldr w4, [x0], #4",
+        "str w4, [x1], #4",
+        "subs w2, w2, #1",
+        "b.ne 6b",
+        "9:",
+        "ldrb w0, [x25, #16]!",
+        "ldrsw x1, [x24, x0, lsl #2]",
+        "add x1, x24, x1",
+        "br x1",
+
+        // =====================================================================
         // Cold exact page-crossing + code_bitmap checks for stores overlapping [code_min, code_max) (#283)
         // =====================================================================
         "800:",
@@ -5485,6 +5721,28 @@ pub(crate) unsafe extern "C" fn run_fast_block(ctx: *mut FastCtx) -> u32 {
         "lsr x1, x1, x0",
         "tbnz x1, #0, 954f",
         "b 882b",
+        "833:",
+        "and w0, w4, #0xfff",
+        "cmp w0, #0xffe",
+        "b.hi 954f",
+        "lsr w1, w4, #18",
+        "ldr x0, [x29, #16]",
+        "ldr x1, [x0, x1, lsl #3]",
+        "lsr w0, w4, #12",
+        "lsr x1, x1, x0",
+        "tbnz x1, #0, 954f",
+        "b 883b",
+        "834:",
+        "and w0, w4, #0xfff",
+        "cmp w0, #0xffc",
+        "b.hi 954f",
+        "lsr w1, w4, #18",
+        "ldr x0, [x29, #16]",
+        "ldr x1, [x0, x1, lsl #3]",
+        "lsr w0, w4, #12",
+        "lsr x1, x1, x0",
+        "tbnz x1, #0, 954f",
+        "b 884b",
 
         // =====================================================================
         // Exit trampolines: materialize lazy PF/AF, write back FastCtx, return.
@@ -5689,6 +5947,12 @@ pub(crate) unsafe extern "C" fn run_fast_block(ctx: *mut FastCtx) -> u32 {
         ".long 743b - 900b", // 143: ShlRegImmNf
         ".long 744b - 900b", // 144: ShrRegImmNf
         ".long 745b - 900b", // 145: SarRegImmNf
+        ".long 746b - 900b", // 146: Mov16RegMemBase
+        ".long 747b - 900b", // 147: Mov16MemRegBase
+        ".long 748b - 900b", // 148: Dshift32RegImm
+        ".long 749b - 900b", // 149: Xchg32MemReg
+        ".long 750b - 900b", // 150: Stos
+        ".long 751b - 900b", // 151: Movs
 
         // 16 x u16 NZCV condition masks (indexed by cc, bit = (N<<3)|(Z<<2)|(C<<1)|V)
         ".p2align 1",

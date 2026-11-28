@@ -923,3 +923,161 @@ fn level_1_san_francisco_passes_appraisal_saves_and_reloads_cleanly() {
     verify_saved_park(data_root.path(), 177_797);
     verify_cold_save_reload(data_root.path(), "lvl1");
 }
+
+const FIRST_LIGHT_PARITY_FLIPS: &[u64] = &[25, 45, 72, 110, 134];
+const TUTORIAL_1_PARITY_FLIPS: &[u64] = &[260, 365, 620, 845];
+
+fn hash_audio_blocks(blocks: &[Vec<i16>]) -> String {
+    let mut pcm_bytes = Vec::with_capacity(blocks.iter().map(|b| b.len() * 2).sum());
+    for block in blocks {
+        for &sample in block {
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    hash::sha256_hex(&pcm_bytes)
+}
+
+fn format_arch_summary(
+    route_name: &str,
+    ran: &testkit::Ran,
+    kept_flips: &[u64],
+    save_hash: &str,
+) -> String {
+    let mut frame_hashes = Vec::with_capacity(kept_flips.len());
+    for &flip in kept_flips {
+        let frame = ran
+            .host
+            .frame(flip)
+            .unwrap_or_else(|| panic!("{route_name}: flip {flip} kept"));
+        frame_hashes.push(format!("{flip}:{}", hash::sha256_hex(&frame.pixels)));
+    }
+    let audio_hash = hash_audio_blocks(&ran.host.audio_blocks);
+    format!(
+        "ARCH_SUMMARY|{route_name}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+        ran.finish.outcome,
+        ran.finish.cursor,
+        ran.finish.flips,
+        ran.finish.declared_millis,
+        ran.digest,
+        frame_hashes.join(","),
+        audio_hash,
+        save_hash,
+    )
+}
+
+fn run_route_arch_summary(route_name: &str, budget: u64, kept_flips: &[u64]) -> String {
+    let data_root = TempDir::new(&format!("arch-{route_name}"));
+    let ran = testkit::run_on(
+        Headless::new().keeping(kept_flips),
+        &LEGOLAND,
+        &Cli {
+            route: Some(route_path(route_name)),
+            data_root: Some(data_root.path().to_path_buf()),
+            ..Cli::default()
+        },
+        budget,
+    );
+    ran.assert_exited(0);
+    let save_hash = if route_name == "tutorial-1.route" {
+        let (sav, sh, profile) = verify_saved_park(data_root.path(), 150_734);
+        format!(
+            "{}:{}:{}",
+            hash::sha256_hex(&sav),
+            hash::sha256_hex(&sh),
+            hash::sha256_hex(&profile)
+        )
+    } else {
+        "none".to_owned()
+    };
+    format_arch_summary(route_name, &ran, kept_flips, &save_hash)
+}
+
+/// ADR-0009 Layer 2 parity: replaying `first-light.route` and `tutorial-1.route`
+/// under `LEGO_LEGACY_ARCH=rust` produces the exact same outcome, cursor, flips,
+/// declared milliseconds, `Machine::state_digest()`, mid-park frames, mixed PCM
+/// audio, and saved park bytes as the native SIMD/assembly tier (#398).
+#[test]
+fn first_light_and_tutorial_1_match_pure_rust_tier_bit_exact() {
+    if let Ok(route_name) = std::env::var("LEGOLAND_ARCH_PARITY_CHILD") {
+        assert!(
+            lego_legacy_core::arch::use_rust(),
+            "parity child must execute on LEGO_LEGACY_ARCH=rust"
+        );
+        if !scratch() {
+            return;
+        }
+        let (budget, kept_flips) = match route_name.as_str() {
+            "first-light.route" => (FIRST_LIGHT_BUDGET, FIRST_LIGHT_PARITY_FLIPS),
+            "tutorial-1.route" => (TUTORIAL_1_BUDGET, TUTORIAL_1_PARITY_FLIPS),
+            other => panic!("unexpected parity route {other}"),
+        };
+        println!(
+            "\n{}",
+            run_route_arch_summary(&route_name, budget, kept_flips)
+        );
+        return;
+    }
+
+    if !scratch() {
+        return;
+    }
+    if lego_legacy_core::arch::use_rust() {
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("test executable path");
+    let spawn_rust_child = |route_name: &str| {
+        std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "first_light_and_tutorial_1_match_pure_rust_tier_bit_exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LEGO_LEGACY_ARCH", "rust")
+            .env("LEGOLAND_ARCH_PARITY_CHILD", route_name)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn pure-Rust parity child")
+    };
+    let fl_child = spawn_rust_child("first-light.route");
+    let tut1_child = spawn_rust_child("tutorial-1.route");
+
+    let fl_baseline = first_light().expect("disc already verified by scratch()");
+    let fl_native = format_arch_summary(
+        "first-light.route",
+        fl_baseline,
+        FIRST_LIGHT_PARITY_FLIPS,
+        "none",
+    );
+    let tut1_native = run_route_arch_summary(
+        "tutorial-1.route",
+        TUTORIAL_1_BUDGET,
+        TUTORIAL_1_PARITY_FLIPS,
+    );
+
+    for (route_name, native_summary, child) in [
+        ("first-light.route", fl_native, fl_child),
+        ("tutorial-1.route", tut1_native, tut1_child),
+    ] {
+        let output = child.wait_with_output().expect("wait for parity child");
+        assert!(
+            output.status.success(),
+            "pure-Rust parity child failed for {route_name}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rust_summary = stdout
+            .lines()
+            .find_map(|line| line.find("ARCH_SUMMARY|").map(|idx| &line[idx..]))
+            .unwrap_or_else(|| {
+                panic!("missing ARCH_SUMMARY line for {route_name} in stdout:\n{stdout}")
+            });
+        assert_eq!(
+            native_summary, rust_summary,
+            "native SIMD/asm vs LEGO_LEGACY_ARCH=rust parity mismatch on {route_name}"
+        );
+    }
+}
