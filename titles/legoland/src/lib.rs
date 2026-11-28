@@ -129,11 +129,6 @@ pub const LEGOLAND: Title = Title {
     // `DISCL_EXCLUSIVE` `GUID_SysMouse`) and integrates DirectInput relative
     // `(lX, lY)` deltas at 1:1 scale once `SPI_GETMOUSE` returns zero accel.
     pointer_speed: (1.0, 1.0),
-    // Static playability metadata served via `/api/meta`, `/api/controls`, and
-    // `/api/goals` (#393, #396).
-    //
-    // Controls, cursor calibration, hotspots, hazards, and progression goals are
-    // sourced from `Legoland.exe` disassembly, `Graphics1.res`, and `readme.txt`.
     guide: TitleGuide {
         summary: "Isometric 640x480 theme-park management sim across 5 tutorials, 10 Miniland levels, and Free Play: build themed attractions, link entrance paths, supply power, manage Mechanics and Gardeners, and pass Mr. Bimble's Park Inspector appraisals.",
         resolution: (640, 480),
@@ -157,8 +152,8 @@ pub const LEGOLAND: Title = Title {
             },
             ControlHint {
                 input: "Right click",
-                action: "Cancel Build / Erase / Exit Zoom",
-                notes: "Cancels active Build or Erase mode back to the Normal/Query cursor (`[0x8119b0] = 0`) and exits `LoadZoomer`.",
+                action: "Cancel Build / Erase / Query / Exit Zoom",
+                notes: "Cancels active Build, Erase, or Query mode back to the Normal cursor (`[0x8119b0] = 0`) and exits `LoadZoomer`.",
             },
             ControlHint {
                 input: "Middle click",
@@ -178,12 +173,17 @@ pub const LEGOLAND: Title = Title {
             ControlHint {
                 input: "Space",
                 action: "Skip `Intro.avi`",
-                notes: "Skips `Intro.avi` (mouse clicks also skip `Intro.avi`). `lmi.avi` skips only via `LControl+Q` / `RControl+Q`.",
+                notes: "Skips `Intro.avi` (mouse clicks also skip `Intro.avi`). `lmi.avi` skips only via `LeftControl+Q` / `RightControl+Q`.",
             },
             ControlHint {
-                input: "LControl+Q / RControl+Q",
+                input: "LeftControl+Q / RightControl+Q",
                 action: "Skip `lmi.avi`",
-                notes: "Skips the opening `lmi.avi` logo movie (`0x4767b7`).",
+                notes: "Skips the opening `lmi.avi` logo movie (`0x4767b7`); stagger `LeftControl down` one flip ahead of `Q down` (`lead_flips: 1`).",
+            },
+            ControlHint {
+                input: "Return / Backspace",
+                action: "Confirm Text Entry / Delete & Erase",
+                notes: "`Return` confirms profile names (`Player Details`) and save descriptions (`Save Game`) via `WM_CHAR`. `Backspace` deletes characters during text entry and switches to Erase/default cursor in-game.",
             },
             ControlHint {
                 input: "Escape",
@@ -192,15 +192,21 @@ pub const LEGOLAND: Title = Title {
             },
             ControlHint {
                 input: "HUD Control Tools (`640x480`)",
-                action: "Path / Query / Erase / Map / Options & Briefing",
-                notes: "Bottom action buttons (`54x54`): Path `(39, 445)`, Query `(119, 445)`, Erase `(199, 445)`, Map `(279, 445)`, Options `(359, 445)`. Advisor Phone `(572, 428)`. Title Screen: Player Details `(103, 185)`, Free Play `(233, 82)`, Load `(104, 359)`, Exit `(557, 93)`.",
+                action: "Path / Query / Erase / Map / Options / Tabs & Tray",
+                notes: "Bottom tools (`54x54`): Path `(39, 445)`, Query `(119, 445)`, Erase `(199, 445)`, Map `(279, 445)`, Options `(359, 445)`. Theme tabs: LEGOLAND `(52, 395)`, Wild West `(150, 395)`, Castle `(248, 395)`, Adventurers `(345, 395)`. Build tray: Up `(60, 48)`, Slots 1-4 `(60, 105/170/235/300)`, Down `(60, 355)`. Advisor Phone `(572, 428)`. New Object Popup Close `X` `(558, 245)`.",
+            },
+            ControlHint {
+                input: "Menu & Dialog Hotspots (`640x480`)",
+                action: "Profile, Title, Progress/Tutorial, Options & Save",
+                notes: "Player Details: Slot 1 `(260, 187)`, Accept `(562, 402)`. Title Screen: Player Details `(103, 185)`, Free Play `(233, 82)`, Start Game `(275, 385)`, Load `(104, 359)`, Movies `(322, 206)`, Exit `(557, 93)` -> Confirm Yes `(395, 173)`. Progress/Tutorial: Tutorial toggle `(430, 415)`, Accept/Continue/Finish `(577, 419)`, Progress Back `(576, 67)`, Tutorial Back `(577, 300)`. Options: Save `(558, 261)`, Exit `(556, 80)`. Save/Load: Slot 1 `(220, 165)`, Accept `(550, 400)`.",
             },
         ],
         hazards: &[
             "Windows Print Trap (`0x451660`): clicking `Print_On_Certificate.lls` `(519, 14)` calls `EnumPrintersA`/`CreateDCA`/`StartDocA` and attempts to minimize fullscreen DirectDraw. Never click Print.",
             "8 px Screen-Edge Auto-Scroll (`0x4614f0`): hovering within `x < 8`, `x > 631`, `y < 8`, or `y > 471` outside HUD icons pans the camera. Park idle cursor inside `[64..576, 64..370]`.",
             "Release-edge & hover-lock UI: UI icons fire on button release (`test arg, 2`) and swap sprites on hover (`[0x6687d0]`); settle hover (`settle_flips >= 1`) before clicking.",
-            "AVI skip asymmetry: `lmi.avi` skips only via `LControl+Q` / `RControl+Q`, while `Intro.avi` skips on `Space` or mouse click.",
+            "Same-flip `LeftShift` ignored in `WM_CHAR` text fields: `lego-ctrl type` with uppercase letters emits `LeftShift down` and the letter `down` on the same flip, which `Legoland.exe` profile and save-name fields ignore; type lowercase text (e.g. `ada`, `park`) or stagger `LeftShift` one flip ahead.",
+            "AVI skip asymmetry: `lmi.avi` skips only via `LeftControl+Q` / `RightControl+Q` (`lead_flips: 1`), while `Intro.avi` skips on `Space` or mouse click.",
             "Appraisal failure (`APPRAISAL 10`): unlinked paths, unpowered rides, or unmet Inspector food/scenery/visitor targets cause repeated failed appraisals and close the park (`Lose.txt`).",
         ],
         goals: &[
@@ -243,24 +249,35 @@ pub const LEGOLAND: Title = Title {
 mod tests {
     use super::*;
     use lego_legacy_core::control::json::parse_json;
-    use lego_legacy_core::control::{format_controls_json, format_goals_json, format_meta_json};
+    use lego_legacy_core::control::{
+        format_controls_json, format_goals_json, format_meta_json, Action, Command, ControlBus,
+        ControlConfig, ExecMode, InputOwner,
+    };
 
     #[test]
-    fn title_guide_serializes_valid_json_and_declares_initial_metadata() {
-        let guide = &LEGOLAND.guide;
-        assert!(!guide.is_empty());
+    fn title_guide_serializes_valid_json_and_declares_calibrated_metadata() {
+        assert!(!LEGOLAND.guide.is_empty());
         const { assert!(!LEGOLAND.guide.escape_quits) };
-        assert_eq!(guide.refresh_hz, 36);
 
         let meta = parse_json(&format_meta_json(&LEGOLAND)).expect("valid meta JSON");
         let meta_obj = meta.as_object().unwrap();
         assert_eq!(meta_obj["ok"].as_bool(), Some(true));
         assert_eq!(meta_obj["title"].as_str(), Some("legoland"));
-        let mm = meta_obj["guide"].as_object().unwrap()["mouse_mode"]
-            .as_object()
-            .unwrap();
+        let guide_json = meta_obj["guide"].as_object().unwrap();
+        assert_eq!(guide_json["refresh_hz"].as_u64(), Some(36));
+        let mm = guide_json["mouse_mode"].as_object().unwrap();
         assert_eq!(mm["kind"].as_str(), Some("software_relative"));
         assert_eq!(mm["recenter_every_flip"].as_bool(), Some(false));
+        assert_eq!(mm["is_relative"].as_bool(), Some(true));
+        assert_eq!(mm["click_requires_poll_release"].as_bool(), Some(false));
+        assert_eq!(
+            mm["virtual_span"].as_array().unwrap()[0].as_u64(),
+            Some(640)
+        );
+        assert_eq!(
+            mm["virtual_span"].as_array().unwrap()[1].as_u64(),
+            Some(480)
+        );
         assert_eq!(mm["start_pos"].as_array().unwrap()[0].as_i64(), Some(320));
         assert_eq!(mm["start_pos"].as_array().unwrap()[1].as_i64(), Some(240));
 
@@ -268,8 +285,8 @@ mod tests {
         let ctrl_obj = controls.as_object().unwrap();
         assert_eq!(ctrl_obj["ok"].as_bool(), Some(true));
         assert_eq!(ctrl_obj["escape_quits"].as_bool(), Some(false));
-        assert!(!ctrl_obj["controls"].as_array().unwrap().is_empty());
-        assert!(!ctrl_obj["hazards"].as_array().unwrap().is_empty());
+        assert!(ctrl_obj["controls"].as_array().unwrap().len() >= 10);
+        assert!(ctrl_obj["hazards"].as_array().unwrap().len() >= 6);
 
         let goals = parse_json(&format_goals_json(&LEGOLAND)).expect("valid goals JSON");
         let goals_obj = goals.as_object().unwrap();
@@ -279,5 +296,44 @@ mod tests {
             goals_obj["save_files"].as_array().unwrap()[0].as_str(),
             Some("profiles\\")
         );
+    }
+
+    #[test]
+    fn control_bus_initializes_at_center_and_allows_escape_and_relative_moves() {
+        let bus = ControlBus::new(ControlConfig {
+            title: &LEGOLAND,
+            mode: ExecMode::Step,
+            owner: InputOwner::Agent,
+            ..ControlConfig::default()
+        });
+        let st = bus.status();
+        assert_eq!(st.pointer_pos, (320, 240));
+        assert_eq!(st.hw_pointer_pos, (320, 240));
+        assert!(!st.pointer_shown);
+        assert!(st.cursor_visible);
+
+        let esc = bus.dispatch(Command::Act {
+            action: Action::KeyHold {
+                key: "Escape".to_owned(),
+                hold_flips: 2,
+                hold_ms: None,
+            },
+            auto_step: false,
+        });
+        assert!(
+            esc.ok,
+            "escape_quits=false must allow Escape without force=true: {:?}",
+            esc.error
+        );
+
+        let mv = bus.dispatch(Command::Act {
+            action: Action::Move {
+                x: 450,
+                y: 310,
+                glide_flips: 1,
+            },
+            auto_step: false,
+        });
+        assert!(mv.ok, "relative Move must schedule cleanly: {:?}", mv.error);
     }
 }
