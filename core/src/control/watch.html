@@ -590,7 +590,7 @@ details.inspect summary::-webkit-details-marker{display:none}
   let videoGen = 0;
 
   function syncTakeoverCursor() {
-    viewport.classList.toggle('hide-cursor', takeoverActive && !pointerShown);
+    viewport.classList.toggle('hide-cursor', takeoverActive && (!pointerShown || !cursorVisible));
   }
 
   function applyWsPointer(framePtr, framePtrShown, frameCursorVisible) {

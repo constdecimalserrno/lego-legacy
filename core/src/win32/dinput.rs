@@ -13,6 +13,7 @@ use crate::guest::GuestMem;
 pub const SHIMS: &[Shim] = &[stdcall("DINPUT", "DirectInputCreateA", 4, create)];
 
 const DI_OK: u32 = S_OK;
+const DIERR_NOTACQUIRED: u32 = 0x8007_000c;
 const DIERR_INVALIDPARAM: u32 = 0x8007_0057;
 const DISCL_EXCLUSIVE: u32 = 0x0000_0001;
 const DIDC_ATTACHED: u32 = 0x0000_0001;
@@ -462,9 +463,19 @@ fn enum_objects(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop>
 }
 
 fn device_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    // GetDeviceState(size, out). The run's own input decides what is in it.
+    // GetDeviceState(size, out). Real Windows DirectInput requires Acquire()
+    // first and returns DIERR_NOTACQUIRED until the device is acquired.
+    let Some(ComState::Device {
+        keyboard,
+        acquired: true,
+        ..
+    }) = ctx.state.com.get(this).map(|o| &o.state)
+    else {
+        return Ok(DIERR_NOTACQUIRED);
+    };
+    let keyboard = *keyboard;
     let (size, out) = (args[0], args[1]);
-    let state = if is_keyboard(ctx, this) {
+    let state = if keyboard {
         ctx.state.keyboard_state()
     } else {
         ctx.state.take_mouse_state()
@@ -869,6 +880,68 @@ mod tests {
             assert!(!ctx.state.pointer_shown());
             assert_eq!(com::release_ref(ctx, mouse), 0);
             assert!(ctx.state.pointer_shown());
+        });
+    }
+
+    #[test]
+    fn get_device_state_requires_acquire_and_returns_dierr_notacquired_until_acquired() {
+        use super::{acquire, device_state, set_cooperative_level, unacquire, DISCL_EXCLUSIVE};
+        const DIERR_NOTACQUIRED_CODE: u32 = 0x8007_000c;
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let mouse = com::create(
+                ctx,
+                &DIRECT_INPUT_DEVICE,
+                ComState::Device {
+                    keyboard: false,
+                    exclusive: false,
+                    acquired: false,
+                },
+            )
+            .unwrap();
+            let kbd = com::create(
+                ctx,
+                &DIRECT_INPUT_DEVICE,
+                ComState::Device {
+                    keyboard: true,
+                    exclusive: false,
+                    acquired: false,
+                },
+            )
+            .unwrap();
+            let out_mouse = 0x3000u32;
+            let out_kbd = 0x3100u32;
+
+            assert_eq!(
+                set_cooperative_level(ctx, mouse, &[0x10010, DISCL_EXCLUSIVE | 0x4]).unwrap(),
+                DI_OK
+            );
+            ctx.state.mouse_delta = (12, -5);
+            assert_eq!(
+                device_state(ctx, mouse, &[16, out_mouse]).unwrap(),
+                DIERR_NOTACQUIRED_CODE
+            );
+            assert_eq!(
+                device_state(ctx, kbd, &[256, out_kbd]).unwrap(),
+                DIERR_NOTACQUIRED_CODE
+            );
+            assert_eq!(ctx.state.mouse_delta, (12, -5));
+            assert!(ctx.state.pointer_shown());
+
+            assert_eq!(acquire(ctx, mouse, &[]).unwrap(), DI_OK);
+            assert_eq!(acquire(ctx, kbd, &[]).unwrap(), DI_OK);
+            assert!(!ctx.state.pointer_shown());
+            assert_eq!(device_state(ctx, mouse, &[16, out_mouse]).unwrap(), DI_OK);
+            assert_eq!(ctx.mem.read_u32(out_mouse).unwrap() as i32, 12);
+            assert_eq!(ctx.mem.read_u32(out_mouse + 4).unwrap() as i32, -5);
+            assert_eq!(device_state(ctx, kbd, &[256, out_kbd]).unwrap(), DI_OK);
+
+            assert_eq!(unacquire(ctx, mouse, &[]).unwrap(), DI_OK);
+            assert!(ctx.state.pointer_shown());
+            assert_eq!(
+                device_state(ctx, mouse, &[16, out_mouse]).unwrap(),
+                DIERR_NOTACQUIRED_CODE
+            );
         });
     }
 }

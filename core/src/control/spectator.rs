@@ -1578,6 +1578,10 @@ mod tests {
 
         assert!(WATCH_HTML.contains(".viewport.takeover.hide-cursor #stage{cursor:none}"));
         assert!(WATCH_HTML.contains("function syncTakeoverCursor()"));
+        assert!(
+            WATCH_HTML.contains("takeoverActive && (!pointerShown || !cursorVisible)"),
+            "Take Over must hide browser cursor whenever OS cursor is hidden OR blanked via SetCursor(NULL)"
+        );
         assert!(WATCH_HTML.contains("function enqueueAct(body)"));
         assert!(!WATCH_HTML.contains("relCursor"));
 
