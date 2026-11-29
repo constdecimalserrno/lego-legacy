@@ -1186,7 +1186,10 @@ impl Machine {
         if title.declared.joliet {
             iso.read_joliet()?;
         }
-        let bytes = title.image.read(&mut iso)?;
+        let bytes = title
+            .image
+            .read(&mut iso)
+            .map_err(|e| iso.wall().map_or(e, Into::into))?;
 
         // A title is the bytes it is made of. A pressing that has been patched
         // or is simply the other one is refused by name rather than run, and a

@@ -8,23 +8,24 @@ use lego_legacy_core::title::{Declared, EntryImage, Installed, Kept};
 use lego_legacy_core::Title;
 
 const ROOT: &str = "C:\\GAME";
+const SECTOR: usize = 2048;
+
+fn record(name: &[u8], at: usize, len: usize, dir: bool) -> Vec<u8> {
+    let mut r = vec![0u8; 33];
+    r[2..6].copy_from_slice(&(at as u32).to_le_bytes());
+    r[10..14].copy_from_slice(&(len as u32).to_le_bytes());
+    r[25] = if dir { 2 } else { 0 };
+    r[32] = name.len() as u8;
+    r.extend_from_slice(name);
+    r.resize(r.len().next_multiple_of(2), 0);
+    r[0] = r.len() as u8;
+    r
+}
 
 /// A primary-tree disc whose root holds each named file, a sector apart from
 /// sector 20 (ECMA-119: the volume descriptor at 16, its terminator, and the
 /// root directory at 18).
 fn rip(name: &str, files: &[(&str, &[u8])]) -> Iso {
-    const SECTOR: usize = 2048;
-    fn record(name: &[u8], at: usize, len: usize, dir: bool) -> Vec<u8> {
-        let mut r = vec![0u8; 33];
-        r[2..6].copy_from_slice(&(at as u32).to_le_bytes());
-        r[10..14].copy_from_slice(&(len as u32).to_le_bytes());
-        r[25] = if dir { 2 } else { 0 };
-        r[32] = name.len() as u8;
-        r.extend_from_slice(name);
-        r.resize(r.len().next_multiple_of(2), 0);
-        r[0] = r.len() as u8;
-        r
-    }
     let mut image = vec![0u8; (20 + files.len()) * SECTOR];
     image[16 * SECTOR] = 1;
     image[17 * SECTOR] = 255;
@@ -76,12 +77,13 @@ fn cabinet() -> (Vec<u8>, Vec<u8>) {
         (data.len() - chunks.len(), chunks.len())
     };
     let mut entries = vec![
-        ("good.txt", 5, put(&good)),
-        ("bad.txt", 5, put(&bad)),
-        ("long.txt", 6, put(&good)),
-        ("ghost.txt", 40, put(&[])),
+        ("good.txt", 4u8, 5, put(&good)),
+        ("bad.txt", 4, 5, put(&bad)),
+        ("long.txt", 4, 6, put(&good)),
+        ("ghost.txt", 4, 40, put(&[])),
+        ("loose.txt", 0, 5, (0, 0)),
     ];
-    entries.push(("past.txt", 5, (data.len() - 2, good.len())));
+    entries.push(("past.txt", 4, 5, (data.len() - 2, good.len())));
 
     let (descriptor, table) = (0x20, 0x60);
     let mut header = vec![0u8; table + 0x300];
@@ -93,7 +95,7 @@ fn cabinet() -> (Vec<u8>, Vec<u8>) {
     u32_at(descriptor + 0x28, entries.len() as u32);
     // The one directory, the root, is named by an empty string.
     u32_at(table, 0x1f0);
-    for (i, (_, expanded, (offset, compressed))) in entries.iter().enumerate() {
+    for (i, (_, _, expanded, (offset, compressed))) in entries.iter().enumerate() {
         let at = 0x40 + i * 0x30;
         u32_at(table + 4 + i * 4, at as u32);
         u32_at(table + at, (0x200 + i * 0x20) as u32);
@@ -102,9 +104,9 @@ fn cabinet() -> (Vec<u8>, Vec<u8>) {
         u32_at(table + at + 0x26, *offset as u32);
     }
     header[..4].copy_from_slice(b"ISc(");
-    for (i, (name, ..)) in entries.iter().enumerate() {
+    for (i, (name, flags, ..)) in entries.iter().enumerate() {
         let at = table + 0x40 + i * 0x30 + 8;
-        header[at] = 4;
+        header[at] = *flags;
         let at = table + 0x200 + i * 0x20;
         header[at..at + name.len()].copy_from_slice(name.as_bytes());
     }
@@ -229,26 +231,14 @@ fn an_imploded_member_that_will_not_come_out_is_a_wall() {
     }
 }
 
-/// An ISO-9660 + Joliet image holding `files` inside one subdirectory whose
-/// primary-tree name is `pvd_dir` and Joliet name is `joliet_dir`.
-fn rip_subdir_joliet(name: &str, pvd_dir: &str, joliet_dir: &str, files: &[(&str, &[u8])]) -> Iso {
-    const SECTOR: usize = 2048;
-    fn record(name: &[u8], at: usize, len: usize, dir: bool) -> Vec<u8> {
-        let mut r = vec![0u8; 33];
-        r[2..6].copy_from_slice(&(at as u32).to_le_bytes());
-        r[10..14].copy_from_slice(&(len as u32).to_le_bytes());
-        r[25] = if dir { 2 } else { 0 };
-        r[32] = name.len() as u8;
-        r.extend_from_slice(name);
-        r.resize(r.len().next_multiple_of(2), 0);
-        r[0] = r.len() as u8;
-        r
-    }
+/// An ISO-9660 + Joliet image holding `files` inside one Joliet subdirectory
+/// `joliet_dir`.
+fn rip_subdir_joliet(name: &str, joliet_dir: &str, files: &[(&str, &[u8])]) -> Iso {
     fn ucs2(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(u16::to_be_bytes).collect()
     }
-    let mut image = vec![0u8; (23 + files.len()) * SECTOR];
-    // Sector 16: PVD (root at 19), Sector 17: Joliet SVD (root at 21), Sector 18: terminator.
+    let mut image = vec![0u8; (22 + files.len()) * SECTOR];
+    // Sector 16: PVD (root at 19), Sector 17: Joliet SVD (root at 20), Sector 18: terminator.
     image[16 * SECTOR] = 1;
     image[17 * SECTOR] = 2;
     image[18 * SECTOR] = 255;
@@ -261,122 +251,83 @@ fn rip_subdir_joliet(name: &str, pvd_dir: &str, joliet_dir: &str, files: &[(&str
     image[16 * SECTOR + 156..16 * SECTOR + 156 + pvd_root_rec.len()].copy_from_slice(&pvd_root_rec);
     let mut pvd_root = pvd_root_rec;
     pvd_root.extend(record(&[1], 19, SECTOR, true));
-    pvd_root.extend(record(pvd_dir.as_bytes(), 20, SECTOR, true));
     image[19 * SECTOR..19 * SECTOR + pvd_root.len()].copy_from_slice(&pvd_root);
 
-    let mut pvd_sub = record(&[0], 20, SECTOR, true);
-    pvd_sub.extend(record(&[1], 19, SECTOR, true));
-
-    let jol_root_rec = record(&[0], 21, SECTOR, true);
+    let jol_root_rec = record(&[0], 20, SECTOR, true);
     image[17 * SECTOR + 156..17 * SECTOR + 156 + jol_root_rec.len()].copy_from_slice(&jol_root_rec);
     let mut jol_root = jol_root_rec;
-    jol_root.extend(record(&[1], 21, SECTOR, true));
-    jol_root.extend(record(&ucs2(joliet_dir), 22, SECTOR, true));
-    image[21 * SECTOR..21 * SECTOR + jol_root.len()].copy_from_slice(&jol_root);
+    jol_root.extend(record(&[1], 20, SECTOR, true));
+    jol_root.extend(record(&ucs2(joliet_dir), 21, SECTOR, true));
+    image[20 * SECTOR..20 * SECTOR + jol_root.len()].copy_from_slice(&jol_root);
 
-    let mut jol_sub = record(&[0], 22, SECTOR, true);
-    jol_sub.extend(record(&[1], 21, SECTOR, true));
-
+    let mut jol_sub = record(&[0], 21, SECTOR, true);
+    jol_sub.extend(record(&[1], 20, SECTOR, true));
     for (n, (file, bytes)) in files.iter().enumerate() {
-        let at = 23 + n;
-        pvd_sub.extend(record(
-            format!("{file};1").as_bytes(),
-            at,
-            bytes.len(),
-            false,
-        ));
+        let at = 22 + n;
         jol_sub.extend(record(&ucs2(&format!("{file};1")), at, bytes.len(), false));
         image[at * SECTOR..at * SECTOR + bytes.len()].copy_from_slice(bytes);
     }
-    image[20 * SECTOR..20 * SECTOR + pvd_sub.len()].copy_from_slice(&pvd_sub);
-    image[22 * SECTOR..22 * SECTOR + jol_sub.len()].copy_from_slice(&jol_sub);
+    image[21 * SECTOR..21 * SECTOR + jol_sub.len()].copy_from_slice(&jol_sub);
 
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(&path, image).expect("the rip is written");
     Iso::open(&path).expect("the rip opens")
 }
 
-/// A cabinet stored in a Joliet subdirectory unpacks both its entry image and
-/// its install tree, while root cabinets (`""`) keep working unchanged (#427).
+/// Cabinets stored in a Joliet subdirectory or at the disc root (`""`) unpack
+/// packed entry images, packed tree entries, and loose cabinet-adjacent files
+/// cleanly (#427).
 #[test]
 fn subdirectory_and_root_cabinets_read_entry_images_and_install_trees() {
     let (header, data) = cabinet();
+    let files: &[(&str, &[u8])] = &[
+        ("DATA1.HDR", &header),
+        ("DATA1.CAB", &data),
+        ("loose.txt", b"world"),
+    ];
+    let cases = [
+        (
+            "Sub Dir",
+            true,
+            rip_subdir_joliet("subdir-cabinet.iso", "Sub Dir", files),
+        ),
+        ("", false, rip("root-cabinet.iso", files)),
+    ];
 
-    // 1. Subdirectory cabinet under a Joliet-only directory name.
-    let sub_title = Title {
-        image: EntryImage {
-            path: "good.txt",
-            kept: Kept::Cabinet("Sub Dir"),
-            ..Title::STUB.image
-        },
-        declared: Declared {
-            joliet: true,
-            ..Title::STUB.declared
-        },
-        installed: Installed::Cabinet("Sub Dir"),
-        install_dir: ROOT,
-        ..Title::STUB
-    };
-    let mut iso = rip_subdir_joliet(
-        "subdir-cabinet.iso",
-        "SUB_DIR",
-        "Sub Dir",
-        &[("DATA1.HDR", &header), ("DATA1.CAB", &data)],
-    );
-    assert!(iso.read_joliet().expect("read joliet"));
-    assert_eq!(
-        sub_title.image.read(&mut iso).expect("entry image reads"),
-        b"hello"
-    );
-    let mut tree = Tree::new();
-    let count = tree
-        .install(iso, &sub_title)
-        .expect("subdir cabinet installs");
-    assert_eq!(count, 5);
-    assert_eq!(
-        tree.read(&format!("{ROOT}\\good.txt")),
-        Some(b"hello".to_vec())
-    );
-    assert_eq!(
-        tree.read_readonly(&format!("{ROOT}\\good.txt"), true),
-        Some(b"hello".to_vec())
-    );
-    assert_eq!(tree.wall(), None);
+    for (dir, joliet, mut iso) in cases {
+        let title = Title {
+            image: EntryImage {
+                path: "good.txt",
+                kept: Kept::Cabinet(dir),
+                ..Title::STUB.image
+            },
+            declared: Declared {
+                joliet,
+                ..Title::STUB.declared
+            },
+            installed: Installed::Cabinet(dir),
+            install_dir: ROOT,
+            ..Title::STUB
+        };
+        if joliet {
+            assert!(iso.read_joliet().expect("read joliet"));
+        }
+        assert_eq!(title.image.read(&mut iso).expect("image reads"), b"hello");
 
-    // 2. Root cabinet (`""`) regression check.
-    let root_title = Title {
-        image: EntryImage {
-            path: "good.txt",
-            kept: Kept::Cabinet(""),
-            ..Title::STUB.image
-        },
-        declared: Declared {
-            joliet: false,
-            ..Title::STUB.declared
-        },
-        installed: Installed::Cabinet(""),
-        install_dir: ROOT,
-        ..Title::STUB
-    };
-    let mut root_iso = rip(
-        "root-cabinet.iso",
-        &[("DATA1.HDR", &header), ("DATA1.CAB", &data)],
-    );
-    assert_eq!(
-        root_title
-            .image
-            .read(&mut root_iso)
-            .expect("root image reads"),
-        b"hello"
-    );
-    let mut root_tree = Tree::new();
-    let root_count = root_tree
-        .install(root_iso, &root_title)
-        .expect("root cabinet installs");
-    assert_eq!(root_count, 5);
-    assert_eq!(
-        root_tree.read(&format!("{ROOT}\\good.txt")),
-        Some(b"hello".to_vec())
-    );
-    assert_eq!(root_tree.wall(), None);
+        let mut tree = Tree::new();
+        assert_eq!(tree.install(iso, &title).expect("cabinet installs"), 6);
+        assert_eq!(
+            tree.read(&format!("{ROOT}\\good.txt")),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            tree.read_readonly(&format!("{ROOT}\\good.txt"), joliet),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            tree.read(&format!("{ROOT}\\loose.txt")),
+            Some(b"world".to_vec())
+        );
+        assert_eq!(tree.wall(), None);
+    }
 }

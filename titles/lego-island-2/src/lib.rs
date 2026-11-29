@@ -29,7 +29,7 @@ pub const LEGO_ISLAND_2: Title = Title {
         // Packed inside the pressing's InstallShield 6.22 cabinet under
         // `LEGO Island 2/` (`data1.hdr` + `data1.cab` + `data2.cab`, 3,153
         // entries): `LEGO Island 2.exe`, `mss32.dll`, `_data\GameSetup.txt`,
-        // `redist\win32\Mp3dec.asi`, and game assets are unpacked from there,
+        // `redist\win32\Mp3dec.asi`, and game data are unpacked from there,
         // while the MPEG cutscenes stay under `D:\LEGO Island 2\Movies\` (#427).
         path: "LEGO Island 2.exe",
         kept: Kept::Cabinet(CABINET_DIR),
@@ -49,9 +49,9 @@ pub const LEGO_ISLAND_2: Title = Title {
         windows: WINDOWS_98_SE,
         hz: lego_legacy_core::clock::DECLARED_HZ,
         processor: Processor::PentiumII,
-        // `LEGO Island 2.exe` has a 90.54 MB PE image (`0x05a8a000`, with an
-        // 89.5 MB `.data` BSS section), so the declared machine needs at least
-        // 128 MB of RAM.
+        // `LEGO Island 2.exe` has a 90.54 MiB PE image (`0x05a8a000`, with an
+        // 85.33 MiB `.data` BSS section), so the declared machine needs at
+        // least 128 MB of RAM.
         megabytes: 128,
         // Standard 16-bit and 32-bit modes offered by the setup dialog and
         // `_data\GameSetup.txt` (which defaults to `Mode 800x600x32`).
@@ -71,14 +71,16 @@ pub const LEGO_ISLAND_2: Title = Title {
         absent_libraries: &[],
         floppy: false,
         why: "Windows 98 SE and Pentium II 450, 128 MB RAM (accommodating the executable's \
-              89.5 MB .data BSS section), 640x480/800x600/1024x768 at 16/32 bpp matching \
-              _data\\GameSetup.txt (default 800x600x32), and C:/D: with Joliet for \
-              LEGO Island 2/, D:\\LEGOMEDIA, and Movies/*.mpg (#427)",
+              90.54 MiB PE image / 85.33 MiB .data BSS section), 640x480/800x600/1024x768 at \
+              16/32 bpp matching _data\\GameSetup.txt (default 800x600x32), and C:/D: with \
+              Joliet for LEGO Island 2/, D:\\LEGOMEDIA, and Movies/*.mpg (#427)",
     },
     installed: Installed::Cabinet(CABINET_DIR),
     // `LEGO Island 2.exe` imports zero `ADVAPI32.dll` / `Reg*` functions.
     registry: &[],
-    // Where the installer places the game under Program Files.
+    // Where the installer places the game under Program Files. Must never
+    // contain `.`: post-`SdLogo.mpg` path handling splits on the first dot in
+    // the install path.
     install_dir: r"C:\Program Files\LEGO Media\LEGO Island 2",
     click_in_a_movie: None,
     pointer_speed: (1.0, 1.0),

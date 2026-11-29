@@ -28,9 +28,13 @@ pub struct EntryImage {
     pub why: &'static str,
 }
 
-/// Join a disc subdirectory (`""` for the disc root) with a relative path.
+/// Join a disc subdirectory (`""` for the disc root) with a relative path,
+/// normalizing separators to `'/'`.
 pub(crate) fn disc_join(dir: &str, name: &str) -> String {
+    let dir = dir.replace('\\', "/");
     let dir = dir.trim_matches('/');
+    let name = name.replace('\\', "/");
+    let name = name.trim_start_matches('/');
     if dir.is_empty() {
         name.to_owned()
     } else {
@@ -442,7 +446,7 @@ pub struct TitleGuide {
     pub summary: &'static str,
     /// Native gameplay framebuffer dimensions `(width, height)`.
     pub resolution: (u32, u32),
-    /// Native gameplay colour depth in bits per pixel (`8` or `16`).
+    /// Native gameplay colour depth in bits per pixel (`8`, `16`, or `32`).
     pub bpp: u32,
     /// Intended presentation rate in Hz (e.g. `60` or `30`).
     pub refresh_hz: u32,
@@ -592,5 +596,19 @@ mod tests {
             let (major, minor) = (windows.version & 0xff, (windows.version >> 8) & 0xff);
             assert_eq!(windows.build >> 16, major << 8 | minor);
         }
+    }
+
+    #[test]
+    fn disc_join_handles_root_subdirs_slashes_and_backslashes() {
+        assert_eq!(disc_join("", "DATA1.HDR"), "DATA1.HDR");
+        assert_eq!(disc_join("", "/DATA1.HDR"), "DATA1.HDR");
+        assert_eq!(disc_join("", "\\DATA1.HDR"), "DATA1.HDR");
+        assert_eq!(disc_join("///", "DATA1.HDR"), "DATA1.HDR");
+        assert_eq!(disc_join("Sub Dir", "DATA1.HDR"), "Sub Dir/DATA1.HDR");
+        assert_eq!(disc_join("/Sub Dir/", "/DATA1.HDR"), "Sub Dir/DATA1.HDR");
+        assert_eq!(
+            disc_join("Sub\\Nested\\", "\\dir\\file.bin"),
+            "Sub/Nested/dir/file.bin"
+        );
     }
 }

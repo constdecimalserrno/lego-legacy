@@ -325,7 +325,7 @@ impl Tree {
         root: &str,
     ) -> Result<usize, crate::cabinet::CabinetError> {
         let cabinet = crate::cabinet::Cabinet::open(header)?;
-        let cab_dir = data_stem.rsplit_once('/').map_or("", |(d, _)| d);
+        let cab_dir = data_stem.rsplit_once(['/', '\\']).map_or("", |(d, _)| d);
         let mut declared = 0;
         for (index, entry) in cabinet.entries().iter().enumerate() {
             let guest = entry.guest_path(root);
@@ -343,11 +343,7 @@ impl Tree {
             if entry.in_cabinet() {
                 self.files.insert(Self::key(&guest), Source::Packed(index));
             } else {
-                let rel = if entry.directory.is_empty() {
-                    entry.name.clone()
-                } else {
-                    format!("{}/{}", entry.directory.replace('\\', "/"), entry.name)
-                };
+                let rel = crate::title::disc_join(&entry.directory, &entry.name);
                 let on_disc = crate::title::disc_join(cab_dir, &rel);
                 self.files.insert(Self::key(&guest), Source::Disc(on_disc));
             }
@@ -435,9 +431,9 @@ impl Tree {
 
     /// Install a title on the declared machine's disc as its setup would have,
     /// from the pressing itself rather than by running the setup (#16), and
-    /// put the pressing in the drive. The pressing was opened by its primary
-    /// tree's names, as the launcher reads it; from here it is read as the
-    /// title declares (#144). How many files it declared.
+    /// put the pressing in the drive. Enables Joliet idempotently when the
+    /// title declares `joliet: true` (#144), whether or not the caller already
+    /// switched the image. Returns how many files it declared.
     ///
     /// The machine and the tests build a title's tree this one way.
     ///
@@ -453,19 +449,21 @@ impl Tree {
         }
         let installed = match title.installed {
             crate::title::Installed::Cabinet(dir) => {
-                let header = iso.read(&crate::title::disc_join(dir, "DATA1.HDR"))?;
+                let header = iso
+                    .read(&crate::title::disc_join(dir, "DATA1.HDR"))
+                    .map_err(|e| iso.wall().unwrap_or_else(|| e.to_string()))?;
                 self.set_cabinet(
                     &header,
                     &crate::title::disc_join(dir, "DATA"),
                     title.install_dir,
                 )?
             }
-            crate::title::Installed::Copied(from) => {
-                self.set_copied(&mut iso, from, title.install_dir)?
-            }
-            crate::title::Installed::Expanded { archive, beside } => {
-                self.set_expanded(&mut iso, archive, beside, title.install_dir)?
-            }
+            crate::title::Installed::Copied(from) => self
+                .set_copied(&mut iso, from, title.install_dir)
+                .map_err(|e| iso.wall().unwrap_or_else(|| e.to_string()))?,
+            crate::title::Installed::Expanded { archive, beside } => self
+                .set_expanded(&mut iso, archive, beside, title.install_dir)
+                .map_err(|e| iso.wall().map_or(e, Into::into))?,
         };
         self.set_disc(iso);
         Ok(installed)

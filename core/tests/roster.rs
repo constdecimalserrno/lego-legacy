@@ -6,7 +6,7 @@
 
 use lego_legacy_core::hash;
 use lego_legacy_core::roster::{self, Found};
-use lego_legacy_core::title::{EntryImage, Kept};
+use lego_legacy_core::title::{Declared, EntryImage, Kept};
 use lego_legacy_core::Title;
 
 const SYNTHETIC_IMAGE: EntryImage = EntryImage {
@@ -227,4 +227,139 @@ fn find_bank_reports_missing_and_damaged_rips_without_a_disc() {
             && err.contains("; the bad-dir rip will not give it up:"),
         "both present-rip failures reported in order: {err}"
     );
+}
+
+/// `roster::look_for` enables Joliet before reading a subdirectory cabinet
+/// entry image, and preserves CDFS `#144 q2` walls when a `joliet: true` title
+/// looks up a primary-only 8.3 path (#427).
+#[test]
+fn look_for_reads_joliet_subdirectory_cabinet_and_surfaces_primary_only_wall() {
+    const SECTOR: usize = 2048;
+    fn record(name: &[u8], at: usize, len: usize, dir: bool) -> Vec<u8> {
+        let mut r = vec![0u8; 33];
+        r[2..6].copy_from_slice(&(at as u32).to_le_bytes());
+        r[10..14].copy_from_slice(&(len as u32).to_le_bytes());
+        r[25] = if dir { 2 } else { 0 };
+        r[32] = name.len() as u8;
+        r.extend_from_slice(name);
+        r.resize(r.len().next_multiple_of(2), 0);
+        r[0] = r.len() as u8;
+        r
+    }
+    fn ucs2(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_be_bytes).collect()
+    }
+
+    // Minimal version 5 cabinet holding `game.bin` ("hello") in DATA1.CAB.
+    let stored = [1, 5, 0, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o'];
+    let mut data = vec![0u8; 16];
+    let offset = data.len() as u32;
+    data.extend_from_slice(&[stored.len() as u8, 0]);
+    data.extend_from_slice(&stored);
+    let compressed = (data.len() - offset as usize) as u32;
+    let (descriptor, table) = (0x20usize, 0x60usize);
+    let mut header = vec![0u8; table + 0x240];
+    let mut put_u32 = |at: usize, v: u32| header[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put_u32(0x04, 0x0100_5201);
+    put_u32(0x0c, descriptor as u32);
+    put_u32(descriptor + 0x0c, (table - descriptor) as u32);
+    put_u32(descriptor + 0x1c, 1);
+    put_u32(descriptor + 0x28, 1);
+    put_u32(table, 0x1f0);
+    put_u32(table + 4, 0x40);
+    put_u32(table + 0x40, 0x200);
+    put_u32(table + 0x4a, 5);
+    put_u32(table + 0x4e, compressed);
+    put_u32(table + 0x66, offset);
+    header[..4].copy_from_slice(b"ISc(");
+    header[table + 0x48] = 4;
+    header[table + 0x200..table + 0x208].copy_from_slice(b"game.bin");
+
+    // ISO with PVD dir `SUB_DIR` and Joliet dir `Sub Dir` holding the cabinet.
+    let files: &[(&str, &[u8])] = &[("DATA1.HDR", &header), ("DATA1.CAB", &data)];
+    let mut image = vec![0u8; (23 + files.len()) * SECTOR];
+    image[16 * SECTOR] = 1;
+    image[17 * SECTOR] = 2;
+    image[18 * SECTOR] = 255;
+    for d in [16, 17, 18] {
+        image[d * SECTOR + 1..d * SECTOR + 6].copy_from_slice(b"CD001");
+    }
+    image[17 * SECTOR + 88..17 * SECTOR + 91].copy_from_slice(b"%/E");
+
+    let pvd_root_rec = record(&[0], 19, SECTOR, true);
+    image[16 * SECTOR + 156..16 * SECTOR + 156 + pvd_root_rec.len()].copy_from_slice(&pvd_root_rec);
+    let mut pvd_root = pvd_root_rec;
+    pvd_root.extend(record(&[1], 19, SECTOR, true));
+    pvd_root.extend(record(b"SUB_DIR", 20, SECTOR, true));
+    image[19 * SECTOR..19 * SECTOR + pvd_root.len()].copy_from_slice(&pvd_root);
+    let mut pvd_sub = record(&[0], 20, SECTOR, true);
+    pvd_sub.extend(record(&[1], 19, SECTOR, true));
+
+    let jol_root_rec = record(&[0], 21, SECTOR, true);
+    image[17 * SECTOR + 156..17 * SECTOR + 156 + jol_root_rec.len()].copy_from_slice(&jol_root_rec);
+    let mut jol_root = jol_root_rec;
+    jol_root.extend(record(&[1], 21, SECTOR, true));
+    jol_root.extend(record(&ucs2("Sub Dir"), 22, SECTOR, true));
+    image[21 * SECTOR..21 * SECTOR + jol_root.len()].copy_from_slice(&jol_root);
+    let mut jol_sub = record(&[0], 22, SECTOR, true);
+    jol_sub.extend(record(&[1], 21, SECTOR, true));
+
+    for (n, (file, bytes)) in files.iter().enumerate() {
+        let at = 23 + n;
+        pvd_sub.extend(record(
+            format!("{file};1").as_bytes(),
+            at,
+            bytes.len(),
+            false,
+        ));
+        jol_sub.extend(record(&ucs2(&format!("{file};1")), at, bytes.len(), false));
+        image[at * SECTOR..at * SECTOR + bytes.len()].copy_from_slice(bytes);
+    }
+    image[20 * SECTOR..20 * SECTOR + pvd_sub.len()].copy_from_slice(&pvd_sub);
+    image[22 * SECTOR..22 * SECTOR + jol_sub.len()].copy_from_slice(&jol_sub);
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("joliet-subdir-roster");
+    std::fs::create_dir_all(dir.join("p")).expect("dir");
+    std::fs::write(dir.join("p/p.iso"), image).expect("write iso");
+    let disc_dir: &'static str = Box::leak(dir.display().to_string().into_boxed_str());
+    let digest: &'static str = Box::leak(hash::sha256_hex(b"hello").into_boxed_str());
+
+    let runnable = Title {
+        image: EntryImage {
+            disc_dir,
+            pressing: "p",
+            path: "game.bin",
+            kept: Kept::Cabinet("Sub Dir"),
+            sha256: digest,
+            why: "synthetic Joliet subdirectory cabinet",
+        },
+        declared: Declared {
+            joliet: true,
+            ..Title::STUB.declared
+        },
+        ..SYNTHETIC_TITLE
+    };
+    assert_eq!(
+        roster::look_for(&runnable),
+        Found::Runnable {
+            pressing: "p".to_owned()
+        }
+    );
+
+    // Asking for the primary-only 8.3 directory under `joliet: true` must
+    // surface the `#144 q2` CDFS wall rather than a generic NoSuchFile.
+    let primary_only = Title {
+        image: EntryImage {
+            kept: Kept::Cabinet("SUB_DIR"),
+            ..runnable.image
+        },
+        ..runnable
+    };
+    match roster::look_for(&primary_only) {
+        Found::Unreadable { why } => assert!(
+            why.contains("only the primary tree records") && why.contains("#144 q2"),
+            "expected CDFS #144 q2 wall, got: {why}"
+        ),
+        other => panic!("expected Found::Unreadable with CDFS wall, got {other}"),
+    }
 }

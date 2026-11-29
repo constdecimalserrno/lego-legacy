@@ -146,6 +146,9 @@ impl Iso {
     /// # Errors
     /// When the descriptors run past the image.
     pub fn read_joliet(&mut self) -> Result<bool, DiscError> {
+        if self.joliet.is_some() {
+            return Ok(true);
+        }
         // The descriptors follow the primary one, a sector each, up to a
         // terminator, type 255 (ECMA-119 6.7.1). A supplementary one is type
         // 2, with its escape sequences from byte 89 and its root directory's

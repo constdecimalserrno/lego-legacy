@@ -114,7 +114,9 @@ pub fn look_for(title: &Title) -> Found {
     }
     match title.image.read(&mut iso) {
         Ok(bytes) => judge(&title.image, &bytes),
-        Err(e) => Found::Unreadable { why: e.to_string() },
+        Err(e) => Found::Unreadable {
+            why: iso.wall().unwrap_or_else(|| e.to_string()),
+        },
     }
 }
 

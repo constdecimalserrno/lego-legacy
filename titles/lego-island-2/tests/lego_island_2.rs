@@ -118,12 +118,19 @@ fn its_disc_carries_the_label_and_joliet_sentinel_and_movies() {
         Some(0),
         "D:\\LEGOMEDIA sentinel is visible through Joliet"
     );
-    assert_eq!(
-        tree.lies("D:\\LEGO Island 2\\Movies\\LegoSoftware.mpg")
-            .map(|(_, l)| l),
-        Some(6_502_404),
-        "D:\\LEGO Island 2\\Movies\\LegoSoftware.mpg is visible through Joliet"
-    );
+    for (movie, len) in [
+        ("LegoSoftware.mpg", 6_502_404),
+        ("SdLogo.mpg", 6_021_124),
+        ("IntroFmv.mpg", 21_997_572),
+        ("outroFmv.mpg", 23_234_564),
+    ] {
+        assert_eq!(
+            tree.lies(&format!("D:\\LEGO Island 2\\Movies\\{movie}"))
+                .map(|(_, l)| l),
+            Some(len),
+            "D:\\LEGO Island 2\\Movies\\{movie} is visible through Joliet"
+        );
+    }
     assert!(
         tree.wall().is_none(),
         "Joliet disc lookups must not raise a primary-tree wall"
@@ -150,37 +157,36 @@ fn the_declared_tree_unpacks_is6_cabinet_and_verifies_key_files() {
     assert_eq!(exe_pe.entry, 0x0044_0370);
     assert_eq!(exe_pe.size, 0x05a8_a000);
 
-    let mss = tree
-        .read(&format!("{ROOT}\\mss32.dll"))
-        .expect("mss32.dll unpacks from cabinet");
-    assert_eq!(mss.len(), 352_256);
-    assert_eq!(
-        hash::sha256_hex(&mss),
-        "1c63f238077e5136f978ec1d0e74231ef08c06dc362f10bb24b7b8a9878ce249"
-    );
-
-    let setup = tree
-        .read(&format!("{ROOT}\\_data\\GameSetup.txt"))
-        .expect("_data\\GameSetup.txt unpacks from cabinet");
-    assert_eq!(setup.len(), 229);
-    assert_eq!(
-        hash::sha256_hex(&setup),
-        "f587f07fb3293adb5cd234a9c0b04dd86d6d60046babb6149c77cce67d9c9d25"
-    );
-    let setup_text = String::from_utf8_lossy(&setup);
-    assert!(
-        setup_text.contains("Mode 800x600x32"),
-        "GameSetup.txt should declare default mode: {setup_text}"
-    );
-
-    let mp3 = tree
-        .read(&format!("{ROOT}\\redist\\win32\\Mp3dec.asi"))
-        .expect("redist\\win32\\Mp3dec.asi unpacks from cabinet");
-    assert_eq!(mp3.len(), 126_976);
-    assert_eq!(
-        hash::sha256_hex(&mp3),
-        "9bd23f741d04ada08143f3215168910ed252ca90c0787c4ca3e43c1b1abbbc71"
-    );
+    for (rel, len, sha) in [
+        (
+            "mss32.dll",
+            352_256usize,
+            "1c63f238077e5136f978ec1d0e74231ef08c06dc362f10bb24b7b8a9878ce249",
+        ),
+        (
+            "_data\\GameSetup.txt",
+            229,
+            "f587f07fb3293adb5cd234a9c0b04dd86d6d60046babb6149c77cce67d9c9d25",
+        ),
+        (
+            "redist\\win32\\Mp3dec.asi",
+            126_976,
+            "9bd23f741d04ada08143f3215168910ed252ca90c0787c4ca3e43c1b1abbbc71",
+        ),
+    ] {
+        let bytes = tree
+            .read(&format!("{ROOT}\\{rel}"))
+            .unwrap_or_else(|| panic!("{rel} unpacks from cabinet"));
+        assert_eq!(bytes.len(), len, "{rel} length");
+        assert_eq!(hash::sha256_hex(&bytes), sha, "{rel} sha256");
+        if rel == "_data\\GameSetup.txt" {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("Mode 800x600x32"),
+                "GameSetup.txt should declare default mode: {text}"
+            );
+        }
+    }
     assert!(tree.wall().is_none(), "clean cabinet reads must not wall");
 }
 
