@@ -20,3 +20,4 @@ lego-island = { path = "../../titles/lego-island" }
 lego-chess = { path = "../../titles/lego-chess" }
 lego-racers = { path = "../../titles/lego-racers" }
 legoland = { path = "../../titles/legoland" }
+lego-island-2 = { path = "../../titles/lego-island-2" }

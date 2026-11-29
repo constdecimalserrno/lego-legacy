@@ -44,7 +44,7 @@ pub const LEGO_ALPHA_TEAM: Title = Title {
         // A name in the pressing's cabinet, not a path on its disc: this title
         // ships nothing of itself loose (#53).
         path: "LEGOATeam.exe",
-        kept: Kept::Cabinet,
+        kept: Kept::Cabinet(""),
         sha256: "36f77aa72b9345af2667f8e2c2395318bdbc9ac7649d378684a6bb0179eecc01",
         why: "both of this title's pressings carry the same cabinet byte for byte, so the \
               original is taken and the Masterpiece re-release buys nothing but an EA \
@@ -110,7 +110,7 @@ pub const LEGO_ALPHA_TEAM: Title = Title {
     // Nothing of this title is loose on its disc: its executable, its engine
     // DLLs and all eight of its archives are inside the pressing's cabinet
     // (#52), and the declared tree unpacks them from there.
-    installed: Installed::Cabinet,
+    installed: Installed::Cabinet(""),
     // What its installer leaves behind. The title's own executable opens this
     // key with `RegOpenKeyExA` and reads it back; the version is what the
     // installer's own script writes there.

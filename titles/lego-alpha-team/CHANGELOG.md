@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 1.0.1 — 2026-10-18
 
+Updates `Kept::Cabinet` / `Installed::Cabinet` to `Cabinet("")` for `core` 2.0.0's generalized subdirectory cabinet API (#427). No route moved.
+
 Takes `lego-legacy-core` `=2.0.0` (#407): folds `name`, `bank`, `image`, `red_book`, and `guide` inline onto `LEGO_ALPHA_TEAM`, drops the standalone `GUIDE` constant and `core::roster` import, and calls `run::main(&LEGO_ALPHA_TEAM)` / `ControlRig::in_process(&LEGO_ALPHA_TEAM, ...)`. Strictly outside guest state; no route moved.
 
 Re-pinned `adventure-mission-1.route`'s instruction cursor in `tests/alpha_team.rs` (`14,885,345,496` -> `14,885,364,203`, +18,707 instructions / +0.00013%; digest `c91a388b…` -> `700f297c…`) after `core` 1.2.0 (#406) reclaimed `lmiintro.avi`'s `IDirectDrawStreamSample` COM slot at flip 1,631, shifting subsequent guest heap addresses by `-0x18` bytes (final live heap `24,325,048` -> `24,325,040` bytes) and adding one NetImmerse pointer-hash probe step per gameplay frame from `M1010.PUZ` load (flip 3,037) onward. Verified 100% bit-exact parity across `flips` (`4,847`), `declared_millis` (`227,086`), `exited 0`, all 33 sampled PNG screenshots (`--screenshot-every 200` + all 7 `ADV1_KEPT` landmarks + final flip 4,846), every audio check, and `Game.txt` (127 bytes). Crate is already past its `v1.0.0` tag and stays at `1.0.1` until release.

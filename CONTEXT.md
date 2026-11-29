@@ -17,12 +17,12 @@ One game on the roster, identified by the bytes of its entry binary.
 _Avoid_: game, ROM, image, guest as a synonym
 
 **Roster**:
-The exact set of seven titles the emulator is for: `lego-rock-raiders`,
+The exact set of eight titles the emulator is for: `lego-rock-raiders`,
 `hotwheels-stunt-track-driver`, `lego-alpha-team`, `lego-island`, `lego-chess`, `lego-racers`,
-`legoland`.
+`legoland`, `lego-island-2`.
 Four are supported, each by a crate of its own under `titles/`: v1 is the first three, and
-`lego-island` joined them at its own 1.0.0 (#112). `lego-chess` (#142), `lego-racers` (#369), and
-`legoland` (#393) each have their crate and are in progress. Support is per title, never inferred
+`lego-island` joined them at its own 1.0.0 (#112). `lego-chess` (#142), `lego-racers` (#369),
+`legoland` (#393), and `lego-island-2` (#427) each have their crate and are in progress. Support is per title, never inferred
 from a hardware standard.
 _Avoid_: compatibility list, catalogue, platform support, the collection
 

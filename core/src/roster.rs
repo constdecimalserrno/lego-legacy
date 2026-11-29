@@ -107,6 +107,11 @@ pub fn look_for(title: &Title) -> Found {
         }
         Err(e) => return Found::Unreadable { why: e.to_string() },
     };
+    if title.declared.joliet {
+        if let Err(e) = iso.read_joliet() {
+            return Found::Unreadable { why: e.to_string() };
+        }
+    }
     match title.image.read(&mut iso) {
         Ok(bytes) => judge(&title.image, &bytes),
         Err(e) => Found::Unreadable { why: e.to_string() },

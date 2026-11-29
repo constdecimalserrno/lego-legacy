@@ -2,7 +2,7 @@
 //!
 //! Consumes `lego_legacy_catalog::TITLES` and each title's single-source
 //! `Title` declaration. Covers:
-//! - all 7 titles' unique keys, unique display names, valid hashes, guides,
+//! - all 8 titles' unique keys, unique display names, valid hashes, guides,
 //!   `/api/meta`, `/api/controls`, `/api/goals` JSON serialization, and MIDI
 //!   bank declarations;
 //! - real-disc `roster::{look_for, find_bank}` checks (loose, cabinet, IS3,
@@ -36,7 +36,7 @@ const ROCK_RAIDERS_WRAPPED: Title = Title {
 
 #[test]
 fn every_title_in_the_catalog_has_unique_identity_valid_image_and_populated_guide() {
-    assert_eq!(TITLES.len(), 7);
+    assert_eq!(TITLES.len(), 8);
     let expected_order = [
         "lego-rock-raiders",
         "hotwheels-stunt-track-driver",
@@ -45,6 +45,7 @@ fn every_title_in_the_catalog_has_unique_identity_valid_image_and_populated_guid
         "lego-chess",
         "lego-racers",
         "legoland",
+        "lego-island-2",
     ];
     let actual_order: Vec<&str> = TITLES.iter().map(|t| t.key).collect();
     assert_eq!(actual_order, expected_order);

@@ -35,6 +35,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lego-island-2"
+version = "0.1.0"
+dependencies = [
+ "lego-legacy-core",
+]
+
+[[package]]
 name = "lego-legacy-catalog"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +49,7 @@ dependencies = [
  "lego-alpha-team",
  "lego-chess",
  "lego-island",
+ "lego-island-2",
  "lego-legacy-core",
  "lego-racers",
  "lego-rock-raiders",

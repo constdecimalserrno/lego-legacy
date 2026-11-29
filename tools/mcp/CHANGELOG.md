@@ -18,3 +18,4 @@ Initial zero-crate `lego-mcp` stdio JSON-RPC 2.0 MCP server (#312):
 - Adds `lego-racers` to `game_launch`'s `title` schema examples (#369).
 - Adds `legoland` to `game_launch`'s `title` schema examples (#393).
 - Decouples `game_launch`'s `title` schema description from hardcoded title lists, pointing callers at `lego-legacy --help` while keeping zero `core`/`catalog` dependencies (#407).
+- Adds `lego-island-2` to `tests/mcp_integration.rs`'s hardcoded-title-key schema guard (#427).

@@ -1,0 +1,12 @@
+# Changelog: lego-island-2
+
+One heading per version, newest first. What each part of a title's version means is in
+[ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
+
+## 0.1.0 — 2026-11-29
+
+Initial roster crate for LEGO Island 2 (`titles/lego-island-2`, #427), running on `lego-legacy-core` `=2.0.0`:
+
+- Declares `LEGO_ISLAND_2` for the unwrapped `original` 2001 pressing (`LEGO Island 2.exe`, SHA-256 `117c111d8de6ce6179c70b2ff88f74766a3417b9997e83b186e1c56fca873198`) packed inside the Joliet subdirectory InstallShield 6.22 cabinet (`LEGO Island 2/data1.hdr`, `data1.cab`, `data2.cab`, `3,153` entries).
+- Declares Windows 98 SE, Pentium II 450, 128 MB RAM (accommodating the executable's `89.5` MB `.data` BSS / `90.54` MB PE image), `640x480`/`800x600`/`1024x768` at 16/32 bpp (`_data\GameSetup.txt` defaults to `800x600x32`), Joliet CDFS (`D:\LEGOMEDIA` and `D:\LEGO Island 2\Movies\*.mpg`), `registry: &[]`, `install_dir: "C:\\Program Files\\LEGO Media\\LEGO Island 2"`, and initial `TitleGuide` metadata.
+- Adds disc-less and real-disc integration tests covering pressing lookup, wrong-digest refusal, Joliet disc visibility, IS6.22 cabinet extraction (`LEGO Island 2.exe`, `mss32.dll`, `_data\GameSetup.txt`, `redist\win32\Mp3dec.asi`), and deterministic cold boot to the first unimplemented Win32 wall (`KERNEL32.dll!GetWindowsDirectoryA` called from `0x40001d12` inside `mss32.dll`, cursor `14,352`, flips `0`, `state_digest` `5876729df0b29ead…`).

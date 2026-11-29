@@ -584,6 +584,7 @@ mod tests {
             "hotwheels-stunt-track-driver",
             "lego-racers",
             "legoland",
+            "lego-island-2",
         ];
 
         fn scan_dir(

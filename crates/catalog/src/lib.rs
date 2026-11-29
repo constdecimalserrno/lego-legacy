@@ -9,6 +9,7 @@ pub use hotwheels_stunt_track_driver::HOT_WHEELS_STUNT_TRACK_DRIVER;
 pub use lego_alpha_team::LEGO_ALPHA_TEAM;
 pub use lego_chess::{GM16, LEGO_CHESS};
 pub use lego_island::LEGO_ISLAND;
+pub use lego_island_2::LEGO_ISLAND_2;
 use lego_legacy_core::Title;
 pub use lego_racers::LEGO_RACERS;
 pub use lego_rock_raiders::ROCK_RAIDERS;
@@ -16,7 +17,7 @@ pub use legoland::LEGOLAND;
 
 /// Every supported title in the workspace, in the order they joined:
 /// LEGO Rock Raiders, Hot Wheels Stunt Track Driver, LEGO Alpha Team,
-/// LEGO Island, LEGO Chess, LEGO Racers, and LEGOLAND.
+/// LEGO Island, LEGO Chess, LEGO Racers, LEGOLAND, and LEGO Island 2.
 pub const TITLES: &[&Title] = &[
     &ROCK_RAIDERS,
     &HOT_WHEELS_STUNT_TRACK_DRIVER,
@@ -25,4 +26,5 @@ pub const TITLES: &[&Title] = &[
     &LEGO_CHESS,
     &LEGO_RACERS,
     &LEGOLAND,
+    &LEGO_ISLAND_2,
 ];

@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-11-26
 
+Updates `Kept::Cabinet` / `Installed::Cabinet` to `Cabinet("")` for `core` 2.0.0's generalized subdirectory cabinet API (#427). No route moved.
+
 Takes `lego-legacy-core` `=2.0.0` (#407): folds `name`, `bank`, `image`, `red_book`, and `guide` inline onto `LEGO_RACERS`, drops the standalone `GUIDE` constant and `core::roster` import, moves the wrapped-disc pressing fixture into `tests/lego_racers.rs`, and calls `run::main(&LEGO_RACERS)` / `ControlRig::in_process(&LEGO_RACERS, ...)`. Strictly outside guest state; no route moved.
 
 Migrates `tests/cursor_alignment.rs` onto `lego_legacy_core::testkit::spectator` (`ControlRig::in_process`, draining `SpectatorClient`, `crosshair_center`, `count_diff_pixels`), deleting duplicated PNG decoding, crosshair detection, HTTP/1.1, RFC 6455 WS v2 / XOR-RLE, and RAII rig boilerplate while preserving every `/api/{meta,controls,goals}`, Main Menu, `/watch` Human Take Over Circuit Select/Build Menu, and post-race reset alignment assertion (#411). Strictly outside guest state; no route moved.

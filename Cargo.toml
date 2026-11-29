@@ -13,6 +13,7 @@ members = [
     "titles/lego-chess",
     "titles/lego-racers",
     "titles/legoland",
+    "titles/lego-island-2",
 ]
 
 # ADR-0001: zero external crates, forever. Nothing may appear here or in any

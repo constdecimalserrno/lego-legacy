@@ -30,7 +30,7 @@ pub const LEGO_RACERS: Title = Title {
         // `DATA1.CAB`), beside `GolDP.dll` and `LEGO.JAM`: nothing of the game
         // itself lies loose on the disc (#369).
         path: "LEGORacers.exe",
-        kept: Kept::Cabinet,
+        kept: Kept::Cabinet(""),
         sha256: "dcaea5ff899a34e7fbf95f3daefed16f55a1c9cd091b246e9fe71d83a2bf6597",
         why: "the original 1999 pressing packs a 239 KB SafeDisc v1 wrapper (LEGORacers.exe) \
               beside an encrypted 802 KB LEGORacers.icd in DATA1.CAB with 9,248 bad sectors on \
@@ -73,7 +73,7 @@ pub const LEGO_RACERS: Title = Title {
     // `GolDP.dll`, `LEGO.JAM`, all 50 `.tun` tracks, and all 3 intro `.avi`
     // files are packed inside the pressing's InstallShield 5 cabinet
     // (`DATA1.HDR` + `DATA1.CAB`, 56 entries at the install root).
-    installed: Installed::Cabinet,
+    installed: Installed::Cabinet(""),
     // The binary's sole registry read (`0x414f40`) queries `LangID` (DWORD)
     // under `HKLM\Software\LEGO Media\Games\LEGO Racers\0.90.000` and defaults
     // cleanly to `0` (English) when the key is absent.

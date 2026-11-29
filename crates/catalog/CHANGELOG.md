@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a crate's version means
 
 ## 0.1.0 — 2026-11-28
 
+Adds `lego-island-2` (`LEGO_ISLAND_2`) as the eighth title in `TITLES` (`crates/catalog/{Cargo.toml,src/lib.rs,tests/catalog.rs}`, #427).
+
 Initial consumer-only title catalog crate (`crates/catalog`, #407), keeping `core` 100% free of hardcoded title declarations (Golden Rule 4) and strictly acyclic (`launcher -> catalog -> titles/* -> core`):
 
 - Collects all 7 title crates (`lego-rock-raiders`, `hotwheels-stunt-track-driver`, `lego-alpha-team`, `lego-island`, `lego-chess`, `lego-racers`, `legoland`) via workspace `path =` dependencies (no `=version` pins on titles) and pins `lego-legacy-core = "=2.0.0"`.

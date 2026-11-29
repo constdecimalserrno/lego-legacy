@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of the launcher's version 
 
 ## 1.2.0 — 2026-10-21
 
+Lists LEGO Island 2 as the eighth title via `lego_legacy_catalog::TITLES`, resolving `island` to `lego-island` and `island-2` / `lego-island-2` to `lego-island-2` when its `original` rip is present (#427).
+
 Reads all supported titles from `lego_legacy_catalog::TITLES` (`&'static Title`) instead of `core::roster::ROSTER` and pins `lego-legacy-core = "=2.0.0"` (#407); CLI behavior and output are unchanged.
 
 Lists LEGOLAND as the seventh title via `core::roster::ROSTER` and starts it as `lego-legacy legoland` when its `masterpiece-legoland` rip is present (#393).

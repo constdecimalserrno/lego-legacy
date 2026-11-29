@@ -325,6 +325,7 @@ impl Tree {
         root: &str,
     ) -> Result<usize, crate::cabinet::CabinetError> {
         let cabinet = crate::cabinet::Cabinet::open(header)?;
+        let cab_dir = data_stem.rsplit_once('/').map_or("", |(d, _)| d);
         let mut declared = 0;
         for (index, entry) in cabinet.entries().iter().enumerate() {
             let guest = entry.guest_path(root);
@@ -342,11 +343,12 @@ impl Tree {
             if entry.in_cabinet() {
                 self.files.insert(Self::key(&guest), Source::Packed(index));
             } else {
-                let on_disc = if entry.directory.is_empty() {
+                let rel = if entry.directory.is_empty() {
                     entry.name.clone()
                 } else {
                     format!("{}/{}", entry.directory.replace('\\', "/"), entry.name)
                 };
+                let on_disc = crate::title::disc_join(cab_dir, &rel);
                 self.files.insert(Self::key(&guest), Source::Disc(on_disc));
             }
             declared += 1;
@@ -450,9 +452,13 @@ impl Tree {
             iso.read_joliet()?;
         }
         let installed = match title.installed {
-            crate::title::Installed::Cabinet => {
-                let header = iso.read("DATA1.HDR")?;
-                self.set_cabinet(&header, "DATA", title.install_dir)?
+            crate::title::Installed::Cabinet(dir) => {
+                let header = iso.read(&crate::title::disc_join(dir, "DATA1.HDR"))?;
+                self.set_cabinet(
+                    &header,
+                    &crate::title::disc_join(dir, "DATA"),
+                    title.install_dir,
+                )?
             }
             crate::title::Installed::Copied(from) => {
                 self.set_copied(&mut iso, from, title.install_dir)?

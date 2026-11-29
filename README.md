@@ -15,6 +15,7 @@ one seam, and each operating system is one backend. macOS has its backend today;
 | LEGO Chess | In progress ([#142](https://github.com/constdecimalserrno/lego-legacy/issues/142)): a route reaches its throne room, where the King speaks; typing a name waits on [#157](https://github.com/constdecimalserrno/lego-legacy/issues/157) |
 | LEGO Racers | In progress ([#369](https://github.com/constdecimalserrno/lego-legacy/issues/369)): on the roster with its crate (`masterpiece-racers` pressing); first-light bringup is next |
 | LEGOLAND | In progress ([#393](https://github.com/constdecimalserrno/lego-legacy/issues/393)): on the roster with its crate (`masterpiece-legoland` pressing); first-light bringup is next |
+| LEGO Island 2 | In progress ([#427](https://github.com/constdecimalserrno/lego-legacy/issues/427)): on the roster with its crate (`original` pressing); first-light bringup is next |
 
 It is not a reimplementation of any game and not a general PC emulator. It runs each title's own
 retail executable: an x86 interpreter for the guest's code, and the Win32 and DirectX calls the
@@ -88,6 +89,7 @@ on an unmounted disc).
 | LEGO Racers | `game-data/racers/masterpiece-racers/masterpiece-racers.iso` | The **Masterpiece** re-release. The original 1999 pressing's cabinet-packed executable is wrapped in SafeDisc v1 copy protection beside `LEGORacers.icd`, which is recognised and refused, never bypassed ([ADR-0006](docs/adr/0006-a-title-may-be-two-pressings.md)). |
 | LEGO Racers original (tests only) | `game-data/racers/racers/racers.iso` | The original 1999 pressing's data track. Needed only by the tests that check its cabinet-packed SafeDisc wrapper is named and refused; the game never runs from it. |
 | LEGOLAND | `game-data/legoland/masterpiece-legoland/masterpiece-legoland.iso` | The **Masterpiece** re-release. Unwrapped `Legoland.exe` is unpacked from InstallShield 3 `main.z` (`331` members); `Legoland.res`, `Graphics1.res`, `Graphics2.res`, `Speech\*.wav`, and fullscreen `.avi` movies are read from disc through Joliet. |
+| LEGO Island 2 | `game-data/lego-island-2/original/original.iso` | The original 2001 retail pressing. Unwrapped `LEGO Island 2.exe` and game data are unpacked from the Joliet subdirectory InstallShield 6.22 cabinet (`LEGO Island 2/data1.hdr`, `data1.cab`, `data2.cab`, `3,153` entries); `D:\LEGOMEDIA` and `D:\LEGO Island 2\Movies\*.mpg` are read from disc through Joliet. |
 
 Roland licenses `GM16.DLS` "under Microsoft's End User License Agreement for use with Microsoft
 operating system products only. All other uses require a separate written license from Roland."

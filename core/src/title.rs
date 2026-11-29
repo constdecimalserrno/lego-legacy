@@ -28,6 +28,16 @@ pub struct EntryImage {
     pub why: &'static str,
 }
 
+/// Join a disc subdirectory (`""` for the disc root) with a relative path.
+pub(crate) fn disc_join(dir: &str, name: &str) -> String {
+    let dir = dir.trim_matches('/');
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
 impl EntryImage {
     /// Read this image out of a pressing, wherever it is kept.
     ///
@@ -41,15 +51,15 @@ impl EntryImage {
                 let bytes = iso.read(archive)?;
                 Ok(crate::is3::Archive::open(&bytes)?.read(&bytes, self.path)?)
             }
-            Kept::Cabinet => {
-                let header = iso.read("DATA1.HDR")?;
+            Kept::Cabinet(dir) => {
+                let header = iso.read(&disc_join(dir, "DATA1.HDR"))?;
                 let cabinet = crate::cabinet::Cabinet::open(&header)?;
                 let entry = cabinet
                     .find(self.path)
                     .ok_or_else(|| format!("the cabinet does not hold {}", self.path))?
                     .clone();
                 let span = iso.read_range(
-                    &format!("DATA{}.CAB", entry.volume),
+                    &disc_join(dir, &format!("DATA{}.CAB", entry.volume)),
                     entry.offset,
                     entry.compressed as usize,
                 )?;
@@ -64,9 +74,10 @@ impl EntryImage {
 pub enum Kept {
     /// On the disc as a file of its own.
     Loose,
-    /// In the pressing's InstallShield 5/6 cabinet, by the name its header
-    /// gives it (#53).
-    Cabinet,
+    /// In the pressing's InstallShield 5/6 cabinet under the given disc
+    /// subdirectory (`""` for the disc root), by the name its header gives it
+    /// (#53, #427).
+    Cabinet(&'static str),
     /// Imploded in the InstallShield 3 archive on the disc named here, by its
     /// path in it (#143).
     Imploded(&'static str),
@@ -164,8 +175,9 @@ pub const WINDOWS_95: Windows = Windows {
 /// other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installed {
-    /// Unpacked out of the pressing's InstallShield cabinet (#16).
-    Cabinet,
+    /// Unpacked out of the pressing's InstallShield cabinet under the given
+    /// disc subdirectory (`""` for the disc root) (#16, #427).
+    Cabinet(&'static str),
     /// Copied whole out of a directory of the disc, which is what an
     /// installer does for a title that ships its files loose.
     Copied(&'static str),
@@ -294,7 +306,7 @@ impl Title {
             why: "the stub guest asks the machine nothing, and these are the roster's own \
                   baseline values rather than anything measured for it",
         },
-        installed: Installed::Cabinet,
+        installed: Installed::Cabinet(""),
         registry: &[],
         install_dir: "C:\\STUB",
         click_in_a_movie: None,

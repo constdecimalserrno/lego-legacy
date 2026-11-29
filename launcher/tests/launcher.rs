@@ -79,6 +79,7 @@ fn no_args_renders_plain_ascii_banner_and_roster_only_when_piped() {
         "LEGO Chess",
         "LEGO Racers",
         "LEGOLAND",
+        "LEGO Island 2",
     ] {
         assert!(
             stdout.contains(expected),
@@ -166,6 +167,7 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
             "lego-chess",
             "lego-racers",
             "legoland",
+            "lego-island-2",
         ],
     );
 
@@ -179,6 +181,12 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
         ),
         (&["chess", "--headless"], "lego-chess", "--headless"),
         (&["island"], "lego-island", ""),
+        (&["island-2", "--headless"], "lego-island-2", "--headless"),
+        (
+            &["lego-island-2", "--headless"],
+            "lego-island-2",
+            "--headless",
+        ),
         (&["alpha-team", "--audio"], "lego-alpha-team", "--audio"),
         (
             &["rock-raiders", "--route", "m1.route"],
@@ -304,5 +312,29 @@ fn piped_picker_lists_legoland_seventh_and_ready_when_disc_is_present() {
     assert!(
         stdout.contains("BIN=legoland ARGS=--headless"),
         "expected piped picker choice 7 to launch legoland:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_picker_lists_lego_island_2_eighth_and_ready_when_disc_is_present() {
+    let Some(stdout) = run_piped_picker(
+        "piped-picker-lego-island-2",
+        "lego-island-2",
+        "lego-island-2/original/original.iso",
+        &["--headless"],
+        "8\n",
+    ) else {
+        return;
+    };
+    assert!(
+        stdout.lines().any(|l| {
+            l.contains("8. LEGO Island 2") && l.contains("[ready]") && l.contains("original")
+        }),
+        "expected `8. LEGO Island 2` ready from original:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("BIN=lego-island-2 ARGS=--headless"),
+        "expected piped picker choice 8 to launch lego-island-2:\n{stdout}"
     );
 }

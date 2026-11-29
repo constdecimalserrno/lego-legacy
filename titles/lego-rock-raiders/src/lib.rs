@@ -80,7 +80,7 @@ pub const ROCK_RAIDERS: Title = Title {
     },
     // This pressing ships its data in an InstallShield cabinet, which the
     // declared tree unpacks from (#16).
-    installed: Installed::Cabinet,
+    installed: Installed::Cabinet(""),
     // Its installer writes nothing this title reads back.
     registry: &[],
     // Where this title's installer puts it, spelled the way the guest will

@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of core's version means is
 
 ## 2.0.0 — 2026-11-28
 
+Subdirectory InstallShield 5/6 cabinet support and Joliet entry-image lookup (`core/src/{title,install,roster,machine,control/meta}.rs`, `core/tests/install.rs`, #427), strictly generic with zero title keys in `core/src/`:
+
+- **Subdirectory cabinets (`core/src/title.rs`, `core/src/install.rs`):** Generalizes `Kept::Cabinet` and `Installed::Cabinet` to `Cabinet(&'static str)` (`""` for disc root, subdirectory path otherwise), joining `DATA1.HDR`, `DATA{n}.CAB`, and loose cabinet-adjacent disc paths cleanly via `title::disc_join` so root and subdirectory cabinets share one code path.
+- **Joliet entry-image lookup (`core/src/roster.rs`, `core/src/machine.rs`):** Enables `iso.read_joliet()` before `title.image.read(&mut iso)` whenever `title.declared.joliet` is true, so entry images inside Joliet-only subdirectories resolve identically in `roster::look_for`, `Machine::load_title`, and `Tree::install`.
+- **Golden Rule 4 guard (`core/src/control/meta.rs`):** Adds `"lego-island-2"` to `forbidden_keys`.
+
 DirectInput `GetDeviceState` `DIERR_NOTACQUIRED` enforcement and `/watch` Take Over cursor hiding (`core/src/win32/dinput.rs`, `core/src/control/{watch.html,spectator.rs}`, #397), strictly generic and true to Windows with zero new `State` fields and zero title keying:
 
 - **`IDirectInputDeviceA::GetDeviceState` (`core/src/win32/dinput.rs`):** Returns `DIERR_NOTACQUIRED` (`0x8007_000c`) until `Acquire()` succeeds (without consuming pending mouse deltas), matching real Windows DirectInput so titles that lazily `Acquire()` on `DIERR_NOTACQUIRED` acquire `DISCL_EXCLUSIVE` `GUID_SysMouse` authentically and keep `State::pointer_shown() == false` (with `cursor_visible == true`).
