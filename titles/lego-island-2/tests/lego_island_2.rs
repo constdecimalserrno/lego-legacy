@@ -1,9 +1,11 @@
 //! LEGO Island 2, run headless from the player's rip: the launcher finding the
 //! original pressing, its Joliet subdirectory InstallShield 6.22 cabinet tree
 //! (`LEGO Island 2/data1.hdr`, `data1.cab`, `data2.cab`), Joliet disc sentinel
-//! and movie paths, and deterministic first-light replay to the animated 3D
-//! Main Menu, interactive `QUIT` -> `OK` clean exit 0, and `LLSNAP v2` cold
-//! snapshot round-trip parity (#427, #428).
+//! and movie paths, deterministic first-light replay to the animated 3D Main
+//! Menu, playable LEGO Island 3D hub + Infomaniac dialogue + `Save00.lgo` save
+//! / cold-restart reload + Skate Park (`z01BPK`) half-pipe minigame, custom-DLS
+//! DirectMusic zone transitions, Miles SFX / MP3 speech, and `LLSNAP v2` cold
+//! snapshot round-trip parity (#427–#432).
 //!
 //! Disc tests need the player's own rip under `game-data/`. Without it the
 //! disc tests print a skip line and pass, which is a gate that did not run
@@ -25,6 +27,78 @@ use lego_legacy_core::{disc, hash, mpeg1, pe, testkit, Title};
 
 const ROOT: &str = LEGO_ISLAND_2.install_dir;
 const FIRST_LIGHT_BUDGET: u64 = 2_000_000_000;
+const HUB_BUDGET: u64 = 25_000_000_000;
+const RELOAD_BUDGET: u64 = 12_000_000_000;
+
+const PROFILE_DIR_REL: &str = "profile/C/PROGRAM FILES/LEGO MEDIA/LEGO ISLAND 2/_DATA";
+const SAVE_LEN: usize = 334_988;
+const SAVE_HEADER: &[u8; 4] = b"\x66\x6a\x03\x00";
+
+const RELOAD_SAVE_ROUTE: &str = "\
+#lego-legacy-route 1
+flip 580 key Space down
+flip 582 key Space up
+flip 600 down left
+flip 602 up left
+flip 2105 key Return down
+flip 2107 key Return up
+flip 2115 key Down down
+flip 2117 key Down up
+flip 2123 key Return down
+flip 2125 key Return up
+flip 2135 key Return down
+flip 2137 key Return up
+flip 2145 key Down down
+flip 2147 key Down up
+flip 2155 key Return down
+flip 2157 key Return up
+flip 6510 key Left down
+flip 6535 key Left up
+flip 6550 key Escape down
+flip 6552 key Escape up
+flip 6560 key Up down
+flip 6562 key Up up
+flip 6570 key Return down
+flip 6572 key Return up
+flip 6582 key Down down
+flip 6584 key Down up
+flip 6592 key Return down
+flip 6594 key Return up
+flip 8320 key Down down
+flip 8322 key Down up
+flip 8328 key Down down
+flip 8330 key Down up
+flip 8336 key Down down
+flip 8338 key Down up
+flip 8344 key Return down
+flip 8346 key Return up
+flip 8354 key Down down
+flip 8356 key Down up
+flip 8364 key Return down
+flip 8366 key Return up
+";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("li2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn pcm_rms_peak(samples: &[i16]) -> (f64, i32) {
     if samples.is_empty() {
@@ -52,6 +126,7 @@ fn pcm_in_flip_window(host: &Headless, min_flip: u64, max_flip: u64) -> Vec<i16>
 fn assert_snapshot_round_trip(
     tag: &str,
     route: &Route,
+    budget: u64,
     snap_flip: u64,
     expected_finish: &Finish,
     expected_digest: &str,
@@ -65,18 +140,24 @@ fn assert_snapshot_round_trip(
     let mut machine_a = Machine::new(&LEGO_ISLAND_2, &mut host_a).expect("machine");
     machine_a.load_title(&LEGO_ISLAND_2).expect("load title");
     machine_a.route = Some(route.clone());
+    machine_a.snapshot_every = Some(snap_flip);
     machine_a.tree.set_profile(data_root.join("a"));
     let mut log_a = RunLog::create(&format!("{tag}-a"), Trace::Off).expect("log");
     let dir_a = log_a.dir().to_path_buf();
-    while machine_a.flips() < snap_flip {
-        assert!(
-            machine_a
-                .step(&mut host_a, &mut log_a, FIRST_LIGHT_BUDGET, true)
-                .is_none(),
-            "should reach flip {snap_flip} without ending"
-        );
-    }
-    let snap = machine_a.snapshot_v2().expect("capture LLSNAP v2");
+    let finish_a = machine_a.run(&mut host_a, &mut log_a, budget);
+    assert_eq!(&finish_a, expected_finish, "{tag} baseline finish");
+    assert_eq!(
+        machine_a.state_digest(),
+        expected_digest,
+        "{tag} baseline digest"
+    );
+    assert_eq!(
+        host_a.audio_blocks.as_slice(),
+        expected_audio,
+        "{tag} baseline audio"
+    );
+    let snap = std::fs::read(dir_a.join(format!("flip-{snap_flip}.snapshot")))
+        .unwrap_or_else(|e| panic!("{tag}: read flip-{snap_flip}.snapshot: {e}"));
 
     let mut host_b = Headless::new();
     let mut machine_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
@@ -86,7 +167,7 @@ fn assert_snapshot_round_trip(
     machine_b.restore_v2(&snap).expect("cold restore LLSNAP v2");
     let mut log_b = RunLog::create(&format!("{tag}-b"), Trace::Off).expect("log");
     let dir_b = log_b.dir().to_path_buf();
-    let finish_b = machine_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
+    let finish_b = machine_b.run(&mut host_b, &mut log_b, budget);
 
     assert_eq!(&finish_b, expected_finish, "{tag} snap finish");
     assert_eq!(
@@ -94,10 +175,15 @@ fn assert_snapshot_round_trip(
         expected_digest,
         "{tag} snap digest"
     );
-    host_a.audio_blocks.extend(host_b.audio_blocks);
+    assert!(
+        !host_b.audio_blocks.is_empty() && host_b.audio_blocks.len() < expected_audio.len(),
+        "{tag}: restored run must mix a non-empty strict suffix of PCM audio"
+    );
+    let split = expected_audio.len() - host_b.audio_blocks.len();
     assert_eq!(
-        host_a.audio_blocks, expected_audio,
-        "{tag}: mixed PCM audio before + after LLSNAP v2 restore is bit-exact"
+        host_b.audio_blocks.as_slice(),
+        &expected_audio[split..],
+        "{tag}: mixed PCM audio after LLSNAP v2 restore is bit-exact"
     );
 
     drop(log_a);
@@ -464,6 +550,7 @@ fn assert_first_light_snapshot(label: &str, snap_flip: u64) {
     assert_snapshot_round_trip(
         &format!("li2-snap-{label}"),
         &route,
+        FIRST_LIGHT_BUDGET,
         snap_flip,
         &baseline.finish,
         &baseline.digest,
@@ -557,6 +644,7 @@ flip 2300 key Return up
     assert_snapshot_round_trip(
         "li2-speech-snap",
         &route,
+        FIRST_LIGHT_BUDGET,
         2_195,
         &finish1,
         &digest1,
@@ -948,4 +1036,210 @@ fn all_four_retail_mpg_movies_decode_video_and_mp2_audio() {
         assert_eq!(audio.samples.len(), expected_mp2_frames * 1_152 * 2);
         assert_pcm_healthy(movie, &audio.samples);
     }
+}
+
+struct HubRun {
+    ran: testkit::Ran,
+    save00: Vec<u8>,
+}
+
+fn read_save00(data_root: &std::path::Path) -> Vec<u8> {
+    let bytes = std::fs::read(data_root.join(PROFILE_DIR_REL).join("SAVE00.LGO"))
+        .expect("SAVE00.LGO written to profile");
+    assert_eq!(bytes.len(), SAVE_LEN, "Save00.lgo length");
+    assert_eq!(&bytes[..4], SAVE_HEADER, "Save00.lgo header magic");
+    bytes
+}
+
+fn hub_run() -> Option<&'static HubRun> {
+    static HUB: std::sync::OnceLock<Option<HubRun>> = std::sync::OnceLock::new();
+    HUB.get_or_init(|| {
+        if !scratch() {
+            return None;
+        }
+        let data_root = TempDir::new("hub-run");
+        let cli = Cli {
+            route: Some(route_path("lego-island-hub.route")),
+            data_root: Some(data_root.path().to_path_buf()),
+            trace: Trace::Off,
+            ..Cli::default()
+        };
+        let ran = testkit::run_on(
+            Headless::new().keeping(&[8_600, 8_675, 8_920, 10_615, 11_240]),
+            &LEGO_ISLAND_2,
+            &cli,
+            HUB_BUDGET,
+        );
+        let save00 = read_save00(data_root.path());
+        Some(HubRun { ran, save00 })
+    })
+    .as_ref()
+}
+
+#[test]
+fn lego_island_hub_plays_hub_saves_and_plays_skate_park_cleanly() {
+    let Some(hub) = hub_run() else {
+        return;
+    };
+    let ran = &hub.ran;
+    ran.assert_exited(0)
+        .assert_flips(13_264)
+        .assert_logged("dmusic: loaded DLS collection \"Menu.dls\" (10 instruments, 29 waves)")
+        .assert_logged("dmusic: PlaySegment \"Menu\"")
+        .assert_logged(
+            "dmusic: loaded DLS collection \"LI2 Town Custom.dls\" (17 instruments, 61 waves)",
+        )
+        .assert_logged("dmusic: PlaySegment \"Lego Town Theme\"")
+        .assert_logged("Save00.lgo, 334988 bytes")
+        .assert_logged(
+            "dmusic: loaded DLS collection \"Skate Park.dls\" (12 instruments, 56 waves)",
+        )
+        .assert_logged("dmusic: PlaySegment \"Skate Park Theme\"");
+
+    assert_eq!(ran.finish.cursor, 16_294_910_110);
+    assert_eq!(ran.finish.declared_millis, 246_280);
+
+    let frames: Vec<_> = [
+        (8_600, "LEGO Island 3D hub"),
+        (8_675, "Infomaniac dialogue"),
+        (8_920, "SAVE slot overlay"),
+        (10_615, "Skate Park intro overlay"),
+        (11_240, "Skate Park 3D half-pipe"),
+    ]
+    .into_iter()
+    .map(|(flip, label)| {
+        let frame = ran
+            .host
+            .frame(flip)
+            .unwrap_or_else(|| panic!("{label} flip {flip} kept"));
+        assert_eq!((frame.width, frame.height), (640, 480), "{label} size");
+        assert!(!frame.is_uniform(), "{label} must be non-black");
+        frame
+    })
+    .collect();
+    assert_ne!(
+        frames[0].pixels, frames[1].pixels,
+        "Infomaniac dialogue differs from free-roam 3D hub"
+    );
+    assert_ne!(
+        frames[0].pixels, frames[2].pixels,
+        "SAVE slot overlay differs from 3D hub"
+    );
+    assert_ne!(
+        frames[0].pixels, frames[4].pixels,
+        "Skate Park 3D half-pipe differs from LEGO Island 3D hub"
+    );
+    assert_ne!(
+        frames[3].pixels, frames[4].pixels,
+        "Skate Park half-pipe gameplay differs from intro overlay"
+    );
+
+    // Non-silent mixed audio (DirectMusic LI2 Town Custom.dls + Infomaniac MP3 speech + Miles SFX).
+    let hub_pcm = pcm_in_flip_window(&ran.host, 8_600, 8_950);
+    assert_pcm_healthy("LEGO Island 3D hub + dialogue", &hub_pcm);
+
+    // Non-silent mixed audio across zone transition into Skate Park (Skate Park.dls + Miles SFX).
+    let skate_pcm = pcm_in_flip_window(&ran.host, 11_060, 11_380);
+    assert_pcm_healthy("Skate Park half-pipe", &skate_pcm);
+}
+
+#[test]
+fn lego_island_hub_replays_deterministically() {
+    let Some(first) = hub_run() else {
+        return;
+    };
+    let data_root_b = TempDir::new("hub-replay-b");
+    let second = testkit::run_headless(
+        &LEGO_ISLAND_2,
+        &Cli {
+            route: Some(route_path("lego-island-hub.route")),
+            data_root: Some(data_root_b.path().to_path_buf()),
+            trace: Trace::Off,
+            ..Cli::default()
+        },
+        HUB_BUDGET,
+    );
+    first.ran.assert_same_machine(&second);
+    assert_eq!(
+        first.ran.host.audio_blocks, second.host.audio_blocks,
+        "playable route mixed PCM audio must be bit-exact across replays"
+    );
+    assert_eq!(
+        first.save00,
+        read_save00(data_root_b.path()),
+        "persisted Save00.lgo bytes must be deterministic across replays"
+    );
+}
+
+#[test]
+fn lego_island_hub_persists_save_and_reloads_across_cold_restart() {
+    let Some(hub) = hub_run() else {
+        return;
+    };
+    let reload_root = TempDir::new("hub-cold-reload");
+    let save_dir = reload_root.path().join(PROFILE_DIR_REL);
+    std::fs::create_dir_all(&save_dir).expect("create cold-reload profile dir");
+    std::fs::write(save_dir.join("SAVE00.LGO"), &hub.save00).expect("seed persisted SAVE00.LGO");
+
+    let reload_route = reload_root.path().join("reload-save.route");
+    std::fs::write(&reload_route, RELOAD_SAVE_ROUTE).expect("write reload route");
+
+    let reloaded = testkit::run_on(
+        Headless::new().keeping(&[2_130, 6_535]),
+        &LEGO_ISLAND_2,
+        &Cli {
+            route: Some(reload_route),
+            data_root: Some(reload_root.path().to_path_buf()),
+            trace: Trace::Off,
+            ..Cli::default()
+        },
+        RELOAD_BUDGET,
+    );
+    reloaded.assert_exited(0).assert_flips(8_435).assert_logged(
+        "dmusic: loaded DLS collection \"LI2 Town Custom.dls\" (17 instruments, 61 waves)",
+    );
+    assert!(
+        !reloaded.log.contains("Save00.lgo, asked from"),
+        "cold second boot must find persisted Save00.lgo without a missing-file log"
+    );
+
+    let load_menu = reloaded
+        .host
+        .frame(2_130)
+        .expect("LOAD GAME flip 2130 kept");
+    let hub_loaded = reloaded
+        .host
+        .frame(6_535)
+        .expect("reloaded z02LGI flip 6535 kept");
+    for (label, frame) in [
+        ("LOAD GAME slot screen", load_menu),
+        ("reloaded LEGO Island 3D hub", hub_loaded),
+    ] {
+        assert_eq!((frame.width, frame.height), (640, 480), "{label} size");
+        assert!(!frame.is_uniform(), "{label} must be non-black");
+    }
+    assert_ne!(
+        load_menu.pixels, hub_loaded.pixels,
+        "loading Slot 1 transitions from LOAD GAME into saved LEGO Island 3D hub"
+    );
+
+    let reloaded_pcm = pcm_in_flip_window(&reloaded.host, 6_480, 6_595);
+    assert_pcm_healthy("cold-reloaded LEGO Island 3D hub", &reloaded_pcm);
+}
+
+#[test]
+fn lego_island_hub_mid_skate_park_snapshot_round_trips_bit_exact() {
+    let Some(hub) = hub_run() else {
+        return;
+    };
+    let route = Route::load(&route_path("lego-island-hub.route")).expect("load playable route");
+    assert_snapshot_round_trip(
+        "li2-hub-skate-park",
+        &route,
+        HUB_BUDGET,
+        11_150,
+        &hub.ran.finish,
+        &hub.ran.digest,
+        &hub.ran.host.audio_blocks,
+    );
 }

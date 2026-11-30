@@ -1,0 +1,93 @@
+#lego-legacy-route 1
+# LEGO Island 2 playable route: cold boot -> MPEG-1 intro FMVs -> 3D Main Menu
+# -> START -> NEW GAME -> LEGO Island 3D hub (`z02LGI`, `LI2 Town Custom.dls`)
+# -> talk to the Infomaniac (`LeftShift`, MP3 speech) -> PAUSE -> SAVE Slot 1
+# (`_data\Save00.lgo`, 334,988 bytes) -> walk into Skate Park (`z01BPK`,
+# `Skate Park.dls`) -> play half-pipe minigame -> PAUSE -> QUIT -> OK -> Main
+# Menu (`Menu.dls`) -> QUIT -> OK -> clean `ExitProcess(0)` (#432).
+#
+# Sequence:
+# - Flips 1..602: `LegoSoftware.mpg` completes naturally; `SDLogo.mpg` skipped
+#   via `Space` (580); `IntroFMV.mpg` skipped via click (600).
+# - Flips 2105..2117: `MAIN MENU` -> `START` -> `NEW GAME` -> loads `z02LGI`
+#   LEGO Island 3D hub (`LI2 Town Custom.dls`, `Lego Town Theme`) + Infomaniac
+#   opening cutscene.
+# - Flips 8605..8653: live 3D hub control — Pepper walks up to the Infomaniac
+#   (`Up`) and talks to him (`LeftShift`, triggering MP3 speech dialogue).
+# - Flips 8885..8947: `PAUSE` -> `SAVE` -> Slot 1 -> `OK` writes
+#   `_data\Save00.lgo` (334,988 bytes).
+# - Flips 8965..9065: Pepper walks left and forward through the Skate Park
+#   glass doors (`z01BPK`, `Skate Park.dls`, `Skate Park Theme`).
+# - Flips 10620..11315: `Return` dismisses `SKATE YOUR BEST 2 MINUTE RUN`,
+#   Pepper drops into the red 3D half-pipe (`2:00` countdown timer) and carves
+#   / launches mid-air tricks (`Up`, `LeftControl`, `Left`, `LeftAlt`, `Right`).
+# - Flips 11380..11424: Skate Park `PAUSE` -> `Up` (`QUIT`) -> `Return` ->
+#   `Down` (`OK`) -> `Return` reloads `MAIN MENU` (`Menu.dls`).
+# - Flips 13150..13196: `MAIN MENU` -> `Down` x 3 (`QUIT`) -> `Return` ->
+#   `Down` (`OK`) -> `Return` -> clean `ExitProcess(0)`.
+flip 580 key Space down
+flip 582 key Space up
+flip 600 down left
+flip 602 up left
+flip 2105 key Return down
+flip 2107 key Return up
+flip 2115 key Return down
+flip 2117 key Return up
+flip 8605 key Up down
+flip 8640 key Up up
+flip 8650 key LeftShift down
+flip 8653 key LeftShift up
+flip 8885 key Escape down
+flip 8887 key Escape up
+flip 8895 key Down down
+flip 8897 key Down up
+flip 8903 key Down down
+flip 8905 key Down up
+flip 8911 key Return down
+flip 8913 key Return up
+flip 8925 key Return down
+flip 8927 key Return up
+flip 8935 key Down down
+flip 8937 key Down up
+flip 8945 key Return down
+flip 8947 key Return up
+flip 8965 key Left down
+flip 9007 key Left up
+flip 9012 key Up down
+flip 9065 key Up up
+flip 10620 key Return down
+flip 10622 key Return up
+flip 11060 key Up down
+flip 11125 key LeftControl down
+flip 11135 key Up up
+flip 11140 key LeftControl up
+flip 11142 key Left down
+flip 11175 key Left up
+flip 11200 key Up down
+flip 11265 key LeftAlt down
+flip 11275 key Up up
+flip 11280 key LeftAlt up
+flip 11282 key Right down
+flip 11315 key Right up
+flip 11380 key Escape down
+flip 11382 key Escape up
+flip 11390 key Up down
+flip 11392 key Up up
+flip 11400 key Return down
+flip 11402 key Return up
+flip 11412 key Down down
+flip 11414 key Down up
+flip 11422 key Return down
+flip 11424 key Return up
+flip 13150 key Down down
+flip 13152 key Down up
+flip 13158 key Down down
+flip 13160 key Down up
+flip 13166 key Down down
+flip 13168 key Down up
+flip 13174 key Return down
+flip 13176 key Return up
+flip 13184 key Down down
+flip 13186 key Down up
+flip 13194 key Return down
+flip 13196 key Return up

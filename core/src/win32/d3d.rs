@@ -1045,7 +1045,7 @@ pub static DEVICE7: Interface = Interface {
         wall("EndStateBlock", 1),
         wall("PreLoad", 1),
         method("DrawPrimitive", 5, draw_primitive7),
-        wall("DrawIndexedPrimitive", 7),
+        method("DrawIndexedPrimitive", 7, draw_indexed_primitive7),
         wall("SetClipStatus", 1),
         wall("GetClipStatus", 1),
         wall("DrawPrimitiveStrided", 5),
@@ -1059,7 +1059,7 @@ pub static DEVICE7: Interface = Interface {
         method("SetTextureStageState", 3, set_texture_stage_state),
         method("ValidateDevice", 1, validate_device7),
         method("ApplyStateBlock", 1, apply_state_block),
-        wall("CaptureStateBlock", 1),
+        method("CaptureStateBlock", 1, capture_state_block),
         method("DeleteStateBlock", 1, delete_state_block),
         method("CreateStateBlock", 2, create_state_block),
         wall("Load", 5),
@@ -2176,6 +2176,17 @@ fn apply_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, 
     Ok(S_OK)
 }
 
+fn capture_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let handle = args[0];
+    let dev = device(ctx, this);
+    if !dev.state_blocks.contains_key(&handle) {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let blk = capture_pixel_state_block(dev);
+    dev.state_blocks.insert(handle, blk);
+    Ok(S_OK)
+}
+
 fn delete_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     if device(ctx, this).state_blocks.remove(&args[0]).is_some() {
         Ok(S_OK)
@@ -2440,6 +2451,16 @@ fn draw_primitive7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
         args[3],
         DrawIndices::Sequential(args[3]),
         args[4],
+    )
+}
+
+fn draw_indexed_primitive7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    draw_indexed(
+        ctx,
+        "IDirect3DDevice7::DrawIndexedPrimitive",
+        this,
+        args[1],
+        args,
     )
 }
 
@@ -2912,16 +2933,22 @@ fn draw(
     };
     // Fog. With neither mode a curve of its own, Direct3D takes each
     // vertex's factor from the alpha its title wrote in the specular colour,
-    // which is how NetImmerse fogs Alpha Team's levels (#61).
+    // which is how NetImmerse fogs Alpha Team's levels (#61). When neither
+    // curve mode is set and the vertex carries no specular colour, Direct3D
+    // defaults the missing specular alpha to 0xFF (fog factor 1.0: unattenuated).
     let fog = if state(rs::FOGENABLE) != 0 {
         let (table, vertex) = (state(rs::FOGTABLEMODE), state(rs::FOGVERTEXMODE));
-        if table != 0 || vertex != 0 || format & fvf::SPECULAR == 0 {
+        if table != 0 || vertex != 0 {
             return Err(unwritten(format!(
                 "{method}: fog, table mode {table}, vertex mode {vertex}, vertex format {format:#x}"
             )));
         }
-        let [r, g, b, _] = colour_lut(state(rs::FOGCOLOR).to_le_bytes());
-        Some([r, g, b])
+        if format & fvf::SPECULAR != 0 {
+            let [r, g, b, _] = colour_lut(state(rs::FOGCOLOR).to_le_bytes());
+            Some([r, g, b])
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -4352,6 +4379,32 @@ mod tests {
                 "D3DSBT_PIXELSTATE must not mark unset legacy TEXTUREMAPBLEND as set"
             );
 
+            // CaptureStateBlock refreshes the block with current device state and rejects unknown handles.
+            assert_eq!(
+                super::capture_state_block(ctx, dev, &[0xdead_beef]).unwrap(),
+                super::DDERR_INVALIDPARAMS
+            );
+            assert_eq!(super::set_render_state(ctx, dev, &[22, 2]).unwrap(), S_OK);
+            assert_eq!(
+                super::set_texture_stage_state(ctx, dev, &[0, 16, 1]).unwrap(),
+                S_OK
+            );
+            assert_eq!(super::capture_state_block(ctx, dev, &[sb]).unwrap(), S_OK);
+            assert_eq!(super::set_render_state(ctx, dev, &[22, 3]).unwrap(), S_OK);
+            assert_eq!(
+                super::set_texture_stage_state(ctx, dev, &[0, 16, 2]).unwrap(),
+                S_OK
+            );
+            assert_eq!(super::apply_state_block(ctx, dev, &[sb]).unwrap(), S_OK);
+            assert_eq!(super::get_render_state(ctx, dev, &[22, out]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), 2);
+            assert_eq!(
+                super::get_texture_stage_state(ctx, dev, &[0, 16, out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), 1);
+            assert_eq!(super::set_render_state(ctx, dev, &[22, 1]).unwrap(), S_OK);
+
             // LLSNAP v2 Snap round-trip preserves captured pixel state blocks.
             let mut w = Writer::new();
             ctx.state.immediate.snap(&mut w);
@@ -4366,6 +4419,10 @@ mod tests {
             );
 
             assert_eq!(super::delete_state_block(ctx, dev, &[sb]).unwrap(), S_OK);
+            assert_eq!(
+                super::capture_state_block(ctx, dev, &[sb]).unwrap(),
+                super::DDERR_INVALIDPARAMS
+            );
 
             // ComputeSphereVisibility under identity WORLD/VIEW/PROJECTION:
             // sphere 0 at (0, 0, 0.5) r=0.1 -> wholly inside (0),
@@ -4424,6 +4481,65 @@ mod tests {
             // Pixel (3, 3) lies inside the NDC top-left triangle -> green proves WVP ran.
             let px = ctx.mem.read_u32(pixels + (3 * 16 + 3) * 4).unwrap();
             assert_eq!(px & 0x00ff_ffff, 0x0000_ff00);
+
+            // IDirect3DDevice7::DrawIndexedPrimitive draws an indexed bottom-right red triangle.
+            let idx_verts = ctx.state.heap.alloc(60);
+            let br_tri: [[f32; 4]; 3] = [
+                [1.0, 1.0, 0.5, 1.0],
+                [1.0, -1.0, 0.5, 1.0],
+                [-1.0, -1.0, 0.5, 1.0],
+            ];
+            for (i, v) in br_tri.iter().enumerate() {
+                let base = idx_verts + (i as u32) * 20;
+                for (j, f) in v.iter().enumerate() {
+                    ctx.mem
+                        .write_u32(base + (j as u32) * 4, f.to_bits())
+                        .unwrap();
+                }
+                ctx.mem.write_u32(base + 16, 0xffff_0000).unwrap(); // red
+            }
+            let indices = ctx.state.heap.alloc(6);
+            for (i, idx) in [0u16, 1, 2].iter().enumerate() {
+                ctx.mem.write_u16(indices + (i as u32) * 2, *idx).unwrap();
+            }
+            assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
+            assert_eq!(
+                super::draw_indexed_primitive7(ctx, dev, &[4, 0x046, idx_verts, 3, indices, 3, 0])
+                    .unwrap(),
+                S_OK
+            );
+            assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
+            let px_br = ctx.mem.read_u32(pixels + (12 * 16 + 12) * 4).unwrap();
+            assert_eq!(px_br & 0x00ff_ffff, 0x00ff_0000);
+
+            // FOGENABLE=1 with D3DFOG_NONE table/vertex modes and no D3DFVF_SPECULAR
+            // defaults missing specular alpha to 1.0 (unattenuated), while non-zero
+            // table/vertex fog modes still wall cleanly.
+            assert_eq!(super::set_render_state(ctx, dev, &[28, 1]).unwrap(), S_OK);
+            assert_eq!(
+                super::set_render_state(ctx, dev, &[34, 0x0000_00ff]).unwrap(),
+                S_OK
+            );
+            assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
+            assert_eq!(
+                super::draw_indexed_primitive7(ctx, dev, &[4, 0x046, idx_verts, 3, indices, 3, 0])
+                    .unwrap(),
+                S_OK
+            );
+            assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
+            let px_fog = ctx.mem.read_u32(pixels + (12 * 16 + 12) * 4).unwrap();
+            assert_eq!(px_fog & 0x00ff_ffff, 0x00ff_0000);
+            assert_eq!(super::set_render_state(ctx, dev, &[35, 3]).unwrap(), S_OK);
+            assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
+            assert!(super::draw_indexed_primitive7(
+                ctx,
+                dev,
+                &[4, 0x046, idx_verts, 3, indices, 3, 0]
+            )
+            .is_err());
+            assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
+            assert_eq!(super::set_render_state(ctx, dev, &[35, 0]).unwrap(), S_OK);
+            assert_eq!(super::set_render_state(ctx, dev, &[28, 0]).unwrap(), S_OK);
 
             // ProcessVertices transforms XYZ | DIFFUSE | TEX1 (0x142, 24 B) into
             // XYZRHW | DIFFUSE | TEX1 (0x144, 28 B) through WVP + viewport7 and preserves diffuse/UV.

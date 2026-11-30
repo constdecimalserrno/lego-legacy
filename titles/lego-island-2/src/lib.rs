@@ -20,8 +20,13 @@ pub const LEGO_ISLAND_2: Title = Title {
     key: "lego-island-2",
     name: "LEGO Island 2",
     version: env!("CARGO_PKG_VERSION"),
-    // Roster baseline 60 Hz until the title's own frame pacing is measured
-    // during bringup.
+    // Verified empirically across live 3D LEGO Island hub (`z02LGI`, flips
+    // `8600..9200`: 600 flips in 10.00 s declared time, `guest_fps = 60.0`,
+    // `stalls = 0`, `instructions_passed = 0`, ~2.34 M insns/flip vs Pentium II
+    // 450's 7.5 M/flip budget) and Skate Park minigame (`z01BPK`: 2:00 timer
+    // ticks at exact 60-flip / 1.00 s intervals, #432). Cold-boot MPEG-1 FMVs
+    // pace at 25 fps (40 ms/flip) and unpatched CD/Pizza loading screens pace
+    // on the guest's own `GetTickCount` per-read loop (Golden Rule 2).
     flip_cost: FlipCost::Refresh(60),
     image: EntryImage {
         disc_dir: "lego-island-2",
@@ -104,22 +109,50 @@ pub const LEGO_ISLAND_2: Title = Title {
         controls: &[
             ControlHint {
                 input: "Up / Down / Left / Right",
-                action: "Move Pepper Roni / Navigate Menus / Steer Vehicles",
+                action: "Move Pepper Roni / Navigate Menus / Steer Skateboard & Vehicles",
                 notes: "Main Menu uses Up/Down to select between START, OPTIONS, GAME CREDITS, and QUIT.",
             },
             ControlHint {
-                input: "Space / Return",
-                action: "Jump / Confirm / Skip Cutscenes",
-                notes: "Return confirms the highlighted menu item or QUIT confirmation dialog.",
+                input: "LeftShift",
+                action: "Action 3: Talk to Citizens / Skate Push",
+                notes: "On foot near a citizen (when the bottom-left speech-bubble icon appears), talks/interacts; on the skateboard, kick-pushes for speed.",
+            },
+            ControlHint {
+                input: "LeftControl",
+                action: "Action 1: Jump / Action / Throw Pizza",
+                notes: "Default Action 1 binding (`LCTRL` in OPTIONS -> CONTROLS -> KEYS).",
+            },
+            ControlHint {
+                input: "LeftAlt",
+                action: "Action 2: Dive / Roll / Tricks",
+                notes: "Default Action 2 binding (`LALT` in OPTIONS -> CONTROLS -> KEYS).",
+            },
+            ControlHint {
+                input: "Space",
+                action: "Action 4: Toggle Skateboard / Skip Intro FMVs",
+                notes: "Mounts or dismounts Pepper's skateboard in the 3D hub; skips `SDLogo.mpg` and `IntroFMV.mpg`.",
+            },
+            ControlHint {
+                input: "Z / X",
+                action: "Action 6 / 7: Rotate Camera Left / Right",
+                notes: "Default camera rotation bindings in OPTIONS -> CONTROLS -> KEYS.",
+            },
+            ControlHint {
+                input: "Return",
+                action: "Confirm Menu / Dismiss Minigame Prompt",
+                notes: "Confirms highlighted menu items, SAVE/LOAD/QUIT OK dialogs, and minigame start prompts (`PRESS ANY KEY TO CONTINUE...`).",
             },
             ControlHint {
                 input: "Escape",
-                action: "Pause / Menu Back",
-                notes: "Does not hard-quit (`escape_quits: false`).",
+                action: "Pause Menu / Menu Back",
+                notes: "Opens in-game PAUSE menu (`RESUME`, `LOAD GAME`, `SAVE`, `OPTIONS`, `PEPPER'S HOUSE`, `QUIT`) or backs out of submenus. Does not hard-quit (`escape_quits: false`).",
             },
         ],
         hazards: &[
             "Cold boot plays three MPEG-1 intro FMVs (`LegoSoftware.mpg` 563 flips unskippable, then `SDLogo.mpg` and `IntroFMV.mpg` skippable via Space/Return/Escape/click) before ~1,451 flips of CD/Pizza loading screens at 640x480x32 (`_data\\Settings.set`) reach the 3D Main Menu.",
+            "Talking to citizens requires pressing `LeftShift` (Action 3) on foot when the bottom-left speech-bubble icon appears; on the skateboard `LeftShift` kick-pushes instead.",
+            "Minigame buildings (such as the Skate Park `z01BPK` immediately left of the Information Center spawn) open their double doors as Pepper approaches; walk straight through the open doors to transition zones.",
+            "Manual saves live under `PAUSE -> SAVE` (7 slots, writing `_data\\Save00.lgo`..`Save06.lgo`, 334,988 bytes each) and reload from `MAIN MENU -> START -> LOAD GAME` or `PAUSE -> LOAD GAME`, skipping the opening cutscene.",
         ],
         goals: &[
             Goal {
@@ -141,7 +174,7 @@ pub const LEGO_ISLAND_2: Title = Title {
                 description: "Clear LEGO Island, Castle Island, Adventurers' Island, and Ogel Island to defeat the Brickster and reach Credits.",
             },
         ],
-        save_files: &["_data\\SaveDef.lgo"],
+        save_files: &["_data\\SaveDef.lgo", "_data\\Save00.lgo"],
     },
 };
 
