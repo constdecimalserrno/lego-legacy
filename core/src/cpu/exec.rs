@@ -2448,6 +2448,11 @@ pub fn execute(cpu: &mut Cpu, mem: &mut Arena, insn: &Insn, mode: Mode) -> Resul
             // reads it is never passed (#217).
             mem.unwatch();
         }
+        Kind::Bswap => {
+            if let Some(Op::Reg(reg)) = insn.dst {
+                cpu.r[reg as usize] = cpu.r[reg as usize].swap_bytes();
+            }
+        }
         Kind::Mov => {
             let src = insn.src.expect("mov has a source");
             let v = read_op(cpu, mem, &src, w)?;
@@ -4578,5 +4583,34 @@ mod tests {
         cpu.r[EDI] = 0x3000;
         cpu.r[ECX] = 10;
         run_pair("cmpsb_floor_fault", &[0xf3, 0xa6], &[], cpu);
+    }
+
+    #[test]
+    fn bswap_reverses_bytes_of_32bit_registers_without_touching_flags() {
+        use super::super::flags::Flags;
+
+        let mut mem = Arena::new(&mut Headless::new(), 1 << 16).unwrap();
+        let initial_flags = Flags::from_eflags(0x0000_0cd7);
+        for reg in 0..8usize {
+            let mut cpu = Cpu {
+                flags: initial_flags,
+                ..Cpu::default()
+            };
+            let input = 0x1234_5678u32.wrapping_add((reg as u32) * 0x0102_0304);
+            cpu.r[reg] = input;
+            let (retired, res) = run_one(&mut mem, &[0x0f, 0xc8 + reg as u8], &mut cpu);
+            assert_eq!((retired, res), (1, Ok(())), "bswap reg {reg}");
+            assert_eq!(cpu.r[reg], input.swap_bytes(), "bswap reg {reg} value");
+            assert_eq!(
+                cpu.flags.to_eflags(),
+                initial_flags.to_eflags(),
+                "bswap must not modify EFLAGS"
+            );
+        }
+
+        // Intel386 does not have BSWAP (introduced on 80486), and 16-bit BSWAP
+        // is architecturally undefined so the decoder refuses both cleanly.
+        assert!(super::super::decode::decode(&[0x0f, 0xc8], Mode::REAL).is_err());
+        assert!(super::super::decode::decode(&[0x66, 0x0f, 0xc8], Mode::FLAT).is_err());
     }
 }

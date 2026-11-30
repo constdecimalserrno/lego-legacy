@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-11-30
 
+Miles Sound System audio verification (`titles/lego-island-2`, #429), running on `lego-legacy-core` `=2.0.0`:
+
+- Refreshes `first-light.route` pinned end state (`cursor 1,426,406,955`, `flips 1,618`, `declared-ms 29,497`, `state_digest` `a9066060eabd5c1b…`, `+32` instructions from `mss32.dll`'s `DS_clear_buffer` now clearing the full DirectSound buffer via `DSBCAPS.dwBufferBytes`) and adds non-silent PCM RMS/peak assertions on the menu `.wav` SFX window (`UpDown1..4.wav`, `Select.wav`).
+- Adds real-disc in-game MP3 speech test (`OPTIONS -> SOUND -> SPEECH VOLUME` triggering `_Data/sounds/speech/English/LECSIN09.mp3`, RIFF-WAV `wFormatTag = 0x0055`, decoded by unmodified guest `mss32.dll` + `redist\win32\Mp3dec.asi`, `RMS 6540.61`, `peak 22527`) verifying deterministic replay and mid-speech `LLSNAP v2` cold snapshot round-trip parity (exact `state_digest()` and bit-exact PCM audio).
+- Adds real-disc test exercising unmodified `mss32.dll` + `Mssds3ds.m3d` (`DirectSound3D Software Emulation`) 3D positional `.wav` mixing (`RMS 1128.79`, `peak 14518`) and zone `.mid` + `_AIL_DLS_load_file` / `_AIL_midiOutOpen` (`BIRDS.MID`, `menu.dls`) without walls.
+
 First light for LEGO Island 2 (`titles/lego-island-2`, #428), running on `lego-legacy-core` `=2.0.0`:
 
 - Adds committed `routes/first-light.route`: cold boot from `original.iso` through Miles Sound System (`mss32.dll` + 35 `.ASI`/`.M3D`/`.FLT` plugins), DirectDraw7/Direct3D7 HAL (`640x480x32` per `_data\Settings.set`), DirectInput8, DirectShow `MSFMV.cpp` (3 intro `.mpg` files), DirectSound, and DirectMusic (`MENU.SGT` + `MENU.DLS`), past the CD-ROM & spinning Pizza `LOADING` screens to the live animated 3D LEGO Island `MAIN MENU`, interactive navigation (`Down` x 3 -> `Return` -> `QUIT` dialog -> `Down` -> `OK` -> `Return`), and clean `ExitProcess(0)` (`cursor 1,426,406,923`, `flips 1,618`, `declared-ms 29,497`, `state_digest` `2fc7ead9596b60fe…`).

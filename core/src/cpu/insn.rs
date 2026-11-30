@@ -201,6 +201,8 @@ pub enum Kind {
     /// `rdtsc`: the declared machine's cycle counter, which is what a title
     /// times itself against.
     Rdtsc,
+    /// `bswap r32`: reverse the byte order of a 32-bit register (80486+).
+    Bswap,
 }
 
 /// Which shift or rotate.

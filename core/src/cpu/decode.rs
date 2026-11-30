@@ -836,6 +836,10 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Result<Insn, Undecoded> {
                         Some(m.rm)
                     )
                 }
+                // bswap r32 (80486+; 16-bit form is architecturally undefined)
+                0xc8..=0xcf if mode.processor != super::Processor::I386 && width == Width::B32 => {
+                    done!(Kind::Bswap, Width::B32, Some(Op::Reg(op2 & 7)), None)
+                }
                 _ => Err(Undecoded {
                     byte: op2,
                     group: None,
