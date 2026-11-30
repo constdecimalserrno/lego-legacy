@@ -40,45 +40,7 @@ pub const SHIMS: &[Shim] = &[
     stdcall("WINMM", "midiOutOpen", 5, midi_out_open),
     stdcall("WINMM", "midiOutClose", 1, midi_out_close),
     stdcall("WINMM", "midiOutShortMsg", 2, midi_out_short_msg),
-    stdcall("WINMM", "midiOutLongMsg", 3, midi_out_long_msg),
-    stdcall("WINMM", "auxGetNumDevs", 0, zero_devices),
-    stdcall("WINMM", "auxGetDevCapsA", 3, bad_device_id),
-    stdcall("WINMM", "auxGetVolume", 2, bad_device_id),
-    stdcall("WINMM", "auxSetVolume", 2, bad_device_id),
-    stdcall("WINMM", "mixerOpen", 5, bad_device_id),
-    stdcall("WINMM", "mixerClose", 1, inval_handle),
-    stdcall("WINMM", "mixerGetLineInfoA", 3, inval_handle),
-    stdcall("WINMM", "mixerGetLineControlsA", 3, inval_handle),
-    stdcall("WINMM", "mixerGetControlDetailsA", 3, inval_handle),
-    stdcall("WINMM", "mixerSetControlDetails", 3, inval_handle),
-    stdcall("WINMM", "waveInOpen", 6, bad_device_id),
-    stdcall("WINMM", "waveInClose", 1, inval_handle),
-    stdcall("WINMM", "waveInPrepareHeader", 3, inval_handle),
-    stdcall("WINMM", "waveInUnprepareHeader", 3, inval_handle),
-    stdcall("WINMM", "waveInAddBuffer", 3, inval_handle),
-    stdcall("WINMM", "waveInStart", 1, inval_handle),
-    stdcall("WINMM", "waveInReset", 1, inval_handle),
-    stdcall("WINMM", "waveOutGetDevCapsA", 3, bad_device_id),
-    stdcall("WINMM", "waveOutOpen", 6, bad_device_id),
-    stdcall("WINMM", "waveOutClose", 1, inval_handle),
-    stdcall("WINMM", "waveOutPrepareHeader", 3, inval_handle),
-    stdcall("WINMM", "waveOutUnprepareHeader", 3, inval_handle),
-    stdcall("WINMM", "waveOutWrite", 3, inval_handle),
-    stdcall("WINMM", "waveOutReset", 1, inval_handle),
-    stdcall("WINMM", "waveOutGetID", 2, inval_handle),
 ];
-
-fn zero_devices(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
-    Ok(0)
-}
-
-fn bad_device_id(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
-    Ok(MMSYSERR_BADDEVICEID)
-}
-
-fn inval_handle(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
-    Ok(MMSYSERR_INVALHANDLE)
-}
 
 /// The `cdaudio` device: whether it is open; the title's Red Book pressing,
 /// once it is open, if the title has one; whether it counts positions in
@@ -955,8 +917,12 @@ fn is_midi_out(state: &super::State, handle: u32) -> bool {
 }
 
 /// `midiOutOpen(lphmo, uDeviceID, dwCallback, dwInstance, fdwOpen)`: opens a
-/// MIDI output handle on `MIDI_MAPPER` (`0xffffffff`) or device `0` when a
-/// MIDI synth is present or the title does not require an external GM bank.
+/// MIDI output handle on `MIDI_MAPPER` (`0xffffffff`) or device `0`. Matches
+/// `ole32::create_instance`'s bank-aware policy: titles declaring an external
+/// GM bank (`!title.bank.is_empty()`) get `MMSYSERR_BADDEVICEID` without a
+/// loaded bank (ADR-0008), while unbanked custom-DLS titles receive a live
+/// `Object::MidiOut` handle as on Windows 98 SE so callers that unconditionally
+/// close the handle on shutdown do not dereference NULL.
 fn midi_out_open(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let (out_at, device, _callback, _instance, _flags) =
         (args[0], args[1], args[2], args[3], args[4]);
@@ -989,21 +955,6 @@ fn midi_out_short_msg(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     if ctx.state.mixer.midi_out() {
         send(ctx, now(ctx), message)?;
     }
-    Ok(0)
-}
-
-fn midi_out_long_msg(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    let (handle, header, size) = (args[0], args[1], args[2]);
-    if !is_midi_out(ctx.state, handle) {
-        return Ok(MMSYSERR_INVALHANDLE);
-    }
-    if header == 0 || size < MIDIHDR_LEAST {
-        return Ok(MMSYSERR_INVALPARAM);
-    }
-    let flags = ctx.mem.read_u32(header + 16).map_err(Stop::Fault)?;
-    ctx.mem
-        .write_u32(header + 16, flags | MHDR_DONE)
-        .map_err(Stop::Fault)?;
     Ok(0)
 }
 

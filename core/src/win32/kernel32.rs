@@ -265,25 +265,9 @@ pub const SHIMS: &[Shim] = &[
     stdcall("KERNEL32", "GetExitCodeThread", 2, get_exit_code_thread),
     stdcall("KERNEL32", "OutputDebugStringA", 1, output_debug_string),
     stdcall("KERNEL32", "GetWindowsDirectoryA", 2, get_windows_directory),
-    stdcall("KERNEL32", "GetTempPathA", 2, get_temp_path),
     stdcall("KERNEL32", "GlobalHandle", 1, global_handle),
     stdcall("KERNEL32", "DuplicateHandle", 7, duplicate_handle),
-    stdcall("KERNEL32", "LocalFree", 1, local_free),
     stdcall("KERNEL32", "HeapValidate", 3, heap_validate),
-    stdcall(
-        "KERNEL32",
-        "SetConsoleCtrlHandler",
-        2,
-        set_console_ctrl_handler,
-    ),
-    stdcall(
-        "KERNEL32",
-        "UnhandledExceptionFilter",
-        1,
-        unhandled_exception_filter,
-    ),
-    stdcall("KERNEL32", "FormatMessageA", 7, format_message_a),
-    stdcall("KERNEL32", "DebugBreak", 0, debug_break),
 ];
 
 fn set_thread_priority(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
@@ -3287,16 +3271,6 @@ fn get_windows_directory(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     ctx.write_string(args[0], args[1], DIR).map_err(Stop::Fault)
 }
 
-fn get_temp_path(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    // GetTempPathA(nBufferLength, lpBuffer).
-    const DIR: &str = "C:\\WINDOWS\\TEMP\\";
-    let need = DIR.len() as u32 + 1;
-    if args[1] == 0 || args[0] < need {
-        return Ok(need);
-    }
-    ctx.write_string(args[1], args[0], DIR).map_err(Stop::Fault)
-}
-
 fn global_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let addr = args[0];
     if ctx.state.heap.size_of(addr).is_some() {
@@ -3307,87 +3281,53 @@ fn global_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     }
 }
 
-fn local_free(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] != 0 {
-        ctx.state.heap.free(args[0]);
-    }
-    Ok(0)
-}
-
 fn heap_validate(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
     Ok(1)
 }
 
-fn set_console_ctrl_handler(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
-    Ok(1)
-}
-
-fn unhandled_exception_filter(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
-    // EXCEPTION_CONTINUE_SEARCH = 0.
-    Ok(0)
-}
-
-fn debug_break(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
-    Err(Stop::NotWritten {
-        what: "KERNEL32.dll!DebugBreak".to_owned(),
-        caller: 0,
-    })
-}
-
 fn duplicate_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // DuplicateHandle(hSrcProc, hSrc, hDstProc, lpDst, access, inherit, opts).
-    let (src, dst_ptr) = (args[1], args[3]);
+    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    let (src, dst_ptr, opts) = (args[1], args[3], args[6]);
     if dst_ptr == 0 {
         ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
         return Ok(0);
     }
-    let dup = if src == 0xffff_fffe {
-        Object::Named {
-            kind: "thread",
-            name: String::new(),
-            signalled: false,
-            manual: true,
-            held: None,
-        }
-    } else if let Some(obj) = ctx.state.object(src).cloned() {
-        obj
-    } else {
-        ctx.state.last_error = ERROR_INVALID_HANDLE;
-        return Ok(0);
+    let (dup, close_src) = match src {
+        0xffff_fffe => (
+            Object::Named {
+                kind: "thread",
+                name: String::new(),
+                signalled: false,
+                manual: true,
+                held: None,
+            },
+            false,
+        ),
+        0xffff_ffff => (
+            Object::Named {
+                kind: "process",
+                name: String::new(),
+                signalled: false,
+                manual: true,
+                held: None,
+            },
+            false,
+        ),
+        _ => match ctx.state.object(src).cloned() {
+            Some(obj) => (obj, opts & DUPLICATE_CLOSE_SOURCE != 0),
+            None => {
+                ctx.state.last_error = ERROR_INVALID_HANDLE;
+                return Ok(0);
+            }
+        },
     };
     let handle = ctx.state.give(dup);
+    if close_src {
+        ctx.state.close(src);
+    }
     ctx.mem.write_u32(dst_ptr, handle).map_err(Stop::Fault)?;
     Ok(1)
-}
-
-fn format_message_a(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    // FormatMessageA(dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer, nSize, Arguments).
-    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0100;
-    const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0400;
-    let (flags, source, msg_id, buf_arg, size) = (args[0], args[1], args[2], args[4], args[5]);
-    if buf_arg == 0 {
-        ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
-        return Ok(0);
-    }
-    let text = if flags & FORMAT_MESSAGE_FROM_STRING != 0 && source != 0 {
-        ctx.string(source).map_err(Stop::Fault)?
-    } else {
-        format!("Error {msg_id:#010x}")
-    };
-    if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
-        let alloc_len = (text.len() as u32 + 1).max(size);
-        let mem = ctx.state.heap.alloc(alloc_len);
-        if mem == 0 {
-            return Ok(0);
-        }
-        let written = ctx
-            .write_string(mem, alloc_len, &text)
-            .map_err(Stop::Fault)?;
-        ctx.mem.write_u32(buf_arg, mem).map_err(Stop::Fault)?;
-        Ok(written)
-    } else {
-        ctx.write_string(buf_arg, size, &text).map_err(Stop::Fault)
-    }
 }
 
 /// What Windows 9x answers for a library the machine does not have: Wine's
@@ -3521,6 +3461,13 @@ fn load_and_bind_under(ctx: &mut Ctx<'_>, file: &str, under: &str) -> Result<Opt
         .read(&format!("{under}\\{file}"))
         .and_then(|bytes| crate::pe::imports_of(&bytes, base).ok())
         .unwrap_or_default();
+    if under != ctx.title.install_dir {
+        for imp in &imports {
+            if !ctx.modules.holds(&imp.dll) {
+                let _ = load_and_bind(ctx, &imp.dll)?;
+            }
+        }
+    }
     ctx.modules
         .bind(&imports, ctx.boundary, ctx.mem)
         .map_err(Stop::Fault)?;
@@ -4381,7 +4328,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_dir_temp_path_global_handle_duplicate_handle_and_local_free_match_win32() {
+    fn windows_dir_global_handle_duplicate_handle_and_heap_validate_match_win32() {
         use crate::guest::GuestMem;
         use crate::win32::tests::with_test_ctx;
 
@@ -4391,41 +4338,39 @@ mod tests {
             assert_eq!(win_len, 10);
             assert_eq!(ctx.string(buf).unwrap(), r"C:\WINDOWS");
 
-            // GetTempPathA takes (nBufferLength, lpBuffer).
-            let tmp_len = super::get_temp_path(ctx, &[64, buf]).unwrap();
-            assert_eq!(tmp_len, 16);
-            assert_eq!(ctx.string(buf).unwrap(), r"C:\WINDOWS\TEMP\");
-
             // GlobalHandle returns the handle for live heap blocks and 0 otherwise.
             let block = ctx.state.heap.alloc(32);
             assert_eq!(super::global_handle(ctx, &[block]).unwrap(), block);
             assert_eq!(super::global_handle(ctx, &[0]).unwrap(), 0);
-            assert_eq!(super::local_free(ctx, &[block]).unwrap(), 0);
+            assert!(ctx.state.heap.free(block));
             assert_eq!(super::global_handle(ctx, &[block]).unwrap(), 0);
 
-            // DuplicateHandle duplicates current-thread pseudo-handle (0xfffffffe).
+            // DuplicateHandle duplicates current-thread (0xfffffffe) and process (0xffffffff)
+            // pseudo-handles and honors DUPLICATE_CLOSE_SOURCE (1) on real handles.
             let out_h = ctx.state.heap.alloc(4);
+            for pseudo in [0xffff_fffe, 0xffff_ffff] {
+                assert_eq!(
+                    super::duplicate_handle(
+                        ctx,
+                        &[0xffff_ffff, pseudo, 0xffff_ffff, out_h, 0, 0, 2]
+                    )
+                    .unwrap(),
+                    1
+                );
+                let dup = ctx.mem.read_u32(out_h).unwrap();
+                assert_ne!(dup, 0);
+                assert!(ctx.state.object(dup).is_some());
+            }
+            let src = ctx.mem.read_u32(out_h).unwrap();
             assert_eq!(
-                super::duplicate_handle(
-                    ctx,
-                    &[0xffff_ffff, 0xffff_fffe, 0xffff_ffff, out_h, 0, 0, 2]
-                )
-                .unwrap(),
+                super::duplicate_handle(ctx, &[0xffff_ffff, src, 0xffff_ffff, out_h, 0, 0, 1])
+                    .unwrap(),
                 1
             );
-            let dup = ctx.mem.read_u32(out_h).unwrap();
-            assert_ne!(dup, 0);
-            assert!(ctx.state.object(dup).is_some());
+            assert!(ctx.state.object(src).is_none());
+            assert!(ctx.state.object(ctx.mem.read_u32(out_h).unwrap()).is_some());
 
-            // HeapValidate / SetConsoleCtrlHandler / UnhandledExceptionFilter / FormatMessageA.
             assert_eq!(super::heap_validate(ctx, &[0x110, 0, 0]).unwrap(), 1);
-            assert_eq!(super::set_console_ctrl_handler(ctx, &[0, 1]).unwrap(), 1);
-            assert_eq!(super::unhandled_exception_filter(ctx, &[0]).unwrap(), 0);
-            assert_eq!(
-                super::format_message_a(ctx, &[0x1000, 0, 0, 0, buf, 64, 0]).unwrap(),
-                16
-            );
-            assert_eq!(ctx.string(buf).unwrap(), "Error 0x00000000");
         });
     }
 }

@@ -60,31 +60,31 @@ fn create_clipper_export(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 }
 
 fn enumerate(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    // The declared machine has one display: the primary one, which is named by
-    // a null identifier. A title that enumerates is waiting to be told about
-    // it, so the machine calls the guest's own callback with it and finishes
-    // this call when that returns.
-    let (callback, context) = (args[0], args[1]);
-    let description = ctx.intern("Primary Display Driver").map_err(Stop::Fault)?;
-    let name = ctx.intern("display").map_err(Stop::Fault)?;
-    ctx.log
-        .line("ddraw enumerate: one display, and it is the primary");
-    if callback != 0 {
-        ctx.call_guest = Some((callback, vec![0, description, name, context]));
-    }
-    Ok(S_OK)
+    enumerate_primary(ctx, args, false)
 }
 
 fn enumerate_ex(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // DirectDrawEnumerateExA(lpCallback, lpContext, dwFlags).
-    // Callback receives (lpGUID=NULL, lpDriverDescription, lpDriverName, lpContext, hm=NULL).
+    enumerate_primary(ctx, args, true)
+}
+
+fn enumerate_primary(ctx: &mut Ctx<'_>, args: &[u32], ex: bool) -> Result<u32, Stop> {
+    // The declared machine has one display: the primary one, named by a null
+    // GUID. `DirectDrawEnumerateExA` appends a fifth `HMONITOR` argument (NULL).
     let (callback, context) = (args[0], args[1]);
     let description = ctx.intern("Primary Display Driver").map_err(Stop::Fault)?;
     let name = ctx.intern("display").map_err(Stop::Fault)?;
-    ctx.log
-        .line("ddraw enumerate ex: one display, and it is the primary");
+    ctx.log.line(if ex {
+        "ddraw enumerate ex: one display, and it is the primary"
+    } else {
+        "ddraw enumerate: one display, and it is the primary"
+    });
     if callback != 0 {
-        ctx.call_guest = Some((callback, vec![0, description, name, context, 0]));
+        let mut cb_args = vec![0, description, name, context];
+        if ex {
+            cb_args.push(0);
+        }
+        ctx.call_guest = Some((callback, cb_args));
     }
     Ok(S_OK)
 }
@@ -1745,6 +1745,21 @@ fn enum_display_modes4(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u3
     enumerate_modes(ctx, args, SURFACE_DESC2_BYTES)
 }
 
+fn alloc_mode_desc(
+    ctx: &mut Ctx<'_>,
+    (width, height, depth): (u32, u32, u32),
+    size: u32,
+) -> Result<u32, Stop> {
+    let desc = ctx.state.heap.alloc(size);
+    ctx.mem
+        .write(desc, &vec![0; size as usize])
+        .map_err(Stop::Fault)?;
+    let pitch = pitch_for(width, depth);
+    write_surface_desc(ctx, desc, (width, height, pitch), screen_format(depth), 0)?;
+    ctx.mem.write_u32(desc, size).map_err(Stop::Fault)?;
+    Ok(desc)
+}
+
 /// EnumDisplayModes(flags, filter, context, callback): the declared machine's
 /// screen modes, which are the title crate's own, handed to the guest's
 /// callback.
@@ -1754,20 +1769,8 @@ fn enumerate_modes(ctx: &mut Ctx<'_>, args: &[u32], size: u32) -> Result<u32, St
     if modes.is_empty() || callback == 0 {
         return Ok(S_OK);
     }
-    if let [(width, height, depth)] = modes {
-        let desc = ctx.state.heap.alloc(size);
-        ctx.mem
-            .write(desc, &vec![0; size as usize])
-            .map_err(Stop::Fault)?;
-        let pitch = pitch_for(*width, *depth);
-        write_surface_desc(
-            ctx,
-            desc,
-            (*width, *height, pitch),
-            screen_format(*depth),
-            0,
-        )?;
-        ctx.mem.write_u32(desc, size).map_err(Stop::Fault)?;
+    if let &[mode @ (width, height, depth)] = modes {
+        let desc = alloc_mode_desc(ctx, mode, size)?;
         ctx.log.line(&format!(
             "ddraw modes: {width}x{height}x{depth}, the only one declared"
         ));
@@ -1775,14 +1778,8 @@ fn enumerate_modes(ctx: &mut Ctx<'_>, args: &[u32], size: u32) -> Result<u32, St
         return Ok(S_OK);
     }
     let mut calls = Vec::with_capacity(modes.len());
-    for &(width, height, depth) in modes {
-        let desc = ctx.state.heap.alloc(size);
-        ctx.mem
-            .write(desc, &vec![0; size as usize])
-            .map_err(Stop::Fault)?;
-        let pitch = pitch_for(width, depth);
-        write_surface_desc(ctx, desc, (width, height, pitch), screen_format(depth), 0)?;
-        ctx.mem.write_u32(desc, size).map_err(Stop::Fault)?;
+    for &mode in modes {
+        let desc = alloc_mode_desc(ctx, mode, size)?;
         calls.push(vec![desc, context]);
     }
     ctx.log

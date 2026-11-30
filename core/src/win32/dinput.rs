@@ -416,6 +416,22 @@ fn unacquire(ctx: &mut Ctx<'_>, this: u32, _args: &[u32]) -> Result<u32, Stop> {
     Ok(DI_OK)
 }
 
+fn device_type_code(ctx: &Ctx<'_>, this: u32, keyboard: bool) -> u32 {
+    if ctx.state.com.interface_of(this) == Some(DIRECT_INPUT_DEVICE8.name) {
+        // DI8DEVTYPE_KEYBOARD (0x13) | DI8DEVTYPEKEYBOARD_PCENH (4 << 8),
+        // DI8DEVTYPE_MOUSE (0x12) | DI8DEVTYPEMOUSE_TRADITIONAL (2 << 8).
+        if keyboard {
+            0x0413
+        } else {
+            0x0212
+        }
+    } else if keyboard {
+        DEVTYPE_KEYBOARD
+    } else {
+        DEVTYPE_MOUSE
+    }
+}
+
 /// `IDirectInputDeviceA::GetCapabilities(lpDIDevCaps)`.
 fn get_capabilities(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let out = args[0];
@@ -427,6 +443,7 @@ fn get_capabilities(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, S
         return Ok(DIERR_INVALIDPARAM);
     }
     let keyboard = is_keyboard(ctx, this);
+    let dev_type = device_type_code(ctx, this, keyboard);
     ctx.mem
         .write(out, &vec![0u8; size as usize])
         .map_err(Stop::Fault)?;
@@ -435,14 +452,7 @@ fn get_capabilities(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, S
         .write_u32(out + 0x04, DIDC_ATTACHED)
         .map_err(Stop::Fault)?;
     ctx.mem
-        .write_u32(
-            out + 0x08,
-            if keyboard {
-                DEVTYPE_KEYBOARD
-            } else {
-                DEVTYPE_MOUSE
-            },
-        )
+        .write_u32(out + 0x08, dev_type)
         .map_err(Stop::Fault)?;
     let (axes, buttons) = if keyboard {
         (0u32, u32::try_from(KEYBOARD_KEYS.len()).unwrap_or(0))
@@ -467,6 +477,7 @@ fn get_device_info(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
         return Ok(DIERR_INVALIDPARAM);
     }
     let keyboard = is_keyboard(ctx, this);
+    let dev_type = device_type_code(ctx, this, keyboard);
     ctx.mem
         .write(out, &vec![0u8; size as usize])
         .map_err(Stop::Fault)?;
@@ -479,14 +490,7 @@ fn get_device_info(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
     ctx.mem.write(out + 0x04, guid).map_err(Stop::Fault)?;
     ctx.mem.write(out + 0x14, guid).map_err(Stop::Fault)?;
     ctx.mem
-        .write_u32(
-            out + 0x24,
-            if keyboard {
-                DEVTYPE_KEYBOARD
-            } else {
-                DEVTYPE_MOUSE
-            },
-        )
+        .write_u32(out + 0x24, dev_type)
         .map_err(Stop::Fault)?;
     let name = if keyboard { "Keyboard" } else { "Mouse" };
     ctx.write_string(out + 0x28, 260, name)
@@ -1090,6 +1094,17 @@ mod tests {
                 ctx.state.com.interface_of(dev8),
                 Some("IDirectInputDevice8A")
             );
+            // DX8 device exposes DI8DEVTYPE_MOUSE (0x0212) in GetCapabilities & GetDeviceInfo.
+            let caps = ctx.state.heap.alloc(super::DIDEVCAPS_DX5);
+            ctx.mem.write_u32(caps, super::DIDEVCAPS_DX5).unwrap();
+            assert_eq!(super::get_capabilities(ctx, dev8, &[caps]).unwrap(), DI_OK);
+            assert_eq!(ctx.mem.read_u32(caps + 0x08).unwrap(), 0x0212);
+            let info = ctx.state.heap.alloc(super::DIDEVICEINSTANCEA_DX5);
+            ctx.mem
+                .write_u32(info, super::DIDEVICEINSTANCEA_DX5)
+                .unwrap();
+            assert_eq!(super::get_device_info(ctx, dev8, &[info]).unwrap(), DI_OK);
+            assert_eq!(ctx.mem.read_u32(info + 0x24).unwrap(), 0x0212);
             assert_eq!(acquire(ctx, dev8, &[]).unwrap(), DI_OK);
 
             // Fill DIMOUSESTATE2 (20 bytes) with sentinel 0xaa and verify bytes 16..20 zeroed.

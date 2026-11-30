@@ -1241,6 +1241,7 @@ mod tests {
                 red_pixels + blue_pixels + green_pixels + white_pixels,
                 64 * 32
             );
+            assert_eq!(super::get_object_a(ctx, &[hpen, 16, 0]).unwrap(), 0);
         });
     }
 }

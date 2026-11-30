@@ -68,7 +68,6 @@ const IID_DM_COLLECTION: &str = "d2ac287c-b39b-11d1-8704-00600893b1bd";
 const GUID_DOWNLOAD: &str = "d2ac28a7-b39b-11d1-8704-00600893b1bd";
 const GUID_UNLOAD: &str = "d2ac28a8-b39b-11d1-8704-00600893b1bd";
 const GUID_CONNECT_TO_DLS_COLLECTION: &str = "1db1ae6b-e92e-11d1-a8c5-00c04fa3726e";
-const GUID_PERF_MASTER_TEMPO: &str = "d2ac28b0-b39b-11d1-8704-00600893b1bd";
 const GUID_PERF_MASTER_VOLUME: &str = "d2ac28b1-b39b-11d1-8704-00600893b1bd";
 const GUID_PERF_MASTER_GROOVE_LEVEL: &str = "d2ac28b2-b39b-11d1-8704-00600893b1bd";
 const GUID_PERF_MASTER_VOLUME_ALT: &str = "d2ac28b3-b39b-11d1-8704-00600893b1bd";
@@ -616,7 +615,7 @@ pub static DIRECT_MUSIC: Interface = Interface {
         QUERY_INTERFACE,
         ADD_REF,
         RELEASE,
-        method("EnumPort", 2, dm_enum_port),
+        wall("EnumPort", 2),
         wall("CreateMusicBuffer", 3),
         method("CreatePort", 4, dm_create_port),
         wall("EnumMasterClock", 2),
@@ -671,7 +670,7 @@ pub static DIRECT_MUSIC_PERFORMANCE: Interface = Interface {
         wall("SendPMsg", 1),
         wall("MusicToReferenceTime", 2),
         wall("ReferenceToMusicTime", 3),
-        method("IsPlaying", 2, perf_is_playing),
+        wall("IsPlaying", 2),
         wall("GetTime", 2),
         wall("AllocPMsg", 2),
         method("FreePMsg", 1, perf_free_pmsg),
@@ -836,14 +835,6 @@ const CLSID_DIRECT_MUSIC_SYNTH: [u8; 16] = [
     0xd0, 0xb4, 0xc2, 0x58, 0xe7, 0x46, 0xd1, 0x11, 0x89, 0xac, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29,
 ];
 
-fn dm_enum_port(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] == 0 {
-        port_get_caps(ctx, this, &[args[1]])
-    } else {
-        Ok(S_FALSE)
-    }
-}
-
 fn dm_get_default_port(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     if args[0] == 0 {
         return Ok(E_POINTER);
@@ -867,8 +858,9 @@ fn port_get_caps(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Sto
         .slice_mut(at, size as usize)
         .map_err(Stop::Fault)?
         .fill(0);
-    // DMUS_PC_DLS | DMUS_PC_GMINHARDWARE | DMUS_PC_SOFTWARESYNTH | DMUS_PC_DIRECTSOUND.
-    const FLAGS: u32 = 0x0000_0001 | 0x0000_0010 | 0x0000_0080 | 0x0000_0100;
+    // dmusicc.h: DMUS_PC_DLS | DMUS_PC_SOFTWARESYNTH | DMUS_PC_GMINHARDWARE
+    // | DMUS_PC_DIRECTSOUND | DMUS_PC_SHAREABLE.
+    const FLAGS: u32 = 0x0000_0001 | 0x0000_0004 | 0x0000_0010 | 0x0000_0080 | 0x0000_0100;
     ctx.mem.write_u32(at, size).map_err(Stop::Fault)?;
     ctx.mem.write_u32(at + 0x04, FLAGS).map_err(Stop::Fault)?;
     ctx.mem
@@ -1082,17 +1074,6 @@ fn set_notification_type(ctx: &mut Ctx<'_>, args: &[u32], enabled: bool) -> Resu
     }
 }
 
-fn perf_is_playing(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
-    let seg_ptr = args[0];
-    let playing = ctx
-        .state
-        .dmusic
-        .playing
-        .as_ref()
-        .is_some_and(|cur| seg_ptr == 0 || cur.seg_id == ctx.state.com.identity(seg_ptr));
-    Ok(if playing { S_OK } else { S_FALSE })
-}
-
 fn perf_get_global_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     if args[0] == 0 || args[1] == 0 {
         return Ok(E_POINTER);
@@ -1113,14 +1094,6 @@ fn perf_get_global_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<
         }
         ctx.mem
             .write_u32(args[1], ctx.state.dmusic.master_volume as u32)
-            .map_err(Stop::Fault)?;
-        Ok(S_OK)
-    } else if guid == GUID_PERF_MASTER_TEMPO {
-        if size < 4 {
-            return Ok(E_INVALIDARG);
-        }
-        ctx.mem
-            .write_u32(args[1], 1.0f32.to_bits())
             .map_err(Stop::Fault)?;
         Ok(S_OK)
     } else if guid == GUID_PERF_AUTO_DOWNLOAD {
@@ -2034,14 +2007,21 @@ mod tests {
             )
             .unwrap();
 
-            // EnumPort(0) returns DMUS_PC_OUTPUTCLASS (1); EnumPort(1) returns S_FALSE (1).
+            // GetCaps returns DMUS_PC_OUTPUTCLASS (1) and includes DMUS_PC_SOFTWARESYNTH (0x4).
             let caps = ctx.state.heap.alloc(0x134);
             ctx.mem.write_u32(caps, 0x134).unwrap();
-            assert_eq!(super::dm_enum_port(ctx, dm, &[0, caps]).unwrap(), S_OK);
-            assert_eq!(ctx.mem.read_u32(caps + 24).unwrap(), 1); // DMUS_PC_OUTPUTCLASS
-            assert_eq!(super::dm_enum_port(ctx, dm, &[1, caps]).unwrap(), 1); // S_FALSE
             assert_eq!(super::port_get_caps(ctx, port, &[caps]).unwrap(), S_OK);
+            assert_ne!(ctx.mem.read_u32(caps + 4).unwrap() & 0x0000_0004, 0);
             assert_eq!(ctx.mem.read_u32(caps + 24).unwrap(), 1);
+            let default_guid = ctx.state.heap.alloc(16);
+            assert_eq!(
+                super::dm_get_default_port(ctx, dm, &[default_guid]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                ctx.mem.slice(default_guid, 16).unwrap(),
+                &super::CLSID_DIRECT_MUSIC_SYNTH
+            );
 
             // SetGlobalParam + GetGlobalParam round-trip master volume & auto-download.
             let g_vol = ctx.state.heap.alloc(16);
@@ -2071,7 +2051,6 @@ mod tests {
                 S_OK
             );
             assert_eq!(ctx.mem.read_u32(out).unwrap(), 1);
-            assert_eq!(super::perf_is_playing(ctx, perf, &[0, 0]).unwrap(), 1); // S_FALSE
 
             // DirectMusic::snap preserves master_volume and auto_download.
             let mut w = Writer::new();

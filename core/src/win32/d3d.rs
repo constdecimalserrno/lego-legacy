@@ -144,26 +144,16 @@ const IDENTITY_BITS: [u32; 16] = {
     [one, 0, 0, 0, 0, one, 0, 0, 0, 0, one, 0, 0, 0, 0, one]
 };
 
-/// Recorded or captured Direct3D 7 device state block (`CreateStateBlock` /
-/// `BeginStateBlock` / `EndStateBlock`).
+/// Captured Direct3D 7 pixel state block (`CreateStateBlock(D3DSBT_PIXELSTATE)`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StateBlock {
     render: BTreeMap<u32, u32>,
     stages: BTreeMap<(u32, u32), u32>,
-    textures: BTreeMap<u32, u32>,
-    transforms: BTreeMap<u32, [u32; 16]>,
-    viewport7: Option<[u32; 6]>,
 }
 
 impl crate::snap::Snap for StateBlock {
     fn snap(&mut self, v: &mut dyn crate::snap::Visitor) {
-        let Self {
-            render,
-            stages,
-            textures,
-            transforms,
-            viewport7,
-        } = self;
+        let Self { render, stages } = self;
         crate::snap::snap_btree_map(v, render, |k, v| v.u32(k), |val, v| v.u32(val));
         crate::snap::snap_btree_map(
             v,
@@ -174,22 +164,6 @@ impl crate::snap::Snap for StateBlock {
             },
             |val, v| v.u32(val),
         );
-        crate::snap::snap_btree_map(v, textures, |k, v| v.u32(k), |val, v| v.u32(val));
-        crate::snap::snap_btree_map(
-            v,
-            transforms,
-            |k, v| v.u32(k),
-            |m, v| {
-                for w in m {
-                    v.u32(w);
-                }
-            },
-        );
-        crate::snap::snap_option(v, viewport7, |vp, v| {
-            for w in vp {
-                v.u32(w);
-            }
-        });
     }
 }
 
@@ -223,7 +197,6 @@ struct Device {
     depth: Vec<f32>,
     state_blocks: BTreeMap<u32, StateBlock>,
     next_state_block: u32,
-    recording_block: Option<StateBlock>,
 }
 
 impl Default for Device {
@@ -254,7 +227,6 @@ impl Default for Device {
             depth: Vec::new(),
             state_blocks: BTreeMap::new(),
             next_state_block: 0,
-            recording_block: None,
         }
     }
 }
@@ -283,7 +255,6 @@ impl crate::snap::Snap for Device {
             depth,
             state_blocks,
             next_state_block,
-            recording_block,
         } = self;
         for r in render {
             v.u32(r);
@@ -345,7 +316,6 @@ impl crate::snap::Snap for Device {
         crate::snap::snap_f32_vec(v, depth);
         crate::snap::snap_btree_map(v, state_blocks, |k, v| v.u32(k), |b, v| b.snap(v));
         v.u32(next_state_block);
-        crate::snap::snap_option(v, recording_block, |b, v| b.snap(v));
     }
 }
 
@@ -760,7 +730,7 @@ pub static VERTEX_BUFFER7: Interface = Interface {
         RELEASE,
         method("Lock", 3, lock_vertex_buffer),
         method("Unlock", 0, unlock_vertex_buffer),
-        wall("ProcessVertices", 7),
+        method("ProcessVertices", 7, process_vertices),
         method("GetVertexBufferDesc", 1, vertex_buffer_desc),
         wall("Optimize", 2),
         wall("ProcessVerticesStrided", 6),
@@ -828,6 +798,137 @@ fn lock_vertex_buffer(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32,
 
 fn unlock_vertex_buffer(_ctx: &mut Ctx<'_>, _this: u32, _args: &[u32]) -> Result<u32, Stop> {
     // Nothing was moved to lock it, so there is nothing to put back.
+    Ok(S_OK)
+}
+
+/// `IDirect3DVertexBuffer7::ProcessVertices(dwVertexOp, dwDestIndex, dwCount, lpSrcBuffer, dwSrcIndex, lpD3DDevice, dwFlags)`.
+fn process_vertices(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    use super::pipeline::{self, fvf};
+
+    const D3DVOP_TRANSFORM: u32 = 0x0001;
+    let (vertex_op, dst_idx, count, src_buf, src_idx, dev_obj, _flags) = (
+        args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+    );
+    if vertex_op & D3DVOP_TRANSFORM == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let Some((dst_store, dst_fvf, dst_cap)) = buffer_of(ctx, this) else {
+        return Ok(DDERR_INVALIDPARAMS);
+    };
+    let Some((src_store, src_fvf, src_cap)) = buffer_of(ctx, src_buf) else {
+        return Ok(DDERR_INVALIDPARAMS);
+    };
+    if !matches!(
+        ctx.state.com.get(dev_obj).map(|o| &o.state),
+        Some(ComState::Device3D { .. })
+    ) {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    if count == 0 {
+        return Ok(S_OK);
+    }
+    if dst_idx.checked_add(count).is_none_or(|end| end > dst_cap)
+        || src_idx.checked_add(count).is_none_or(|end| end > src_cap)
+    {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let Some(src_stride) = pipeline::vertex_size(src_fvf) else {
+        return Err(unwritten(format!(
+            "IDirect3DVertexBuffer7::ProcessVertices: source FVF {src_fvf:#x}"
+        )));
+    };
+    let Some(dst_stride) = pipeline::vertex_size(dst_fvf) else {
+        return Err(unwritten(format!(
+            "IDirect3DVertexBuffer7::ProcessVertices: dest FVF {dst_fvf:#x}"
+        )));
+    };
+    if dst_fvf & fvf::POSITION_MASK != fvf::XYZRHW {
+        return Err(unwritten(format!(
+            "IDirect3DVertexBuffer7::ProcessVertices: non-XYZRHW dest FVF {dst_fvf:#x}"
+        )));
+    }
+    let (clip_from_model, vp) = {
+        let dev = device(ctx, dev_obj);
+        let world = matrix_of(dev, WORLD);
+        let clip_from_world = dev.view_proj();
+        let vp7 = dev.viewport7;
+        (
+            super::scene::multiply(&world, &clip_from_world),
+            pipeline::Viewport::whole(vp7[0], vp7[1], vp7[2], vp7[3]),
+        )
+    };
+    let src_tex_count = ((src_fvf & fvf::TEXCOUNT_MASK) >> 8) as usize;
+    let dst_tex_count = ((dst_fvf & fvf::TEXCOUNT_MASK) >> 8) as usize;
+    let copy_tex_count = src_tex_count.min(dst_tex_count);
+    let src_tex_off = src_stride.saturating_sub(src_tex_count * 8);
+
+    let src_base = src_idx
+        .checked_mul(src_stride as u32)
+        .and_then(|o| src_store.checked_add(o))
+        .ok_or(Stop::Fault(crate::guest::Fault {
+            addr: u32::MAX,
+            len: src_stride,
+            write: false,
+        }))?;
+    let dst_base = dst_idx
+        .checked_mul(dst_stride as u32)
+        .and_then(|o| dst_store.checked_add(o))
+        .ok_or(Stop::Fault(crate::guest::Fault {
+            addr: u32::MAX,
+            len: dst_stride,
+            write: true,
+        }))?;
+
+    let src_bytes = ctx
+        .mem
+        .slice(src_base, count as usize * src_stride)
+        .map_err(Stop::Fault)?
+        .to_vec();
+    let mut dst_bytes = vec![0u8; count as usize * dst_stride];
+
+    for i in 0..count as usize {
+        let sraw = &src_bytes[i * src_stride..(i + 1) * src_stride];
+        let draw = &mut dst_bytes[i * dst_stride..(i + 1) * dst_stride];
+        let v = pipeline::read_vertex(src_fvf, sraw);
+        let clip = pipeline::project(&clip_from_model, v.position);
+        let (sx, sy, sz, rhw) = if clip[3] != 0.0 {
+            let rhw = 1.0 / clip[3];
+            let nx = clip[0] * rhw;
+            let ny = clip[1] * rhw;
+            let nz = clip[2] * rhw;
+            (
+                vp.x + (nx + 1.0) * 0.5 * vp.width,
+                vp.y + (1.0 - ny) * 0.5 * vp.height,
+                0.0 + nz,
+                rhw,
+            )
+        } else {
+            (clip[0], clip[1], clip[2], 0.0)
+        };
+        let mut at = 0usize;
+        for f in [sx, sy, sz, rhw] {
+            draw[at..at + 4].copy_from_slice(&f.to_le_bytes());
+            at += 4;
+        }
+        if dst_fvf & fvf::RESERVED1 != 0 {
+            at += 4;
+        }
+        if dst_fvf & fvf::DIFFUSE != 0 {
+            let diff = v.diffuse.unwrap_or(0xffff_ffff);
+            draw[at..at + 4].copy_from_slice(&diff.to_le_bytes());
+            at += 4;
+        }
+        if dst_fvf & fvf::SPECULAR != 0 {
+            let spec = v.specular.unwrap_or(0);
+            draw[at..at + 4].copy_from_slice(&spec.to_le_bytes());
+            at += 4;
+        }
+        if copy_tex_count > 0 {
+            let len = copy_tex_count * 8;
+            draw[at..at + len].copy_from_slice(&sraw[src_tex_off..src_tex_off + len]);
+        }
+    }
+    ctx.mem.write(dst_base, &dst_bytes).map_err(Stop::Fault)?;
     Ok(S_OK)
 }
 
@@ -940,11 +1041,11 @@ pub static DEVICE7: Interface = Interface {
         wall("GetLight", 2),
         method("SetRenderState", 2, set_render_state),
         method("GetRenderState", 2, get_render_state),
-        method("BeginStateBlock", 0, begin_state_block),
-        method("EndStateBlock", 1, end_state_block),
+        wall("BeginStateBlock", 0),
+        wall("EndStateBlock", 1),
         wall("PreLoad", 1),
         method("DrawPrimitive", 5, draw_primitive7),
-        method("DrawIndexedPrimitive", 7, draw_indexed_primitive7),
+        wall("DrawIndexedPrimitive", 7),
         wall("SetClipStatus", 1),
         wall("GetClipStatus", 1),
         wall("DrawPrimitiveStrided", 5),
@@ -958,7 +1059,7 @@ pub static DEVICE7: Interface = Interface {
         method("SetTextureStageState", 3, set_texture_stage_state),
         method("ValidateDevice", 1, validate_device7),
         method("ApplyStateBlock", 1, apply_state_block),
-        method("CaptureStateBlock", 1, capture_state_block),
+        wall("CaptureStateBlock", 1),
         method("DeleteStateBlock", 1, delete_state_block),
         method("CreateStateBlock", 2, create_state_block),
         wall("Load", 5),
@@ -1636,12 +1737,7 @@ fn get_render_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, S
 fn set_render_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     // Kept, and read back. What each state does to a primitive is the
     // rasteriser's to honour when it draws one.
-    let dev = device(ctx, this);
-    if let Some(blk) = dev.recording_block.as_mut() {
-        blk.render.insert(args[0], args[1]);
-    } else {
-        dev.set_render(args[0], args[1]);
-    }
+    device(ctx, this).set_render(args[0], args[1]);
     Ok(S_OK)
 }
 
@@ -1674,12 +1770,7 @@ fn set_transform(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop
             .read_u32(args[1] + 4 * i as u32)
             .map_err(Stop::Fault)?;
     }
-    let dev = device(ctx, this);
-    if let Some(blk) = dev.recording_block.as_mut() {
-        blk.transforms.insert(args[0], m);
-    } else {
-        dev.set_transform(args[0], m);
-    }
+    device(ctx, this).set_transform(args[0], m);
     Ok(S_OK)
 }
 
@@ -1706,10 +1797,6 @@ fn get_texture(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> 
 fn set_texture(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     // SetTexture(stage, texture): the device holds a reference to what it
     // draws with, and lets go of what it drew with before.
-    if let Some(blk) = device(ctx, this).recording_block.as_mut() {
-        blk.textures.insert(args[0], args[1]);
-        return Ok(S_OK);
-    }
     let previous = device(ctx, this).set_texture(args[0], args[1]);
     if args[1] != 0 {
         ctx.state.com.add_ref(args[1]);
@@ -1767,14 +1854,6 @@ fn get_texture_stage_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result
 
 fn set_texture_stage_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let dev = device(ctx, this);
-    if let Some(blk) = dev.recording_block.as_mut() {
-        blk.stages.insert((args[0], args[1]), args[2]);
-        if args[1] == tss::ADDRESS {
-            blk.stages.insert((args[0], tss::ADDRESSU), args[2]);
-            blk.stages.insert((args[0], tss::ADDRESSV), args[2]);
-        }
-        return Ok(S_OK);
-    }
     dev.set_stage(args[0], args[1], args[2]);
     // D3DTSS_ADDRESS (12) sets both U and V addressing on DirectX 6 (#370).
     if args[1] == tss::ADDRESS {
@@ -2020,12 +2099,7 @@ fn set_viewport7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop
             .read_u32(args[0] + u32::try_from(i).unwrap_or(0) * 4)
             .map_err(Stop::Fault)?;
     }
-    let dev = device(ctx, this);
-    if let Some(blk) = dev.recording_block.as_mut() {
-        blk.viewport7 = Some(fields);
-        return Ok(S_OK);
-    }
-    dev.viewport7 = fields;
+    device(ctx, this).viewport7 = fields;
     ctx.log.line(&format!(
         "d3d7 viewport {}x{} at {},{}",
         fields[2], fields[3], fields[0], fields[1]
@@ -2033,152 +2107,71 @@ fn set_viewport7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop
     Ok(S_OK)
 }
 
-fn capture_device_block(dev: &Device, kind: u32) -> StateBlock {
-    // D3DSBT_ALL = 1, D3DSBT_PIXELSTATE = 2, D3DSBT_VERTEXSTATE = 3.
+/// Legacy pre-DX7 render states that `draw()` checks via `render_is_set` and
+/// that override DX7 `SetTextureStageState` if written. Never captured into a
+/// DX7 `D3DSBT_PIXELSTATE` block unless the guest explicitly set them.
+fn is_legacy_render_state(state: u32) -> bool {
+    matches!(state, 1 | 3 | 17 | 18 | 21 | 44 | 45)
+}
+
+fn capture_pixel_state_block(dev: &Device) -> StateBlock {
     let mut blk = StateBlock::default();
-    let capture_all = kind == 1;
-    let capture_pixel = capture_all || kind == 2;
-    let capture_vertex = capture_all || kind == 3;
-    if capture_pixel || capture_vertex {
-        for s in 0..RENDER_STATE_SLOTS as u32 {
-            if let Some(val) = dev.get_render(s, true) {
-                blk.render.insert(s, val);
-            }
+    for s in 0..RENDER_STATE_SLOTS as u32 {
+        if is_legacy_render_state(s) && !dev.render_is_set(s) {
+            continue;
         }
-        for (&s, &val) in &dev.render_extra {
+        if let Some(val) = dev.get_render(s, true) {
             blk.render.insert(s, val);
         }
     }
-    if capture_pixel {
-        for stage in 0..STAGE_SLOTS as u32 {
-            for state in 0..STAGE_STATE_SLOTS as u32 {
-                if let Some(val) = dev.get_stage(stage, state) {
-                    blk.stages.insert((stage, state), val);
-                }
+    for (&s, &val) in &dev.render_extra {
+        blk.render.insert(s, val);
+    }
+    for stage in 0..STAGE_SLOTS as u32 {
+        for state in 0..STAGE_STATE_SLOTS as u32 {
+            if let Some(val) = dev.get_stage(stage, state) {
+                blk.stages.insert((stage, state), val);
             }
         }
-        for (&k, &val) in &dev.stages_extra {
-            blk.stages.insert(k, val);
-        }
     }
-    if capture_all {
-        for stage in 0..STAGE_SLOTS as u32 {
-            blk.textures.insert(stage, dev.get_texture(stage));
-        }
-        for (&stage, &tex) in &dev.textures_extra {
-            blk.textures.insert(stage, tex);
-        }
-        blk.viewport7 = Some(dev.viewport7);
-    }
-    if capture_vertex {
-        for which in 0..TRANSFORM_SLOTS as u32 {
-            blk.transforms.insert(which, dev.get_transform(which));
-        }
-        for (&which, &m) in &dev.transforms_extra {
-            blk.transforms.insert(which, m);
-        }
+    for (&k, &val) in &dev.stages_extra {
+        blk.stages.insert(k, val);
     }
     blk
 }
 
 fn create_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     // CreateStateBlock(D3DSTATEBLOCKTYPE d3dsbtype, LPDWORD lpdwBlockHandle).
+    const D3DSBT_PIXELSTATE: u32 = 2;
     let (kind, out) = (args[0], args[1]);
-    if out == 0 || !(1..=3).contains(&kind) {
-        return Ok(DDERR_INVALIDPARAMS);
-    }
-    let dev = device(ctx, this);
-    let blk = capture_device_block(dev, kind);
-    dev.next_state_block = dev.next_state_block.wrapping_add(1).max(1);
-    let handle = dev.next_state_block;
-    dev.state_blocks.insert(handle, blk);
-    ctx.mem.write_u32(out, handle).map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
-fn begin_state_block(ctx: &mut Ctx<'_>, this: u32, _args: &[u32]) -> Result<u32, Stop> {
-    device(ctx, this).recording_block = Some(StateBlock::default());
-    Ok(S_OK)
-}
-
-fn end_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    let out = args[0];
     if out == 0 {
         return Ok(DDERR_INVALIDPARAMS);
     }
+    if kind != D3DSBT_PIXELSTATE {
+        return Err(unwritten(format!(
+            "IDirect3DDevice7::CreateStateBlock: state block type {kind}"
+        )));
+    }
     let dev = device(ctx, this);
-    let Some(blk) = dev.recording_block.take() else {
-        return Ok(DDERR_INVALIDPARAMS);
-    };
+    let blk = capture_pixel_state_block(dev);
     dev.next_state_block = dev.next_state_block.wrapping_add(1).max(1);
     let handle = dev.next_state_block;
     dev.state_blocks.insert(handle, blk);
     ctx.mem.write_u32(out, handle).map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
-fn capture_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    let handle = args[0];
-    let dev = device(ctx, this);
-    let Some(mut blk) = dev.state_blocks.remove(&handle) else {
-        return Ok(DDERR_INVALIDPARAMS);
-    };
-    for (&s, val) in &mut blk.render {
-        if let Some(cur) = dev.get_render(s, true) {
-            *val = cur;
-        }
-    }
-    for (&(stage, state), val) in &mut blk.stages {
-        if let Some(cur) = dev.get_stage(stage, state) {
-            *val = cur;
-        }
-    }
-    for (&stage, tex) in &mut blk.textures {
-        *tex = dev.get_texture(stage);
-    }
-    for (&which, m) in &mut blk.transforms {
-        *m = dev.get_transform(which);
-    }
-    if blk.viewport7.is_some() {
-        blk.viewport7 = Some(dev.viewport7);
-    }
-    dev.state_blocks.insert(handle, blk);
     Ok(S_OK)
 }
 
 fn apply_state_block(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let handle = args[0];
-    let Some(blk) = device(ctx, this).state_blocks.get(&handle).cloned() else {
+    let dev = device(ctx, this);
+    let Some(blk) = dev.state_blocks.get(&handle).cloned() else {
         return Ok(DDERR_INVALIDPARAMS);
     };
-    {
-        let dev = device(ctx, this);
-        for (&s, &val) in &blk.render {
-            dev.set_render(s, val);
-        }
-        for (&(stage, state), &val) in &blk.stages {
-            dev.set_stage(stage, state, val);
-        }
-        for (&which, &m) in &blk.transforms {
-            dev.set_transform(which, m);
-        }
-        if let Some(vp) = blk.viewport7 {
-            dev.viewport7 = vp;
-        }
+    for (&s, &val) in &blk.render {
+        dev.set_render(s, val);
     }
-    for (&stage, &tex) in &blk.textures {
-        let valid_tex = if tex != 0 && ctx.state.com.get(tex).is_some() {
-            tex
-        } else {
-            0
-        };
-        let previous = device(ctx, this).set_texture(stage, valid_tex);
-        if valid_tex != 0 {
-            ctx.state.com.add_ref(valid_tex);
-        }
-        if previous != 0 {
-            com::release_ref(ctx, previous);
-        }
+    for (&(stage, state), &val) in &blk.stages {
+        dev.set_stage(stage, state, val);
     }
     Ok(S_OK)
 }
@@ -2450,16 +2443,6 @@ fn draw_primitive7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
     )
 }
 
-fn draw_indexed_primitive7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    draw_indexed(
-        ctx,
-        "IDirect3DDevice7::DrawIndexedPrimitive",
-        this,
-        args[1],
-        args,
-    )
-}
-
 /// `IDirect3DDevice7::ComputeSphereVisibility(lpCenters, lpRadii, dwNumSpheres, dwFlags, lpdwReturnValues)`.
 fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let (centers_at, radii_at, count, _flags, out_at) =
@@ -2477,7 +2460,8 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
         let proj = matrix_of(dev, PROJECTION);
         super::scene::multiply(&super::scene::multiply(&world, &view), &proj)
     };
-    // Six Direct3D clip-volume frustum planes (ax + by + cz + d >= 0 is inside):
+    // Six Direct3D clip-volume frustum planes (ax + by + cz + d >= 0 is inside)
+    // with exact `d3dtypes.h` `D3DVIS_INTERSECT_*` / `D3DVIS_OUTSIDE_*` masks:
     // Left, Right, Top, Bottom, Near (z >= 0), Far (w - z >= 0).
     let raw_planes: [([f32; 4], u32, u32); 6] = [
         (
@@ -2487,8 +2471,8 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
                 m[2][3] + m[2][0],
                 m[3][3] + m[3][0],
             ],
-            0x0008, // D3DVIS_INTERSECT_LEFT
-            0x0010, // D3DVIS_OUTSIDE_LEFT
+            0x0004, // D3DVIS_INTERSECT_LEFT
+            0x0008, // D3DVIS_OUTSIDE_LEFT
         ),
         (
             [
@@ -2497,8 +2481,8 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
                 m[2][3] - m[2][0],
                 m[3][3] - m[3][0],
             ],
-            0x0020, // D3DVIS_INTERSECT_RIGHT
-            0x0040, // D3DVIS_OUTSIDE_RIGHT
+            0x0010, // D3DVIS_INTERSECT_RIGHT
+            0x0020, // D3DVIS_OUTSIDE_RIGHT
         ),
         (
             [
@@ -2507,8 +2491,8 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
                 m[2][3] - m[2][1],
                 m[3][3] - m[3][1],
             ],
-            0x0080, // D3DVIS_INTERSECT_TOP
-            0x0100, // D3DVIS_OUTSIDE_TOP
+            0x0040, // D3DVIS_INTERSECT_TOP
+            0x0080, // D3DVIS_OUTSIDE_TOP
         ),
         (
             [
@@ -2517,13 +2501,13 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
                 m[2][3] + m[2][1],
                 m[3][3] + m[3][1],
             ],
-            0x0200, // D3DVIS_INTERSECT_BOTTOM
-            0x0400, // D3DVIS_OUTSIDE_BOTTOM
+            0x0100, // D3DVIS_INTERSECT_BOTTOM
+            0x0200, // D3DVIS_OUTSIDE_BOTTOM
         ),
         (
             [m[0][2], m[1][2], m[2][2], m[3][2]],
-            0x0800, // D3DVIS_INTERSECT_NEAR
-            0x1000, // D3DVIS_OUTSIDE_NEAR
+            0x0400, // D3DVIS_INTERSECT_NEAR
+            0x0800, // D3DVIS_OUTSIDE_NEAR
         ),
         (
             [
@@ -2532,8 +2516,8 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
                 m[2][3] - m[2][2],
                 m[3][3] - m[3][2],
             ],
-            0x2000, // D3DVIS_INTERSECT_FAR
-            0x4000, // D3DVIS_OUTSIDE_FAR
+            0x1000, // D3DVIS_INTERSECT_FAR
+            0x2000, // D3DVIS_OUTSIDE_FAR
         ),
     ];
     let planes: [([f32; 4], u32, u32); 6] = raw_planes.map(|(p, inter, out)| {
@@ -2544,12 +2528,25 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
             ([0.0; 4], inter, out)
         }
     });
+    let fault =
+        |addr: u32, len: usize, write: bool| Stop::Fault(crate::guest::Fault { addr, len, write });
     for i in 0..count {
-        let base = centers_at + i * 12;
+        let base = i
+            .checked_mul(12)
+            .and_then(|off| centers_at.checked_add(off))
+            .ok_or_else(|| fault(u32::MAX, 12, false))?;
+        let rad_at = i
+            .checked_mul(4)
+            .and_then(|off| radii_at.checked_add(off))
+            .ok_or_else(|| fault(u32::MAX, 4, false))?;
+        let dst_at = i
+            .checked_mul(4)
+            .and_then(|off| out_at.checked_add(off))
+            .ok_or_else(|| fault(u32::MAX, 4, true))?;
         let x = f32::from_bits(ctx.mem.read_u32(base).map_err(Stop::Fault)?);
         let y = f32::from_bits(ctx.mem.read_u32(base + 4).map_err(Stop::Fault)?);
         let z = f32::from_bits(ctx.mem.read_u32(base + 8).map_err(Stop::Fault)?);
-        let r = f32::from_bits(ctx.mem.read_u32(radii_at + i * 4).map_err(Stop::Fault)?);
+        let r = f32::from_bits(ctx.mem.read_u32(rad_at).map_err(Stop::Fault)?);
         let mut status = 0u32;
         let mut outside = false;
         let mut intersect = false;
@@ -2571,9 +2568,7 @@ fn compute_sphere_visibility(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Resu
         } else if intersect {
             status |= 1; // D3DVIS_INTERSECT_FRUSTUM
         }
-        ctx.mem
-            .write_u32(out_at + i * 4, status)
-            .map_err(Stop::Fault)?;
+        ctx.mem.write_u32(dst_at, status).map_err(Stop::Fault)?;
     }
     Ok(S_OK)
 }
@@ -2890,7 +2885,7 @@ fn draw(
             return Err(unwritten(format!("{method}: {what}")));
         }
     }
-    let untransformed = format & fvf::POSITION_MASK == fvf::XYZ;
+    let untransformed = format & fvf::POSITION_MASK != fvf::XYZRHW;
     let (world, clip_from_model) = if untransformed {
         let world = matrix_of(device, WORLD);
         let clip_from_world = device.view_proj();
@@ -4286,7 +4281,7 @@ mod tests {
     }
 
     #[test]
-    fn dx7_state_blocks_compute_sphere_visibility_and_snap_round_trip() {
+    fn dx7_pixel_state_blocks_compute_sphere_visibility_xyzb1_and_snap_round_trip() {
         use crate::com::{self, S_OK};
         use crate::guest::GuestMem;
         use crate::snap::{Reader, Snap, Visitor, Writer};
@@ -4294,27 +4289,70 @@ mod tests {
         use crate::win32::ComState;
 
         with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
-            let dev = com::create(ctx, &super::DEVICE7, ComState::Device3D { surface: 0 }).unwrap();
+            let pixels = ctx.state.heap.alloc(16 * 16 * 4);
+            let surface = com::create(
+                ctx,
+                &crate::win32::ddraw::DIRECT_DRAW_SURFACE,
+                ComState::Surface {
+                    pixels,
+                    owned_pixels: false,
+                    width: 16,
+                    height: 16,
+                    pitch: 64,
+                    format: crate::raster::PixelFormat {
+                        bits: 32,
+                        masks: [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000],
+                    },
+                    primary: false,
+                    palette: 0,
+                    back: 0,
+                    caps: 0,
+                },
+            )
+            .unwrap();
+            let dev = com::create(ctx, &super::DEVICE7, ComState::Device3D { surface }).unwrap();
 
-            // Record a DX7 state block with CULLMODE=1 and ZENABLE=0, then mutate and Apply.
-            assert_eq!(super::begin_state_block(ctx, dev, &[]).unwrap(), S_OK);
+            // Capture a DX7 D3DSBT_PIXELSTATE block with CULLMODE=1, ZENABLE=0, MAGFILTER=2.
             assert_eq!(super::set_render_state(ctx, dev, &[22, 1]).unwrap(), S_OK);
             assert_eq!(super::set_render_state(ctx, dev, &[7, 0]).unwrap(), S_OK);
+            assert_eq!(
+                super::set_texture_stage_state(ctx, dev, &[0, 16, 2]).unwrap(),
+                S_OK
+            );
             let h_out = ctx.state.heap.alloc(4);
-            assert_eq!(super::end_state_block(ctx, dev, &[h_out]).unwrap(), S_OK);
+            assert_eq!(
+                super::create_state_block(ctx, dev, &[2, h_out]).unwrap(),
+                S_OK
+            );
             let sb = ctx.mem.read_u32(h_out).unwrap();
             assert_ne!(sb, 0);
+            // Non-pixel state block types wall cleanly.
+            assert!(super::create_state_block(ctx, dev, &[1, h_out]).is_err());
 
+            // Mutate states, then ApplyStateBlock restores them without marking legacy states set.
             assert_eq!(super::set_render_state(ctx, dev, &[22, 3]).unwrap(), S_OK);
             assert_eq!(super::set_render_state(ctx, dev, &[7, 1]).unwrap(), S_OK);
+            assert_eq!(
+                super::set_texture_stage_state(ctx, dev, &[0, 16, 1]).unwrap(),
+                S_OK
+            );
             assert_eq!(super::apply_state_block(ctx, dev, &[sb]).unwrap(), S_OK);
             let out = ctx.state.heap.alloc(4);
             assert_eq!(super::get_render_state(ctx, dev, &[22, out]).unwrap(), S_OK);
             assert_eq!(ctx.mem.read_u32(out).unwrap(), 1);
             assert_eq!(super::get_render_state(ctx, dev, &[7, out]).unwrap(), S_OK);
             assert_eq!(ctx.mem.read_u32(out).unwrap(), 0);
+            assert_eq!(
+                super::get_texture_stage_state(ctx, dev, &[0, 16, out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), 2);
+            assert!(
+                !super::device(ctx, dev).render_is_set(21),
+                "D3DSBT_PIXELSTATE must not mark unset legacy TEXTUREMAPBLEND as set"
+            );
 
-            // LLSNAP v2 Snap round-trip preserves recorded state blocks.
+            // LLSNAP v2 Snap round-trip preserves captured pixel state blocks.
             let mut w = Writer::new();
             ctx.state.immediate.snap(&mut w);
             let mut restored = super::Immediate::default();
@@ -4331,7 +4369,7 @@ mod tests {
 
             // ComputeSphereVisibility under identity WORLD/VIEW/PROJECTION:
             // sphere 0 at (0, 0, 0.5) r=0.1 -> wholly inside (0),
-            // sphere 1 at (5, 0, 0.5) r=0.1 -> outside right (D3DVIS_OUTSIDE_FRUSTUM | D3DVIS_OUTSIDE_RIGHT).
+            // sphere 1 at (5, 0, 0.5) r=0.1 -> outside right (D3DVIS_OUTSIDE_FRUSTUM 0x0002 | D3DVIS_OUTSIDE_RIGHT 0x0020).
             let centers = ctx.state.heap.alloc(24);
             let radii = ctx.state.heap.alloc(8);
             let vis = ctx.state.heap.alloc(8);
@@ -4350,7 +4388,109 @@ mod tests {
                 S_OK
             );
             assert_eq!(ctx.mem.read_u32(vis).unwrap(), 0);
-            assert_eq!(ctx.mem.read_u32(vis + 4).unwrap(), 0x0042);
+            assert_eq!(ctx.mem.read_u32(vis + 4).unwrap(), 0x0022);
+
+            // D3DFVF_XYZB1 | D3DFVF_DIFFUSE (0x046, 20 bytes/vertex) must transform
+            // through WVP (NDC [-1, 1] -> 16x16 viewport), not be treated as XYZRHW.
+            let vp = ctx.state.heap.alloc(24);
+            for (i, word) in [0u32, 0, 16, 16, 0.0f32.to_bits(), 1.0f32.to_bits()]
+                .iter()
+                .enumerate()
+            {
+                ctx.mem.write_u32(vp + (i as u32) * 4, *word).unwrap();
+            }
+            assert_eq!(super::set_viewport7(ctx, dev, &[vp]).unwrap(), S_OK);
+            let verts = ctx.state.heap.alloc(60);
+            let ndc_tri: [[f32; 4]; 3] = [
+                [-1.0, 1.0, 0.5, 1.0],
+                [1.0, 1.0, 0.5, 1.0],
+                [-1.0, -1.0, 0.5, 1.0],
+            ];
+            for (i, v) in ndc_tri.iter().enumerate() {
+                let base = verts + (i as u32) * 20;
+                for (j, f) in v.iter().enumerate() {
+                    ctx.mem
+                        .write_u32(base + (j as u32) * 4, f.to_bits())
+                        .unwrap();
+                }
+                ctx.mem.write_u32(base + 16, 0xff00_ff00).unwrap(); // green
+            }
+            assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
+            assert_eq!(
+                super::draw_primitive7(ctx, dev, &[4, 0x046, verts, 3, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
+            // Pixel (3, 3) lies inside the NDC top-left triangle -> green proves WVP ran.
+            let px = ctx.mem.read_u32(pixels + (3 * 16 + 3) * 4).unwrap();
+            assert_eq!(px & 0x00ff_ffff, 0x0000_ff00);
+
+            // ProcessVertices transforms XYZ | DIFFUSE | TEX1 (0x142, 24 B) into
+            // XYZRHW | DIFFUSE | TEX1 (0x144, 28 B) through WVP + viewport7 and preserves diffuse/UV.
+            let desc = ctx.state.heap.alloc(16);
+            let out_vb = ctx.state.heap.alloc(4);
+            ctx.mem.write_u32(desc, 16).unwrap();
+            ctx.mem.write_u32(desc + 4, 0).unwrap();
+            ctx.mem.write_u32(desc + 8, 0x142).unwrap();
+            ctx.mem.write_u32(desc + 12, 1).unwrap();
+            assert_eq!(
+                super::create_vertex_buffer(ctx, 0, &[desc, out_vb, 0]).unwrap(),
+                S_OK
+            );
+            let src_vb = ctx.mem.read_u32(out_vb).unwrap();
+            ctx.mem.write_u32(desc + 8, 0x144).unwrap();
+            assert_eq!(
+                super::create_vertex_buffer(ctx, 0, &[desc, out_vb, 0]).unwrap(),
+                S_OK
+            );
+            let dst_vb = ctx.mem.read_u32(out_vb).unwrap();
+
+            let (src_store, _, _) = super::buffer_of(ctx, src_vb).unwrap();
+            let (dst_store, _, _) = super::buffer_of(ctx, dst_vb).unwrap();
+            for (i, w) in [
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.5f32.to_bits(),
+                0xff11_2233,
+                0.25f32.to_bits(),
+                0.75f32.to_bits(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                ctx.mem.write_u32(src_store + (i as u32) * 4, *w).unwrap();
+            }
+            // Missing D3DVOP_TRANSFORM bit is rejected with DDERR_INVALIDPARAMS.
+            assert_eq!(
+                super::process_vertices(ctx, dst_vb, &[0, 0, 1, src_vb, 0, dev, 0]).unwrap(),
+                super::DDERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                super::process_vertices(ctx, dst_vb, &[1, 0, 1, src_vb, 0, dev, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(f32::from_bits(ctx.mem.read_u32(dst_store).unwrap()), 8.0);
+            assert_eq!(
+                f32::from_bits(ctx.mem.read_u32(dst_store + 4).unwrap()),
+                8.0
+            );
+            assert_eq!(
+                f32::from_bits(ctx.mem.read_u32(dst_store + 8).unwrap()),
+                0.5
+            );
+            assert_eq!(
+                f32::from_bits(ctx.mem.read_u32(dst_store + 12).unwrap()),
+                1.0
+            );
+            assert_eq!(ctx.mem.read_u32(dst_store + 16).unwrap(), 0xff11_2233);
+            assert_eq!(
+                f32::from_bits(ctx.mem.read_u32(dst_store + 20).unwrap()),
+                0.25
+            );
+            assert_eq!(
+                f32::from_bits(ctx.mem.read_u32(dst_store + 24).unwrap()),
+                0.75
+            );
         });
     }
 }

@@ -35,17 +35,16 @@ pub struct Input {
     pub uv: [f32; 2],
 }
 
-/// How many bytes a vertex of a format takes, or `None` for a format with
-/// blend weights, which nothing here reads.
+/// How many bytes a vertex of a format takes, or `None` for an unknown
+/// position encoding (`XYZ`, `XYZRHW`, and `XYZB1..=XYZB5` are supported).
 #[must_use]
 pub fn vertex_size(format: u32) -> Option<usize> {
     let position = match format & fvf::POSITION_MASK {
         fvf::XYZ => 12,
-        fvf::XYZRHW | fvf::XYZB1 => 16,
-        fvf::XYZB2 => 20,
-        fvf::XYZB3 => 24,
-        fvf::XYZB4 => 28,
-        fvf::XYZB5 => 32,
+        fvf::XYZRHW => 16,
+        pos @ fvf::XYZB1..=fvf::XYZB5 if pos % 2 == 0 => {
+            12 + (((pos - fvf::XYZB1) / 2 + 1) * 4) as usize
+        }
         _ => return None,
     };
     let flag = |bit: u32, size: usize| if format & bit != 0 { size } else { 0 };
@@ -76,26 +75,8 @@ pub fn read_vertex(format: u32, bytes: &[u8]) -> Input {
     };
     match format & fvf::POSITION_MASK {
         fvf::XYZRHW => out.position[3] = float(),
-        fvf::XYZB1 => {
-            float();
-        }
-        fvf::XYZB2 => {
-            for _ in 0..2 {
-                float();
-            }
-        }
-        fvf::XYZB3 => {
-            for _ in 0..3 {
-                float();
-            }
-        }
-        fvf::XYZB4 => {
-            for _ in 0..4 {
-                float();
-            }
-        }
-        fvf::XYZB5 => {
-            for _ in 0..5 {
+        pos @ fvf::XYZB1..=fvf::XYZB5 if pos % 2 == 0 => {
+            for _ in 0..((pos - fvf::XYZB1) / 2 + 1) {
                 float();
             }
         }

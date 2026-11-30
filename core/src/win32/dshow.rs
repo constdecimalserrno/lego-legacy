@@ -36,11 +36,10 @@ pub struct FilterGraph {
     pub event_handle: u32,
     /// Queued `(event_code, param1, param2)` notifications for `IMediaEvent::GetEvent`.
     pub events: VecDeque<(u32, u32, u32)>,
-    /// `IMediaEventEx::SetNotifyWindow` / `SetNotifyFlags` target.
+    /// `IMediaEventEx::SetNotifyWindow` target.
     pub notify_window: u32,
     pub notify_msg: u32,
     pub notify_instance: u32,
-    pub notify_flags: u32,
     /// `IVideoWindow` properties.
     pub window_style: u32,
     pub owner: u32,
@@ -63,7 +62,6 @@ impl Default for FilterGraph {
             notify_window: 0,
             notify_msg: 0,
             notify_instance: 0,
-            notify_flags: 0,
             window_style: DEFAULT_VIDEO_STYLE,
             owner: 0,
             message_drain: 0,
@@ -93,7 +91,6 @@ impl crate::snap::Snap for FilterGraph {
             notify_window,
             notify_msg,
             notify_instance,
-            notify_flags,
             window_style,
             owner,
             message_drain,
@@ -113,7 +110,6 @@ impl crate::snap::Snap for FilterGraph {
         v.u32(notify_window);
         v.u32(notify_msg);
         v.u32(notify_instance);
-        v.u32(notify_flags);
         v.u32(window_style);
         v.u32(owner);
         v.u32(message_drain);
@@ -262,7 +258,7 @@ pub static VIDEO_WINDOW: Interface = Interface {
         wall("put_BorderColor", 1),
         method("get_FullScreenMode", 1, get_fullscreen_mode),
         method("put_FullScreenMode", 1, put_fullscreen_mode),
-        method("SetWindowForeground", 1, crate::com::ok),
+        wall("SetWindowForeground", 1),
         wall("NotifyOwnerMessage", 4),
         method("SetWindowPosition", 4, set_window_position),
         method("GetWindowPosition", 4, get_window_position),
@@ -292,8 +288,8 @@ pub static MEDIA_EVENT_EX: Interface = Interface {
         wall("RestoreDefaultHandling", 1),
         method("FreeEventParams", 3, crate::com::ok),
         method("SetNotifyWindow", 3, set_notify_window),
-        method("SetNotifyFlags", 1, set_notify_flags),
-        method("GetNotifyFlags", 1, get_notify_flags),
+        wall("SetNotifyFlags", 1),
+        wall("GetNotifyFlags", 1),
     ],
 };
 
@@ -311,12 +307,12 @@ pub static MEDIA_SEEKING: Interface = Interface {
         wall("GetTimeFormat", 1),
         wall("IsUsingTimeFormat", 1),
         wall("SetTimeFormat", 1),
-        method("GetDuration", 1, seeking_get_duration),
-        method("GetStopPosition", 1, seeking_get_stop),
-        method("GetCurrentPosition", 1, seeking_get_current),
+        wall("GetDuration", 1),
+        wall("GetStopPosition", 1),
+        wall("GetCurrentPosition", 1),
         wall("ConvertTimeFormat", 5),
-        method("SetPositions", 4, seeking_set_positions),
-        method("GetPositions", 2, seeking_get_positions),
+        wall("SetPositions", 4),
+        wall("GetPositions", 2),
         wall("GetAvailable", 2),
         wall("SetRate", 2),
         wall("GetRate", 1),
@@ -338,8 +334,8 @@ pub static BASIC_VIDEO: Interface = Interface {
         wall("get_AvgTimePerFrame", 1),
         wall("get_BitRate", 1),
         wall("get_BitErrorRate", 1),
-        method("get_VideoWidth", 1, basic_video_width),
-        method("get_VideoHeight", 1, basic_video_height),
+        wall("get_VideoWidth", 1),
+        wall("get_VideoHeight", 1),
         wall("put_SourceLeft", 1),
         wall("get_SourceLeft", 1),
         wall("put_SourceWidth", 1),
@@ -444,7 +440,7 @@ fn set_event_signalled(state: &mut State, handle: u32, value: bool) {
 fn push_event(state: &mut State, identity: u32, code: u32, param1: u32, param2: u32) {
     let (handle, notify) = if let Some(graph) = state.filter_graphs.get_mut(&identity) {
         graph.events.push_back((code, param1, param2));
-        let notify = (graph.notify_window != 0 && graph.notify_flags == 0).then_some((
+        let notify = (graph.notify_window != 0).then_some((
             graph.notify_window,
             graph.notify_msg,
             graph.notify_instance,
@@ -771,133 +767,17 @@ fn set_notify_window(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, 
     Ok(S_OK)
 }
 
-fn set_notify_flags(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    let identity = ctx.state.com.identity(this);
-    if let Some(graph) = ctx.state.filter_graphs.get_mut(&identity) {
-        graph.notify_flags = args[0];
-    }
-    Ok(S_OK)
-}
-
-fn get_notify_flags(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] == 0 {
-        return Ok(E_POINTER);
-    }
-    let identity = ctx.state.com.identity(this);
-    let flags = ctx
-        .state
-        .filter_graphs
-        .get(&identity)
-        .map_or(0, |g| g.notify_flags);
-    ctx.mem.write_u32(args[0], flags).map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
-fn duration_100ns(ctx: &Ctx<'_>, this: u32) -> u64 {
-    let identity = ctx.state.com.identity(this);
-    let secs = ctx
-        .state
-        .filter_graphs
-        .get(&identity)
-        .and_then(|g| g.movie.as_ref())
-        .map_or(0.0, MoviePlayer::duration_secs);
-    (secs * 10_000_000.0).max(0.0) as u64
-}
-
-fn current_100ns(ctx: &Ctx<'_>, this: u32) -> u64 {
-    let identity = ctx.state.com.identity(this);
-    let now = ctx.declared_millis();
-    let secs = ctx
-        .state
-        .filter_graphs
-        .get(&identity)
-        .and_then(|g| g.movie.as_ref())
-        .map_or(0.0, |m| m.position_secs(now));
-    (secs * 10_000_000.0).max(0.0) as u64
-}
-
-fn seeking_get_duration(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] == 0 {
-        return Ok(E_POINTER);
-    }
-    ctx.mem
-        .write_u64(args[0], duration_100ns(ctx, this))
-        .map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
-fn seeking_get_stop(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    seeking_get_duration(ctx, this, args)
-}
-
-fn seeking_get_current(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] == 0 {
-        return Ok(E_POINTER);
-    }
-    ctx.mem
-        .write_u64(args[0], current_100ns(ctx, this))
-        .map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
-fn seeking_get_positions(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] != 0 {
-        ctx.mem
-            .write_u64(args[0], current_100ns(ctx, this))
-            .map_err(Stop::Fault)?;
-    }
-    if args[1] != 0 {
-        ctx.mem
-            .write_u64(args[1], duration_100ns(ctx, this))
-            .map_err(Stop::Fault)?;
-    }
-    Ok(S_OK)
-}
-
-fn seeking_set_positions(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    // SetPositions(pCurrent, dwCurrentFlags, pStop, dwStopFlags).
-    let (p_cur, cur_flags) = (args[0], args[1]);
-    if p_cur != 0 && (cur_flags & 0x07) != 0 {
-        let pos = ctx.mem.read_u64(p_cur).map_err(Stop::Fault)?;
-        let secs = (pos as f64) / 10_000_000.0;
-        let bits = secs.to_bits();
-        return put_current_position(ctx, this, &[bits as u32, (bits >> 32) as u32]);
-    }
-    Ok(S_OK)
-}
-
-fn basic_video_dims(ctx: &Ctx<'_>, this: u32) -> (u32, u32) {
-    let identity = ctx.state.com.identity(this);
-    ctx.state
-        .filter_graphs
-        .get(&identity)
-        .and_then(|g| g.movie.as_ref())
-        .map_or((0, 0), MoviePlayer::picture_size)
-}
-
-fn basic_video_width(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] == 0 {
-        return Ok(E_POINTER);
-    }
-    let (w, _) = basic_video_dims(ctx, this);
-    ctx.mem.write_u32(args[0], w).map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
-fn basic_video_height(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
-    if args[0] == 0 {
-        return Ok(E_POINTER);
-    }
-    let (_, h) = basic_video_dims(ctx, this);
-    ctx.mem.write_u32(args[0], h).map_err(Stop::Fault)?;
-    Ok(S_OK)
-}
-
 fn basic_video_size(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     if args[0] == 0 || args[1] == 0 {
         return Ok(E_POINTER);
     }
-    let (w, h) = basic_video_dims(ctx, this);
+    let identity = ctx.state.com.identity(this);
+    let (w, h) = ctx
+        .state
+        .filter_graphs
+        .get(&identity)
+        .and_then(|g| g.movie.as_ref())
+        .map_or((0, 0), MoviePlayer::picture_size);
     ctx.mem.write_u32(args[0], w).map_err(Stop::Fault)?;
     ctx.mem.write_u32(args[1], h).map_err(Stop::Fault)?;
     Ok(S_OK)
@@ -1353,10 +1233,7 @@ mod tests {
 
     #[test]
     fn mpeg_render_refuses_cleanly_and_media_event_ex_posts_completion_and_snaps() {
-        use super::{
-            basic_video_size, seeking_get_duration, set_notify_window, FilterGraph,
-            VFW_E_CANNOT_RENDER,
-        };
+        use super::{basic_video_size, set_notify_window, FilterGraph, VFW_E_CANNOT_RENDER};
         use crate::snap::{Reader, Snap, Visitor, Writer};
 
         with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
@@ -1381,8 +1258,6 @@ mod tests {
                 S_OK
             );
             let out = 0x2200u32;
-            assert_eq!(seeking_get_duration(ctx, graph, &[out]).unwrap(), S_OK);
-            assert_eq!(ctx.mem.read_u64(out).unwrap(), 0);
             assert_eq!(basic_video_size(ctx, graph, &[out, out + 4]).unwrap(), S_OK);
             assert_eq!(ctx.mem.read_u32(out).unwrap(), 0);
 

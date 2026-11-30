@@ -1442,6 +1442,7 @@ fn resolve_named_kind(s: &str) -> Option<&'static str> {
         "mutex" => Some("mutex"),
         "event" => Some("event"),
         "thread" => Some("thread"),
+        "process" => Some("process"),
         _ => None,
     }
 }

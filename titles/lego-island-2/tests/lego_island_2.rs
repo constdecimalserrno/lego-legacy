@@ -235,11 +235,11 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
         .assert_logged("display mode 640x480x32 refresh 0")
         .assert_logged("dmusic: PlaySegment \"Menu\"");
 
-    assert_eq!(ran.finish.cursor, 1_426_312_479);
+    assert_eq!(ran.finish.cursor, 1_426_406_923);
     assert_eq!(ran.finish.declared_millis, 29_497);
     assert_eq!(
         ran.digest,
-        "e2846fff476b2d4d0bff4d8936009ba51708b035bd8e4750367a36450bc44504"
+        "2fc7ead9596b60feb395f51ab040d499354809e609da01598309430927add952"
     );
 
     let loading = ran.host.frame(1_450).expect("loading flip 1450 kept");

@@ -113,10 +113,7 @@ pub const SHIMS: &[Shim] = &[
     stdcall("USER32", "SystemParametersInfoA", 4, system_parameters),
     stdcall("USER32", "GetTopWindow", 1, get_top_window),
     stdcall("USER32", "GetWindow", 2, succeed_zero),
-    stdcall("USER32", "GetWindowTextA", 3, get_window_text),
     stdcall("USER32", "LoadImageA", 6, load_resource),
-    stdcall("USER32", "CreateDialogParamA", 5, create_dialog_param),
-    stdcall("USER32", "SendDlgItemMessageA", 5, send_dlg_item_message),
 ];
 
 /// The one window the declared machine has.
@@ -2448,28 +2445,6 @@ fn get_top_window(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     }
 }
 
-fn get_window_text(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    ctx.write_string(args[1], args[2], "").map_err(Stop::Fault)
-}
-
-fn create_dialog_param(_ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    Err(Stop::NotWritten {
-        what: format!(
-            "USER32.dll!CreateDialogParamA: template {:#x}, proc {:#010x}",
-            args[1], args[3]
-        ),
-        caller: 0,
-    })
-}
-
-fn send_dlg_item_message(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    let item = dialog_item(ctx, &[args[0], args[1]])?;
-    if item == 0 {
-        return Ok(0);
-    }
-    send_message(ctx, &[item, args[2], args[3], args[4]])
-}
-
 fn dialog_item(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     Ok(match &ctx.state.dialog {
         Some(dialog) if args[0] == dialog.window => control(args[1]),
@@ -3375,10 +3350,6 @@ mod tests {
             ctx.state.window_made = true;
             assert_eq!(super::get_top_window(ctx, &[0]).unwrap(), super::WINDOW);
             assert_eq!(super::get_top_window(ctx, &[super::WINDOW]).unwrap(), 0);
-            let title_buf = ctx.state.heap.alloc(64);
-            let len = super::get_window_text(ctx, &[super::WINDOW, title_buf, 64]).unwrap();
-            assert_eq!(len, 0);
-            assert_eq!(ctx.string(title_buf).unwrap(), "");
         });
     }
 }

@@ -255,10 +255,12 @@ fn create_instance(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     }
 
     // DirectMusic (`CLSID_DirectMusic`, `Performance`, `Composer`, `Segment`,
-    // `Loader`): instantiate when the declared machine carries a General MIDI
-    // DLS bank (`mixer.midi_out()`, ADR-0008, #399); without a bank, return
-    // `REGDB_E_CLASSNOTREG` with `*ppv = NULL` so titles fall back to silence
-    // cleanly (#394).
+    // `Loader`, `Collection`): instantiate when the declared machine carries a
+    // General MIDI DLS bank (`mixer.midi_out()`, ADR-0008, #399) or when the
+    // title declares no external GM bank (`title.bank.is_empty()`) and loads
+    // its own custom `.dls` collections (#428); when a title declares a GM bank
+    // that is absent, return `REGDB_E_CLASSNOTREG` with `*ppv = NULL` so it
+    // falls back to silence cleanly (#394).
     let dmusic_class = match class.as_str() {
         "636b9f10-0c7d-11d1-95b2-0020afdc7421" => Some((
             "6536115a-7b2d-11d2-ba18-0000f875ac12",

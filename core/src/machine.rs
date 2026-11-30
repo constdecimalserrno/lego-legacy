@@ -3066,7 +3066,7 @@ mod tests {
         SendMessageA GetDesktopWindow \
         PostMessageA SetActiveWindow SetTimer KillTimer ClientToScreen MoveWindow EnableWindow \
         SetWindowTextA IsWindow SetCapture ReleaseCapture wsprintfA SystemParametersInfoA \
-        GetTopWindow GetWindow GetWindowTextA LoadImageA CreateDialogParamA SendDlgItemMessageA \
+        GetTopWindow GetWindow LoadImageA \
         DirectInputCreateA DirectInput8Create QueryInterface AddRef Release CreateDevice \
         EnumDevices GetDeviceStatus RunControlPanel Initialize FindDevice EnumDevicesBySemantics \
         ConfigureDevices GetCapabilities EnumObjects GetProperty SetProperty Acquire \
