@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-11-30
 
+Custom-DLS DirectMusic interactive soundtrack (`titles/lego-island-2`, #431), running on `lego-legacy-core` `=2.0.0`:
+
+- Adds real-disc full corpus parse test (`directmusic_corpus_parses_all_dls_sty_and_sgt_cleanly`) verifying all `31` custom `.dls` banks (`102.7 MB`), `229` `.sty` styles, and `50` `.sgt` segments (including all `8` `CLSID_DirectMusicSeqTrack` segments and both `3/4` `CLSID_DirectMusicTimeSigTrack` waltz segments) unpack and parse cleanly from `original.iso`.
+- Adds live custom-DLS PCM verification (`first_light_synthesizes_audible_custom_dls_menu_music`) proving `MENU.DLS` (`10` instruments, `29` waves) + `MENU.SGT` / `MENU.STY` synthesize rich, deterministic, non-silent audio on the 3D Main Menu alongside Miles SFX with bit-exact `audio_blocks` across replays (`assert_same_machine`) and bit-exact `LLSNAP v2` cold snapshot round-trip parity at flip `1,500`.
+- Updates `TitleGuide.hazards` to remove deferred custom-DLS DirectMusic note.
+
 Miles Sound System audio verification (`titles/lego-island-2`, #429), running on `lego-legacy-core` `=2.0.0`:
 
 - Refreshes `first-light.route` pinned end state (`cursor 1,426,406,955`, `flips 1,618`, `declared-ms 29,497`, `state_digest` `a9066060eabd5c1b…`, `+32` instructions from `mss32.dll`'s `DS_clear_buffer` now clearing the full DirectSound buffer via `DSBCAPS.dwBufferBytes`) and adds non-silent PCM RMS/peak assertions on the menu `.wav` SFX window (`UpDown1..4.wav`, `Select.wav`).

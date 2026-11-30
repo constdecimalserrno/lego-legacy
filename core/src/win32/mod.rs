@@ -1983,6 +1983,14 @@ impl crate::snap::Snap for State {
         mixer.snap(v);
         sound.snap(v);
         dmusic.snap(v);
+        if v.is_reading()
+            && !v.failed()
+            && mixer.synth_awaiting_bank()
+            && dmusic.active_collection.is_none()
+        {
+            mixer.clear_awaiting_synth();
+            v.mark_corrupt("mixer synth missing bank");
+        }
         crate::snap::snap_btree_map(v, players, |k, v| v.u32(k), |p, v| p.snap(v));
         crate::snap::snap_btree_map(v, filter_graphs, |k, v| v.u32(k), |g, v| g.snap(v));
         crate::snap::snap_btree_map_with(

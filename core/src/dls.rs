@@ -321,7 +321,11 @@ fn wsmp(b: &[u8]) -> Result<Sample, Error> {
                 "a loop of a type DLS Level 1 does not have".to_owned(),
             ))
         }
-        1 => Some((word(b, size + 8)?, word(b, size + 12)?)),
+        1 => match (word(b, size + 8)?, word(b, size + 12)?) {
+            // DirectMusic Producer writes a `(0, 0)` loop entry for unlooped waves.
+            (0, 0) => None,
+            (start, length) => Some((start, length)),
+        },
         loops => {
             return Err(Error(format!(
                 "a wave sample of {loops} loops, where DLS Level 1 has one at most"
@@ -764,6 +768,15 @@ mod tests {
         assert!(
             Bank::parse(&tiny::bank(&[one(Some((2, 3)))], &[wave(&four, &[])], &[0])).is_err(),
             "a loop past its wave's end"
+        );
+        // DirectMusic Producer writes a zero-length loop at sample 0 for one-shot waves;
+        // a zero-length loop starting past 0 remains malformed.
+        let zero_loop = Bank::parse(&tiny::bank(&[one(Some((0, 0)))], &[wave(&four, &[])], &[0]))
+            .expect("zero-length loop at 0 parses as one-shot");
+        assert_eq!(zero_loop.instruments[0].regions[0].sample.looped, None);
+        assert!(
+            Bank::parse(&tiny::bank(&[one(Some((2, 0)))], &[wave(&four, &[])], &[0])).is_err(),
+            "non-zero-start zero-length loop is still refused"
         );
         let stereo = {
             let mut w = wave(&four, &[]);

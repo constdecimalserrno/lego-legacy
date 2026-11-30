@@ -497,6 +497,9 @@ fn priority(channel: usize) -> usize {
 /// A General MIDI synthesiser over a bank.
 pub struct Synth {
     bank: Bank,
+    /// Transient flag set only when `Mixer::snap` creates a placeholder synth
+    /// on cold restore before `DirectMusic::rehydrate_assets` attaches a bank.
+    awaiting_bank: bool,
     channels: [Channel; 16],
     voices: Vec<Voice>,
     /// The messages still to come, each at the frame of the mix it is heard
@@ -518,6 +521,7 @@ impl Synth {
     pub fn new(bank: Bank) -> Self {
         let mut synth = Self {
             bank,
+            awaiting_bank: false,
             channels: [Channel::new(); 16],
             voices: Vec::with_capacity(VOICES),
             queue: VecDeque::new(),
@@ -528,6 +532,14 @@ impl Synth {
         for channel in 0..16 {
             synth.program(channel, 0);
         }
+        synth
+    }
+
+    /// A placeholder synth awaiting its DLS bank during cold snapshot restore.
+    #[must_use]
+    pub(crate) fn new_placeholder() -> Self {
+        let mut synth = Self::new(Bank::default());
+        synth.awaiting_bank = true;
         synth
     }
 
@@ -545,6 +557,63 @@ impl Synth {
     /// voice (#154).
     pub fn volume(&mut self, attenuation: i64) {
         self.gain = amplitude(attenuation) as i64;
+    }
+
+    /// Replace the active DLS bank (e.g., when DirectMusic switches custom
+    /// collections), clearing active voices whose indices belong to the old
+    /// bank and resetting channel state and default programs on the new bank.
+    pub fn set_bank(&mut self, bank: Bank) {
+        self.voices.clear();
+        self.channels = [Channel::new(); 16];
+        self.running = 0;
+        self.bank = bank;
+        self.awaiting_bank = false;
+        for channel in 0..16 {
+            self.program(channel, 0);
+        }
+    }
+
+    /// Reattach a DLS bank onto a snapshot-restored synth without disturbing
+    /// live voices, envelopes, LFOs, queued messages, or channel controllers.
+    ///
+    /// # Errors
+    /// Returns an error if any restored channel or active voice references an
+    /// instrument, region, wave, or sample index out of bounds of `bank`.
+    pub fn rehydrate_bank(&mut self, bank: Bank) -> Result<(), &'static str> {
+        for ch in &self.channels {
+            if let Some(i) = ch.instrument {
+                if i >= bank.instruments.len() {
+                    return Err("synth channel instrument out of bounds");
+                }
+            }
+        }
+        for v in &self.voices {
+            if v.channel >= 16 {
+                return Err("synth voice channel out of bounds");
+            }
+            let Some(inst) = bank.instruments.get(v.instrument) else {
+                return Err("synth voice instrument out of bounds");
+            };
+            let Some(reg) = inst.regions.get(v.region) else {
+                return Err("synth voice region out of bounds");
+            };
+            let Some(wave) = bank.waves.get(reg.wave) else {
+                return Err("synth voice wave out of bounds");
+            };
+            if (v.position >> 32) as usize >= wave.samples.len() {
+                return Err("synth voice sample position out of bounds");
+            }
+        }
+        self.bank = bank;
+        self.awaiting_bank = false;
+        Ok(())
+    }
+
+    /// True when the synth is a snapshot-restore placeholder still awaiting
+    /// bank rehydration.
+    #[must_use]
+    pub fn awaiting_bank(&self) -> bool {
+        self.awaiting_bank
     }
 
     /// One frame of the mix, both sides, after every message heard from it.
@@ -608,7 +677,14 @@ impl Synth {
         };
         self.channels[channel].instrument = find(bank, program)
             .or_else(|| find(0, program))
-            .or_else(|| if drums { find(0, 0) } else { None });
+            .or_else(|| if drums { find(0, 0) } else { None })
+            .or_else(|| {
+                if drums {
+                    self.bank.instruments.iter().position(|i| i.drums)
+                } else {
+                    None
+                }
+            });
     }
 
     fn note_on(&mut self, channel: usize, note: u8, velocity: u8) {
@@ -921,9 +997,11 @@ impl crate::snap::Snap for Voice {
 
 impl crate::snap::Snap for Synth {
     fn snap(&mut self, v: &mut dyn crate::snap::Visitor) {
-        // `bank` is the immutable DLS wavetable loaded at setup and stays in place.
+        // `bank` is rehydrated outside the snapshot stream; `awaiting_bank` is
+        // a transient placeholder marker cleared once rehydration completes.
         let Self {
             bank: _,
+            awaiting_bank: _,
             channels,
             voices,
             queue,
@@ -1342,5 +1420,46 @@ mod tests {
             render(),
             "5185c0f510fd1d0691088e710176fa784cc7ee8331717a22ca7417e8713ec813"
         );
+    }
+
+    #[test]
+    fn set_bank_switches_instruments_and_rehydrate_bank_preserves_live_voices_bit_exact() {
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+
+        let bank = Bank::parse(&tiny::bytes()).expect("tiny bank");
+        let mut live = Synth::new(bank.clone());
+        full_left(&mut live);
+        live.message(0, on(1, 60, 110));
+        live.message(100, on(10, 42, 100));
+        // Advance into active voices before snapshotting.
+        let prefix: Vec<[i32; 2]> = (0..500).map(|f| live.frame(f)).collect();
+        assert!(!live.voices.is_empty());
+
+        let mut writer = Writer::new();
+        live.snap(&mut writer);
+
+        let mut restored = Synth::new_placeholder();
+        assert!(restored.awaiting_bank());
+        let mut reader = Reader::new(&writer.out);
+        restored.snap(&mut reader);
+        assert!(!reader.failed());
+        // Out-of-bounds bank is refused cleanly.
+        assert!(restored.rehydrate_bank(Bank::default()).is_err());
+        restored
+            .rehydrate_bank(bank.clone())
+            .expect("rehydrate bank");
+        assert!(!restored.awaiting_bank());
+
+        let tail_live: Vec<[i32; 2]> = (500..2500).map(|f| live.frame(f)).collect();
+        let tail_restored: Vec<[i32; 2]> = (500..2500).map(|f| restored.frame(f)).collect();
+        assert_eq!(tail_live, tail_restored);
+        assert!(prefix
+            .iter()
+            .chain(&tail_live)
+            .any(|&[l, r]| l != 0 || r != 0));
+
+        // set_bank clears active voices and switches cleanly to a new bank.
+        restored.set_bank(bank);
+        assert!(restored.voices.is_empty());
     }
 }

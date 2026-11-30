@@ -1423,3 +1423,183 @@ fn com_table_and_slab_pool_round_trip_through_llsnap_v2_and_reject_corrupt_data(
     bad_com.snap(&mut r);
     assert!(r.failed(), "ComTable with zero free_slot must be rejected");
 }
+
+/// Minimal valid RIFF `DLS ` bank: 1 instrument (bank 0, prog 0), 1 region
+/// covering all keys, 1 looped 16-bit mono PCM wave.
+fn mini_dls_bytes() -> Vec<u8> {
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+    fn list(kind: &[u8; 4], parts: &[Vec<u8>]) -> Vec<u8> {
+        chunk(b"LIST", &[kind.to_vec(), parts.concat()].concat())
+    }
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    let pcm: Vec<u8> = [12_000i16; 64]
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    let mut fmt = vec![1, 0, 1, 0];
+    fmt.extend_from_slice(&words(&[22_050, 44_100]));
+    fmt.extend_from_slice(&2u16.to_le_bytes());
+    fmt.extend_from_slice(&16u16.to_le_bytes());
+    let mut wsmp = words(&[20]);
+    wsmp.extend_from_slice(&60u16.to_le_bytes());
+    wsmp.extend_from_slice(&0i16.to_le_bytes());
+    wsmp.extend_from_slice(&0i32.to_le_bytes());
+    wsmp.extend_from_slice(&words(&[0, 1, 16, 0, 0, 64]));
+    let wave = list(
+        b"wave",
+        &[
+            chunk(b"fmt ", &fmt),
+            chunk(b"wsmp", &wsmp),
+            chunk(b"data", &pcm),
+        ],
+    );
+
+    let rgnh: Vec<u8> = [0u16, 127, 0, 127, 0, 0]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let wlnk = [vec![0, 0, 0, 0], words(&[1, 0])].concat();
+    let rgn = list(b"rgn ", &[chunk(b"rgnh", &rgnh), chunk(b"wlnk", &wlnk)]);
+    let ins = list(
+        b"ins ",
+        &[chunk(b"insh", &words(&[1, 0, 0])), list(b"lrgn", &[rgn])],
+    );
+    let ptbl = [words(&[8, 1]), words(&[0])].concat();
+    let body = [
+        b"DLS ".to_vec(),
+        chunk(b"colh", &words(&[1])),
+        list(b"lins", &[ins]),
+        chunk(b"ptbl", &ptbl),
+        list(b"wvpl", &[wave]),
+    ]
+    .concat();
+    chunk(b"RIFF", &body)
+}
+
+#[test]
+fn restore_v2_missing_gm_bank_fails_fast_without_touching_profile_or_leaving_placeholder() {
+    use lego_legacy_core::dls::Bank;
+    use lego_legacy_core::synth::Synth;
+
+    scratch();
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("snap-missing-bank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let profile_src = root.join("src");
+    let profile_dst = root.join("dst");
+    std::fs::create_dir_all(&profile_src).unwrap();
+    std::fs::create_dir_all(&profile_dst).unwrap();
+    std::fs::write(profile_src.join("save.bin"), b"from-snapshot").unwrap();
+    std::fs::write(profile_dst.join("sentinel.bin"), b"untouched").unwrap();
+
+    let mut host_src = Headless::new();
+    let mut src = Machine::new(&STUB, &mut host_src).expect("src machine");
+    src.load_stub().expect("stub");
+    src.tree.set_profile(profile_src);
+    let bank = Bank::parse(&mini_dls_bytes()).expect("mini bank");
+    src.state.mixer.open_synth(Synth::new(bank));
+    let snap = src.snapshot_v2().expect("snapshot v2");
+
+    let mut host_dst = Headless::new();
+    let mut dst = Machine::new(&STUB, &mut host_dst).expect("dst machine");
+    dst.load_stub().expect("stub");
+    dst.tree.set_profile(profile_dst.clone());
+    let err = dst
+        .restore_v2(&snap)
+        .expect_err("unbanked restore with no active custom DLS collection must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("mixer synth missing bank"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        !dst.state.mixer.midi_out(),
+        "failed restore must never leave a placeholder Synth open"
+    );
+    assert_eq!(
+        std::fs::read(profile_dst.join("sentinel.bin")).unwrap(),
+        b"untouched",
+        "fail-fast must abort before touching the profile directory"
+    );
+    assert!(
+        !profile_dst.join("save.bin").exists(),
+        "snapshot profile files must not be written on missing-bank failure"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_v2_custom_dls_collection_rehydrates_from_tree_and_clears_placeholder_on_error() {
+    use lego_legacy_core::dls::Bank;
+    use lego_legacy_core::synth::Synth;
+    use lego_legacy_core::win32::dmusic::LoadedCollection;
+
+    scratch();
+    let dls_bytes = mini_dls_bytes();
+    let bank = Bank::parse(&dls_bytes).expect("mini bank");
+
+    let mut host_src = Headless::new();
+    let mut src = Machine::new(&STUB, &mut host_src).expect("src machine");
+    src.load_stub().expect("stub");
+    src.tree.declare("C:\\MUSIC\\CUSTOM.DLS", dls_bytes.clone());
+    src.state.dmusic.collections.insert(
+        42,
+        LoadedCollection {
+            source_path: Some("C:\\MUSIC\\CUSTOM.DLS".to_owned()),
+            raw_memory: Vec::new(),
+            parsed: Some(bank.clone()),
+        },
+    );
+    src.state.dmusic.active_collection = Some(42);
+    src.state.mixer.open_synth(Synth::new(bank));
+    assert!(src.state.mixer.midi(0, 0x0078_3c90)); // note on ch0 key60 vel120
+    let _ = src.state.mixer.due(50_000_000, &src.arena);
+
+    let snap = src.snapshot_v2().expect("snapshot v2");
+    let expected_digest = src.state_digest();
+
+    // 1. Cold restore onto an unbanked machine with C:\MUSIC\CUSTOM.DLS in Tree succeeds bit-exact.
+    let mut host_ok = Headless::new();
+    let mut ok = Machine::new(&STUB, &mut host_ok).expect("ok machine");
+    ok.load_stub().expect("stub");
+    ok.tree.declare("C:\\MUSIC\\CUSTOM.DLS", dls_bytes);
+    ok.restore_v2(&snap)
+        .expect("custom DLS collection cold restore");
+    assert_eq!(ok.state_digest(), expected_digest);
+    assert!(ok.state.mixer.midi_out());
+    assert!(!ok.state.mixer.synth_awaiting_bank());
+
+    let tail_src = src.state.mixer.due(200_000_000, &src.arena);
+    let tail_ok = ok.state.mixer.due(200_000_000, &ok.arena);
+    assert!(tail_src.iter().flatten().any(|&s| s != 0));
+    assert_eq!(tail_src, tail_ok);
+
+    // 2. Cold restore when the backing .dls file is missing fails and clears placeholder Synth.
+    let mut host_missing = Headless::new();
+    let mut missing = Machine::new(&STUB, &mut host_missing).expect("missing machine");
+    missing.load_stub().expect("stub");
+    let err = missing
+        .restore_v2(&snap)
+        .expect_err("missing custom .dls in Tree must fail");
+    assert!(
+        err.to_string()
+            .contains("dmusic collection missing from tree"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !missing.state.mixer.midi_out(),
+        "failed rehydration must clear any awaiting-bank placeholder Synth"
+    );
+}

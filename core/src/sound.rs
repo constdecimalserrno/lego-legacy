@@ -609,6 +609,48 @@ impl Mixer {
         self.synth = Some(synth);
     }
 
+    /// Install or swap a custom DLS bank onto the mixer's synth, opening a new
+    /// synth at `master_attenuation` if none is open yet.
+    pub fn set_synth_bank(&mut self, bank: crate::dls::Bank, master_attenuation: i64) {
+        if let Some(synth) = &mut self.synth {
+            synth.set_bank(bank);
+        } else {
+            let mut synth = crate::synth::Synth::new(bank);
+            synth.volume(master_attenuation);
+            self.synth = Some(synth);
+        }
+    }
+
+    /// Reattach a guest-loaded DLS bank onto a snapshot-restored synth without
+    /// disturbing live voices, envelopes, LFOs, or controllers.
+    ///
+    /// # Errors
+    /// Returns an error if the synth is absent or a restored voice/channel
+    /// references an out-of-bounds instrument, region, wave, or sample position.
+    pub fn rehydrate_synth_bank(&mut self, bank: crate::dls::Bank) -> Result<(), &'static str> {
+        let Some(synth) = &mut self.synth else {
+            return Err("mixer synth missing on custom DLS rehydrate");
+        };
+        synth.rehydrate_bank(bank)
+    }
+
+    /// True when the mixer holds a snapshot-restore placeholder synth still
+    /// awaiting bank rehydration.
+    #[must_use]
+    pub fn synth_awaiting_bank(&self) -> bool {
+        self.synth
+            .as_ref()
+            .is_some_and(crate::synth::Synth::awaiting_bank)
+    }
+
+    /// Drop any snapshot-restore placeholder synth so a failed restore never
+    /// leaves an unhydrated empty-bank synth behind.
+    pub fn clear_awaiting_synth(&mut self) {
+        if self.synth_awaiting_bank() {
+            self.synth = None;
+        }
+    }
+
     /// A short MIDI message, packed as `midiOutShortMsg` takes one, heard
     /// from the frame of the mix a declared time falls in, or from the next
     /// frame mixed if the mix is past it; and whether a synth heard it. A
@@ -894,10 +936,11 @@ impl crate::snap::Snap for Mixer {
         v.bool(&mut has_synth);
         if v.is_reading() {
             if has_synth {
+                if synth.is_none() {
+                    *synth = Some(crate::synth::Synth::new_placeholder());
+                }
                 if let Some(s) = synth.as_mut() {
                     s.snap(v);
-                } else {
-                    v.mark_corrupt("mixer synth missing bank");
                 }
             } else {
                 *synth = None;

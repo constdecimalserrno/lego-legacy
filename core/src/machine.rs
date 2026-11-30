@@ -2184,10 +2184,11 @@ impl Machine {
             .gdi
             .rehydrate_fonts(|path| self.tree.read(path))
             .map_err(SnapError::Corrupt)?;
-        // Rehydrate file-backed DirectMusic styles lazily from `tree`.
+        // Rehydrate file-backed DirectMusic styles and custom DLS collections
+        // lazily from `tree`, and reattach any active custom DLS bank onto `mixer`.
         self.state
             .dmusic
-            .rehydrate_styles(|path| self.tree.read(path))
+            .rehydrate_assets(|path| self.tree.read(path), &mut self.state.mixer)
             .map_err(SnapError::Corrupt)?;
 
         if !strict_route {
@@ -2729,7 +2730,11 @@ impl Machine {
     fn mix_slow(&mut self, host: &mut dyn Host) {
         let nanos = self.clock.nanos();
         if self.state.dmusic.is_active() {
-            if let Some(event) = self.state.dmusic.advance(nanos, &mut self.state.mixer) {
+            if let Some(event) =
+                self.state
+                    .dmusic
+                    .advance(nanos, &mut self.state.mixer, &self.arena)
+            {
                 win32::kernel32::signal_event(&mut self.state, event);
             }
         }

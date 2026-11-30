@@ -115,7 +115,7 @@ pub const LEGO_ISLAND_2: Title = Title {
         ],
         hazards: &[
             "Cold boot defaults to 640x480x32 per `_data\\Settings.set` and takes ~1,451 flips of CD/Pizza loading screens before the 3D Main Menu renders.",
-            "MPEG-1 intro/outro FMVs (#430) and custom-DLS DirectMusic synthesis (#431) are deferred to follow-up tickets; FMV playback currently returns VFW_E_CANNOT_RENDER cleanly so boot proceeds straight to loading.",
+            "MPEG-1 intro/outro FMVs (#430) are deferred to a follow-up ticket; FMV playback currently returns VFW_E_CANNOT_RENDER cleanly so boot proceeds straight to loading.",
         ],
         goals: &[
             Goal {

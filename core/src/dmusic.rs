@@ -63,7 +63,10 @@ const CLSID_BAND_TRACK: [u8; 16] = [
     0x94, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd,
 ];
 const CLSID_SEQ_TRACK: [u8; 16] = [
-    0x83, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd,
+    0x86, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd,
+];
+const CLSID_TIMESIG_TRACK: [u8; 16] = [
+    0x88, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd,
 ];
 
 /// C major scale mask (bits 0, 2, 4, 5, 7, 9, 11 repeated across two octaves).
@@ -292,6 +295,13 @@ pub struct BandEvent {
     pub band: Band,
 }
 
+/// One time signature event in a segment's time signature track (`tims`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeSigEvent {
+    pub time: u32,
+    pub time_sig: TimeSig,
+}
+
 /// One direct MIDI sequence note in a sequence track (`seqt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeqItem {
@@ -318,6 +328,7 @@ pub struct Segment {
     pub chords: Vec<ChordEvent>,
     pub commands: Vec<CommandEvent>,
     pub tempos: Vec<TempoEvent>,
+    pub time_sigs: Vec<TimeSigEvent>,
     pub styles: Vec<StyleRef>,
     pub bands: Vec<BandEvent>,
     pub seq_items: Vec<SeqItem>,
@@ -783,6 +794,7 @@ pub fn parse_segment(bytes: &[u8]) -> Result<Segment, &'static str> {
     seg.chords.sort_by_key(|c| c.time);
     seg.commands.sort_by_key(|c| c.time);
     seg.tempos.sort_by_key(|t| t.time);
+    seg.time_sigs.sort_by_key(|t| t.time);
     seg.styles.sort_by_key(|s| s.time);
     seg.bands.sort_by_key(|b| b.time);
     seg.seq_items.sort_by_key(|s| s.time);
@@ -842,7 +854,32 @@ fn parse_track(inner: &[u8], seg: &mut Segment) {
             }
         } else if track_class == CLSID_SEQ_TRACK && &id == b"seqt" {
             parse_seq_track(payload, &mut seg.seq_items);
+        } else if track_class == CLSID_TIMESIG_TRACK {
+            if &id == b"tims" {
+                parse_timesig_records(payload, &mut seg.time_sigs);
+            } else if &id == b"LIST" {
+                if let Some((b"TIMS", sub)) = payload.split_first_chunk::<4>() {
+                    for (tid, tpayload) in Chunks::new(sub) {
+                        if &tid == b"tims" {
+                            parse_timesig_records(tpayload, &mut seg.time_sigs);
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+fn parse_timesig_records(payload: &[u8], out: &mut Vec<TimeSigEvent>) {
+    for rec in records(payload, 8) {
+        out.push(TimeSigEvent {
+            time: music_time_at(rec, 0),
+            time_sig: TimeSig {
+                beats_per_measure: rec[4],
+                beat: rec[5],
+                grids_per_beat: u16_at(rec, 6).unwrap_or(4),
+            },
+        });
     }
 }
 
@@ -1016,6 +1053,17 @@ pub fn active_millibpm(seg: &Segment, tick: u32, style: Option<&Style>) -> u32 {
         .map(|t| t.millibpm)
         .or_else(|| style.map(|s| s.millibpm))
         .unwrap_or(DEFAULT_MILLIBPM)
+}
+
+/// Active time signature for a segment (falling back to style time signature, then 4/4).
+#[must_use]
+pub fn active_time_sig(seg: &Segment, tick: u32, style: Option<&Style>) -> TimeSig {
+    seg.time_sigs
+        .iter()
+        .rfind(|t| t.time <= tick)
+        .map(|t| t.time_sig)
+        .or_else(|| style.map(|s| s.time_sig))
+        .unwrap_or_default()
 }
 
 /// Active effective groove level (`1..=100`) for a segment at `tick`, given
@@ -1295,6 +1343,27 @@ impl Snap for CommandEvent {
     }
 }
 
+impl Snap for TimeSig {
+    fn snap(&mut self, v: &mut dyn Visitor) {
+        let Self {
+            beats_per_measure,
+            beat,
+            grids_per_beat,
+        } = self;
+        v.u8(beats_per_measure);
+        v.u8(beat);
+        v.u16(grids_per_beat);
+    }
+}
+
+impl Snap for TimeSigEvent {
+    fn snap(&mut self, v: &mut dyn Visitor) {
+        let Self { time, time_sig } = self;
+        v.u32(time);
+        time_sig.snap(v);
+    }
+}
+
 impl Snap for TempoEvent {
     fn snap(&mut self, v: &mut dyn Visitor) {
         let Self { time, millibpm } = self;
@@ -1360,6 +1429,7 @@ impl Snap for Segment {
             chords,
             commands,
             tempos,
+            time_sigs,
             styles,
             bands,
             seq_items,
@@ -1376,6 +1446,7 @@ impl Snap for Segment {
         snap_vec(v, chords, |c, v| c.snap(v));
         snap_vec(v, commands, |c, v| c.snap(v));
         snap_vec(v, tempos, |t, v| t.snap(v));
+        snap_vec(v, time_sigs, |t, v| t.snap(v));
         snap_vec(v, styles, |s, v| s.snap(v));
         snap_vec(v, bands, |b, v| b.snap(v));
         snap_vec(v, seq_items, |s, v| s.snap(v));
@@ -1651,5 +1722,79 @@ mod tests {
         // and resets to 8192 (msb=0x40, lsb=0x00) at tick 150.
         assert!(events.contains(&(100, 0x20_00_e2)));
         assert!(events.contains(&(150, 0x40_00_e2)));
+    }
+
+    #[test]
+    fn seq_track_clsid_86_and_timesig_track_clsid_88_parse_and_snap() {
+        let mut segh = Vec::new();
+        for w in [0u32, 2304, 0, 0, 2304, 0] {
+            segh.extend_from_slice(&w.to_le_bytes());
+        }
+        // CLSID_DirectMusicSeqTrack = {d2ac2886-b39b-11d1-8704-00600893b1bd}
+        let mut seq_trkh = vec![
+            0x86, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+        seq_trkh.extend_from_slice(&[0u8; 16]);
+        let mut evtl = Vec::new();
+        evtl.extend_from_slice(&20u32.to_le_bytes()); // struct size
+        evtl.extend_from_slice(&0u32.to_le_bytes()); // mtTime
+        evtl.extend_from_slice(&384u32.to_le_bytes()); // mtDuration
+        evtl.extend_from_slice(&3u32.to_le_bytes()); // dwPChannel
+        evtl.extend_from_slice(&0i16.to_le_bytes()); // nOffset
+        evtl.extend_from_slice(&[0x90, 60, 100, 0, 0, 0]);
+        let seq_track = list(
+            b"RIFF",
+            b"DMTK",
+            &[
+                riff(b"trkh", &seq_trkh),
+                riff(b"seqt", &riff(b"evtl", &evtl)),
+            ],
+        );
+
+        // CLSID_DirectMusicTimeSigTrack = {d2ac2888-b39b-11d1-8704-00600893b1bd}
+        let mut ts_trkh = vec![
+            0x88, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+        ts_trkh.extend_from_slice(&[0u8; 16]);
+        let mut tims = Vec::new();
+        tims.extend_from_slice(&8u32.to_le_bytes());
+        tims.extend_from_slice(&0u32.to_le_bytes());
+        tims.extend_from_slice(&[3u8, 4u8, 2u8, 0u8]);
+        let ts_track = list(
+            b"RIFF",
+            b"DMTK",
+            &[riff(b"trkh", &ts_trkh), riff(b"tims", &tims)],
+        );
+
+        let seg_bytes = list(
+            b"RIFF",
+            b"DMSG",
+            &[
+                riff(b"segh", &segh),
+                list(b"LIST", b"trkl", &[seq_track, ts_track]),
+            ],
+        );
+        let mut seg = parse_segment(&seg_bytes).expect("parse segment");
+        assert_eq!(
+            seg.seq_items.len(),
+            1,
+            "CLSID_DirectMusicSeqTrack (0x86) must parse evtl"
+        );
+        assert_eq!(seg.seq_items[0].pchannel, 3);
+        assert_eq!(seg.seq_items[0].byte1, 60);
+        assert_eq!(seg.seq_items[0].byte2, 100);
+        assert_eq!(seg.time_sigs.len(), 1);
+        assert_eq!(active_time_sig(&seg, 0, None).beats_per_measure, 3);
+        assert_eq!(active_time_sig(&seg, 0, None).beat, 4);
+
+        let mut w = crate::snap::Writer::new();
+        seg.snap(&mut w);
+        let mut restored = Segment::default();
+        let mut r = crate::snap::Reader::new(&w.out);
+        restored.snap(&mut r);
+        assert!(!r.failed());
+        assert_eq!(restored, seg);
     }
 }

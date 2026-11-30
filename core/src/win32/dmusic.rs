@@ -15,9 +15,10 @@ use crate::com::{
     RELEASE, S_OK,
 };
 use crate::cpu::Stop;
+use crate::dls;
 use crate::dmusic::{
-    active_millibpm, nanos_to_ticks, parse_band, parse_segment, parse_style, render_measure,
-    ticks_to_nanos, Segment, Style, StyleRef, TimeSig, DMUS_NOTIFICATION_SEGABORT,
+    active_millibpm, active_time_sig, nanos_to_ticks, parse_band, parse_segment, parse_style,
+    render_measure, ticks_to_nanos, Segment, Style, StyleRef, DMUS_NOTIFICATION_SEGABORT,
     DMUS_NOTIFICATION_SEGALMOSTEND, DMUS_NOTIFICATION_SEGEND, DMUS_NOTIFICATION_SEGLOOP,
     DMUS_NOTIFICATION_SEGSTART,
 };
@@ -41,6 +42,9 @@ const DMUS_OBJ_FILENAME: u32 = 1 << 4;
 const DMUS_OBJ_FULLPATH: u32 = 1 << 5;
 const DMUS_OBJ_MEMORY: u32 = 1 << 10;
 
+/// `DMUS_SEGF_SECONDARY`: play as a secondary segment (e.g., motif) without
+/// replacing the active primary segment.
+const DMUS_SEGF_SECONDARY: u32 = 0x0000_0080;
 /// `DMUS_SEGF_MEASURE`: align segment start to the next measure boundary.
 const DMUS_SEGF_MEASURE: u32 = 0x0000_2000;
 
@@ -104,6 +108,18 @@ pub struct LoadedStyle {
     pub parsed: Option<Style>,
 }
 
+/// One loaded DirectMusic DLS collection (`IDirectMusicCollection`).
+///
+/// File-backed collections keep `source_path` and omit `parsed` from `LLSNAP v2`
+/// snapshots, rehydrating lazily from `Tree` on cold restore without duplicating
+/// multi-megabyte wavetables into snapshot files.
+#[derive(Clone, Debug, Default)]
+pub struct LoadedCollection {
+    pub source_path: Option<String>,
+    pub raw_memory: Vec<u8>,
+    pub parsed: Option<dls::Bank>,
+}
+
 /// One queued DirectMusic notification message awaiting `GetNotificationPMsg`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Notification {
@@ -149,8 +165,19 @@ pub struct DirectMusic {
     pub scanned: BTreeMap<String, Vec<ScannedObject>>,
     /// Loaded segments keyed by their COM identity.
     pub segments: BTreeMap<u32, Segment>,
-    /// Loaded styles keyed by their COM identity.
+    /// Loaded styles keyed by their COM identity (or low auto-loaded IDs `1..`).
     pub styles: BTreeMap<u32, LoadedStyle>,
+    /// Loaded custom DLS collections keyed by their COM identity.
+    pub collections: BTreeMap<u32, LoadedCollection>,
+    /// Custom DLS collection COM identity connected to each segment via
+    /// `GUID_ConnectToDLSCollection`.
+    pub segment_collections: BTreeMap<u32, u32>,
+    /// Custom DLS collection currently active in `Mixer::synth` (`None` when
+    /// running on a title's declared external GM bank, ADR-0008).
+    pub active_collection: Option<u32>,
+    /// Monotonic low internal ID counter (`1..`) for segment-referenced `.sty`
+    /// files auto-loaded without allocating guest COM objects.
+    pub next_auto_style_id: u32,
     /// Win32 event handle registered via `SetNotificationHandle`.
     pub notify_event: u32,
     /// Enabled notification types.
@@ -191,12 +218,35 @@ impl DirectMusic {
         self.bound_dsound_buffer != 0 && self.bound_dsound_buffer == dsound_buf_identity
     }
 
-    /// Rehydrate parsed [`Style`] bodies from `Tree` (or embedded memory bytes)
-    /// after cold `LLSNAP v2` restore.
+    /// Rehydrate parsed [`Style`] and custom [`dls::Bank`] bodies from `Tree`
+    /// (or embedded memory bytes) after cold `LLSNAP v2` restore, and reattach
+    /// any active custom DLS collection to `mixer`'s synth without disturbing
+    /// live voices or controllers.
     ///
     /// # Errors
-    /// Returns a corruption description if a style's backing data is missing or invalid.
-    pub fn rehydrate_styles<F>(&mut self, mut read_file: F) -> Result<(), &'static str>
+    /// Returns a corruption description if a style or collection's backing data
+    /// is missing/invalid, or if a snapshot with a synth has no backing bank.
+    /// Any placeholder synth left awaiting a bank is cleared before returning `Err`.
+    pub fn rehydrate_assets<F>(
+        &mut self,
+        read_file: F,
+        mixer: &mut Mixer,
+    ) -> Result<(), &'static str>
+    where
+        F: FnMut(&str) -> Option<Vec<u8>>,
+    {
+        let res = self.rehydrate_assets_inner(read_file, mixer);
+        if res.is_err() {
+            mixer.clear_awaiting_synth();
+        }
+        res
+    }
+
+    fn rehydrate_assets_inner<F>(
+        &mut self,
+        mut read_file: F,
+        mixer: &mut Mixer,
+    ) -> Result<(), &'static str>
     where
         F: FnMut(&str) -> Option<Vec<u8>>,
     {
@@ -204,43 +254,112 @@ impl DirectMusic {
             if entry.parsed.is_some() {
                 continue;
             }
-            let bytes = if let Some(path) = &entry.source_path {
-                read_file(path).ok_or("dmusic style missing from tree")?
-            } else if !entry.raw_memory.is_empty() {
-                entry.raw_memory.clone()
-            } else {
-                return Err("dmusic style missing backing bytes");
-            };
-            let style = parse_style(&bytes).map_err(|_| "dmusic style rehydrate failed")?;
-            entry.parsed = Some(style);
+            let bytes = read_asset_bytes(
+                entry.source_path.as_deref(),
+                &entry.raw_memory,
+                &mut read_file,
+                "dmusic style missing from tree",
+                "dmusic style missing backing bytes",
+            )?;
+            entry.parsed = Some(parse_style(&bytes).map_err(|_| "dmusic style rehydrate failed")?);
+        }
+        for entry in self.collections.values_mut() {
+            if entry.parsed.is_some() {
+                continue;
+            }
+            let bytes = read_asset_bytes(
+                entry.source_path.as_deref(),
+                &entry.raw_memory,
+                &mut read_file,
+                "dmusic collection missing from tree",
+                "dmusic collection missing backing bytes",
+            )?;
+            entry.parsed =
+                Some(dls::Bank::parse(&bytes).map_err(|_| "dmusic collection rehydrate failed")?);
+        }
+        if let Some(active_id) = self.active_collection {
+            let bank = self
+                .collections
+                .get(&active_id)
+                .and_then(|c| c.parsed.as_ref())
+                .cloned()
+                .ok_or("dmusic active collection missing")?;
+            mixer.rehydrate_synth_bank(bank)?;
+        } else if mixer.synth_awaiting_bank() {
+            return Err("mixer synth missing bank");
         }
         Ok(())
+    }
+
+    fn needs_bank_switch(&self, seg_id: u32, mixer: &Mixer) -> bool {
+        let Some(&coll_id) = self.segment_collections.get(&seg_id) else {
+            return false;
+        };
+        self.active_collection != Some(coll_id) || !mixer.midi_out()
+    }
+
+    /// Bind `seg_id`'s connected custom DLS collection (if any) onto `mixer`'s
+    /// synth. Leaves preloaded external GM banks (ADR-0008) untouched when the
+    /// segment has no connected custom collection.
+    pub fn bind_segment_collection(&mut self, seg_id: u32, mixer: &mut Mixer) {
+        let Some(&coll_id) = self.segment_collections.get(&seg_id) else {
+            return;
+        };
+        if self.active_collection == Some(coll_id) && mixer.midi_out() {
+            return;
+        }
+        let Some(bank) = self
+            .collections
+            .get(&coll_id)
+            .and_then(|c| c.parsed.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        mixer.set_synth_bank(bank, dsound_volume_to_synth_attenuation(self.master_volume));
+        self.sounding = [0; 16];
+        self.active_collection = Some(coll_id);
     }
 
     /// Advance DirectMusic sequencing up to `now_nanos`, delivering all due MIDI
     /// messages into `mixer` and returning the notification event handle to signal
     /// if any new notification was enqueued.
-    pub fn advance(&mut self, now_nanos: u64, mixer: &mut Mixer) -> Option<u32> {
+    pub fn advance(
+        &mut self,
+        now_nanos: u64,
+        mixer: &mut Mixer,
+        mem: &dyn GuestMem,
+    ) -> Option<u32> {
         let prev = self.notifications.len();
-        self.step_sequencer(now_nanos);
+        self.step_sequencer(now_nanos, mixer, mem);
         self.drain_midi(now_nanos, mixer);
         self.notify_if_queued(prev)
     }
 
     /// Queue a segment for playback (immediately if idle or non-measure-aligned,
-    /// otherwise at the next measure boundary). Returns event handle to signal if any.
+    /// otherwise at the next measure boundary; `DMUS_SEGF_SECONDARY` layers onto
+    /// the MIDI queue without replacing the primary segment or clobbering an
+    /// already-open primary synth bank).
     pub fn play_segment(
         &mut self,
         seg_id: u32,
         flags: u32,
         now_nanos: u64,
         mixer: &mut Mixer,
+        mem: &dyn GuestMem,
     ) -> Option<u32> {
         if !self.segments.contains_key(&seg_id) {
             return None;
         }
         let prev = self.notifications.len();
-        if (flags & DMUS_SEGF_MEASURE) != 0 && self.playing.is_some() {
+        if (flags & DMUS_SEGF_SECONDARY) != 0 {
+            if !mixer.midi_out() && self.needs_bank_switch(seg_id, mixer) {
+                mixer.catch_up(now_nanos, mem);
+                self.bind_segment_collection(seg_id, mixer);
+            }
+            self.play_secondary_segment(seg_id, now_nanos);
+            self.drain_midi(now_nanos, mixer);
+        } else if (flags & DMUS_SEGF_MEASURE) != 0 && self.playing.is_some() {
             self.pending_segment = Some(seg_id);
         } else {
             if self.playing.is_some() {
@@ -249,11 +368,50 @@ impl DirectMusic {
                 self.push_segment_notif(DMUS_NOTIFICATION_SEGABORT, 0, now_nanos);
             }
             self.pending_segment = None;
+            if self.needs_bank_switch(seg_id, mixer) {
+                mixer.catch_up(now_nanos, mem);
+                self.bind_segment_collection(seg_id, mixer);
+            }
             self.start_segment_now(seg_id, now_nanos);
-            self.step_sequencer(now_nanos);
+            self.step_sequencer(now_nanos, mixer, mem);
             self.drain_midi(now_nanos, mixer);
         }
         self.notify_if_queued(prev)
+    }
+
+    fn play_secondary_segment(&mut self, seg_id: u32, now_nanos: u64) {
+        let Some(seg) = self.segments.get(&seg_id).cloned() else {
+            return;
+        };
+        let start_tick = seg.play_start;
+        let time_sig = active_time_sig(&seg, start_tick, self.active_style(&seg, start_tick));
+        let measure_ticks = (time_sig.measure_ticks() as u32).max(1);
+        let seg_len = seg.length.max(measure_ticks);
+        let mut tick = start_tick;
+        let mut cursor_ns = now_nanos;
+        let mut transpose = self.channel_transpose;
+        for _ in 0..16 {
+            if tick >= seg_len {
+                break;
+            }
+            let bpm = active_millibpm(&seg, tick, self.active_style(&seg, tick));
+            let mut raw = Vec::new();
+            render_measure(
+                &seg,
+                tick,
+                measure_ticks,
+                self.master_groove_offset,
+                &mut transpose,
+                |sref| self.find_style(sref),
+                &mut raw,
+            );
+            for (ev_tick, msg) in raw {
+                let rel = u64::from(ev_tick.saturating_sub(tick));
+                self.push_midi(cursor_ns.saturating_add(ticks_to_nanos(rel, bpm)), msg);
+            }
+            cursor_ns = cursor_ns.saturating_add(ticks_to_nanos(u64::from(measure_ticks), bpm));
+            tick = tick.saturating_add(measure_ticks);
+        }
     }
 
     /// Stop active playback (or a specific segment when `filter_seg` is `Some`)
@@ -311,7 +469,7 @@ impl DirectMusic {
         self.push_segment_notif(DMUS_NOTIFICATION_SEGSTART, start_tick, now_nanos);
     }
 
-    fn step_sequencer(&mut self, now_nanos: u64) {
+    fn step_sequencer(&mut self, now_nanos: u64, mixer: &mut Mixer, mem: &dyn GuestMem) {
         for _ in 0..256 {
             let Some(cur_ref) = self.playing.as_ref() else {
                 break;
@@ -332,9 +490,11 @@ impl DirectMusic {
                 self.playing = None;
                 break;
             };
-            let time_sig = self
-                .active_style(&seg, cur.next_measure_tick)
-                .map_or_else(TimeSig::default, |st| st.time_sig);
+            let time_sig = active_time_sig(
+                &seg,
+                cur.next_measure_tick,
+                self.active_style(&seg, cur.next_measure_tick),
+            );
             let beat_ticks = (time_sig.beat_ticks() as u32).max(1);
             let measure_ticks = (time_sig.measure_ticks() as u32).max(beat_ticks);
             let beats_per_measure = u32::from(time_sig.beats_per_measure.max(1));
@@ -354,6 +514,11 @@ impl DirectMusic {
 
                 if let Some(next_id) = self.pending_segment.take() {
                     self.midi_queue.retain(|&(t, _)| t < boundary_ns);
+                    if self.needs_bank_switch(next_id, mixer) {
+                        self.drain_midi(boundary_ns, mixer);
+                        mixer.catch_up(boundary_ns, mem);
+                        self.bind_segment_collection(next_id, mixer);
+                    }
                     self.schedule_channel_reset(boundary_ns);
                     self.push_segment_notif(
                         DMUS_NOTIFICATION_SEGABORT,
@@ -574,13 +739,8 @@ impl DirectMusic {
             .and_then(|r| self.find_style(r))
     }
 
-    fn find_style(&self, sref: &StyleRef) -> Option<&Style> {
-        let lookup = |pred: &dyn Fn(&LoadedStyle) -> bool| {
-            self.styles
-                .values()
-                .find(|s| pred(s))
-                .and_then(|s| s.parsed.as_ref())
-        };
+    fn find_loaded_style(&self, sref: &StyleRef) -> Option<&LoadedStyle> {
+        let lookup = |pred: &dyn Fn(&LoadedStyle) -> bool| self.styles.values().find(|s| pred(s));
         (sref.guid != [0u8; 16])
             .then(|| lookup(&|s| s.guid == sref.guid))
             .flatten()
@@ -594,6 +754,29 @@ impl DirectMusic {
                     .then(|| lookup(&|s| s.name.eq_ignore_ascii_case(&sref.name)))
                     .flatten()
             })
+    }
+
+    fn find_style(&self, sref: &StyleRef) -> Option<&Style> {
+        self.find_loaded_style(sref).and_then(|s| s.parsed.as_ref())
+    }
+}
+
+fn read_asset_bytes<F>(
+    source_path: Option<&str>,
+    raw_memory: &[u8],
+    read_file: &mut F,
+    missing_tree: &'static str,
+    missing_bytes: &'static str,
+) -> Result<Vec<u8>, &'static str>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    if let Some(path) = source_path {
+        read_file(path).ok_or(missing_tree)
+    } else if !raw_memory.is_empty() {
+        Ok(raw_memory.to_vec())
+    } else {
+        Err(missing_bytes)
     }
 }
 
@@ -976,10 +1159,10 @@ fn perf_play_segment(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32,
         .get(&seg_id)
         .map(|s| s.name.clone())
         .unwrap_or_default();
-    let event = ctx
-        .state
-        .dmusic
-        .play_segment(seg_id, flags, now_nanos, &mut ctx.state.mixer);
+    let event =
+        ctx.state
+            .dmusic
+            .play_segment(seg_id, flags, now_nanos, &mut ctx.state.mixer, &*ctx.mem);
     if let Some(h) = event {
         let _ = super::kernel32::signal_event(ctx.state, h);
     }
@@ -1350,6 +1533,7 @@ fn loader_get_object(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32,
             if seg.name.is_empty() && !desc_name.is_empty() {
                 seg.name = desc_name;
             }
+            auto_load_segment_styles(ctx, &seg, source_path.as_deref());
             let obj =
                 com::create(ctx, &DIRECT_MUSIC_SEGMENT, ComState::None).map_err(Stop::Fault)?;
             ctx.state.dmusic.segments.insert(obj, seg);
@@ -1408,11 +1592,30 @@ fn loader_get_object(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32,
             if riid_str != IID_DM_COLLECTION && riid_str != IID_IUNKNOWN {
                 return Ok(E_NOINTERFACE);
             }
-            if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"DLS ") {
+            let Ok(bank) = dls::Bank::parse(&bytes) else {
                 return Ok(DMUS_E_LOADER_FAILEDOPEN);
-            }
+            };
             let obj =
                 com::create(ctx, &DIRECT_MUSIC_COLLECTION, ComState::None).map_err(Stop::Fault)?;
+            let raw_memory = if source_path.is_none() {
+                bytes
+            } else {
+                Vec::new()
+            };
+            ctx.log.line(&format!(
+                "dmusic: loaded DLS collection {:?} ({} instruments, {} waves)",
+                filename,
+                bank.instruments.len(),
+                bank.waves.len()
+            ));
+            ctx.state.dmusic.collections.insert(
+                obj,
+                LoadedCollection {
+                    source_path,
+                    raw_memory,
+                    parsed: Some(bank),
+                },
+            );
             ctx.mem.write_u32(out_at, obj).map_err(Stop::Fault)?;
             Ok(S_OK)
         }
@@ -1478,6 +1681,90 @@ fn write_wide_fixed(dst: &mut [u8], s: &str) {
     }
 }
 
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once(['\\', '/']).map_or("", |(dir, _)| dir)
+}
+
+/// Auto-load any `.sty` files referenced by a segment's style track (`LIST:DMRF`)
+/// that are not yet loaded, without allocating guest COM pointers so titles
+/// that explicitly scan and load styles see zero heap perturbation.
+fn auto_load_segment_styles(ctx: &mut Ctx<'_>, seg: &Segment, seg_source_path: Option<&str>) {
+    let seg_dir = seg_source_path.map(parent_dir).unwrap_or("");
+    let style_dir = search_dir(ctx, CLSID_DM_STYLE);
+    for sref in &seg.styles {
+        if ctx.state.dmusic.find_style(sref).is_some() {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        if !sref.file.is_empty() {
+            let rel = if sref.file.contains(':') {
+                candidates.push(sref.file.clone());
+                basename(&sref.file)
+            } else {
+                sref.file.as_str()
+            };
+            if !seg_dir.is_empty() {
+                candidates.push(join_guest_path(seg_dir, rel));
+            }
+            if !style_dir.is_empty() {
+                candidates.push(join_guest_path(&style_dir, rel));
+            }
+        }
+        if !sref.name.is_empty() {
+            let named = format!("{}.sty", sref.name);
+            if !seg_dir.is_empty() {
+                candidates.push(join_guest_path(seg_dir, &named));
+            }
+            if !style_dir.is_empty() {
+                candidates.push(join_guest_path(&style_dir, &named));
+            }
+        }
+        if let Some(scanned) = ctx.state.dmusic.scanned.get(CLSID_DM_STYLE) {
+            if let Some(entry) = scanned.iter().find(|e| {
+                (sref.guid != [0u8; 16] && e.object_guid == sref.guid)
+                    || (!sref.name.is_empty() && e.name.eq_ignore_ascii_case(&sref.name))
+                    || (!sref.file.is_empty() && e.filename.eq_ignore_ascii_case(&sref.file))
+            }) {
+                candidates.push(entry.full_path.clone());
+            }
+        }
+
+        for path in candidates {
+            let Some(bytes) = ctx.tree.read(&path) else {
+                continue;
+            };
+            let Ok(style) = parse_style(&bytes) else {
+                continue;
+            };
+            let guid = if style.guid != [0u8; 16] {
+                style.guid
+            } else {
+                sref.guid
+            };
+            let name = if !style.name.is_empty() {
+                style.name.clone()
+            } else {
+                sref.name.clone()
+            };
+            let filename = basename(&path).to_owned();
+            let id = ctx.state.dmusic.next_auto_style_id.wrapping_add(1).max(1);
+            ctx.state.dmusic.next_auto_style_id = id;
+            ctx.state.dmusic.styles.insert(
+                id,
+                LoadedStyle {
+                    guid,
+                    name,
+                    filename,
+                    source_path: Some(path),
+                    raw_memory: Vec::new(),
+                    parsed: Some(style),
+                },
+            );
+            break;
+        }
+    }
+}
+
 fn peek_riff_identity(bytes: &[u8]) -> Option<([u8; 16], String)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" {
         return None;
@@ -1530,14 +1817,40 @@ fn seg_set_repeats(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
     Ok(S_OK)
 }
 
-fn seg_set_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+fn seg_set_param(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // SetParam(rguidType, dwGroupBits, dwIndex, mtTime, pParam)
     if args[0] == 0 {
         return Ok(E_POINTER);
     }
+    let seg_id = ctx.state.com.identity(this);
     let guid = iid_text(&read_iid(ctx, args[0])?);
-    if guid == GUID_DOWNLOAD || guid == GUID_UNLOAD || guid == GUID_CONNECT_TO_DLS_COLLECTION {
-        // Instruments are backed by the declared DLS bank in `Mixer::synth`
-        // (custom per-title DLS synthesis belongs to #431).
+    let p_param = args[4];
+
+    if guid == GUID_CONNECT_TO_DLS_COLLECTION {
+        if p_param == 0 {
+            ctx.state.dmusic.segment_collections.remove(&seg_id);
+        } else {
+            let coll_id = ctx.state.com.identity(p_param);
+            if !ctx.state.dmusic.collections.contains_key(&coll_id) {
+                return Ok(E_INVALIDARG);
+            }
+            ctx.state.dmusic.segment_collections.insert(seg_id, coll_id);
+        }
+        return Ok(S_OK);
+    }
+    if guid == GUID_DOWNLOAD {
+        if (ctx.state.dmusic.playing.is_none() || !ctx.state.mixer.midi_out())
+            && ctx.state.dmusic.needs_bank_switch(seg_id, &ctx.state.mixer)
+        {
+            let now_nanos = ctx.declared_millis().saturating_mul(1_000_000);
+            ctx.state.mixer.catch_up(now_nanos, &*ctx.mem);
+            ctx.state
+                .dmusic
+                .bind_segment_collection(seg_id, &mut ctx.state.mixer);
+        }
+        return Ok(S_OK);
+    }
+    if guid == GUID_UNLOAD {
         return Ok(S_OK);
     }
     Err(Stop::NotWritten {
@@ -1580,6 +1893,21 @@ impl Snap for LoadedStyle {
         v.bytes(guid);
         v.string(name);
         v.string(filename);
+        snap_option(v, source_path, |p, v| v.string(p));
+        v.byte_vec(raw_memory);
+        if v.is_reading() {
+            *parsed = None;
+        }
+    }
+}
+
+impl Snap for LoadedCollection {
+    fn snap(&mut self, v: &mut dyn Visitor) {
+        let Self {
+            source_path,
+            raw_memory,
+            parsed,
+        } = self;
         snap_option(v, source_path, |p, v| v.string(p));
         v.byte_vec(raw_memory);
         if v.is_reading() {
@@ -1641,6 +1969,10 @@ impl Snap for DirectMusic {
             scanned,
             segments,
             styles,
+            collections,
+            segment_collections,
+            active_collection,
+            next_auto_style_id,
             notify_event,
             notify_segment,
             notify_measure_beat,
@@ -1664,6 +1996,10 @@ impl Snap for DirectMusic {
         );
         snap_btree_map(v, segments, |k, v| v.u32(k), |s, v| s.snap(v));
         snap_btree_map(v, styles, |k, v| v.u32(k), |s, v| s.snap(v));
+        snap_btree_map(v, collections, |k, v| v.u32(k), |c, v| c.snap(v));
+        snap_btree_map(v, segment_collections, |k, v| v.u32(k), |c, v| v.u32(c));
+        snap_option(v, active_collection, |id, v| v.u32(id));
+        v.u32(next_auto_style_id);
         v.u32(notify_event);
         v.bool(notify_segment);
         v.bool(notify_measure_beat);
@@ -1695,7 +2031,9 @@ impl Snap for DirectMusic {
 mod tests {
     use super::*;
     use crate::dls::{tiny, Bank};
-    use crate::dmusic::{self, Band, BandEvent, BandInstrument, StyleRef, DMUS_IO_INST_PATCH};
+    use crate::dmusic::{
+        self, Band, BandEvent, BandInstrument, StyleRef, TimeSig, DMUS_IO_INST_PATCH,
+    };
     use crate::guest::Arena;
     use crate::host::headless::Headless;
     use crate::snap::{Reader, Writer};
@@ -1945,13 +2283,13 @@ mod tests {
             },
         );
 
-        let sig = dm.play_segment(2, 0, 0, &mut mixer);
+        let sig = dm.play_segment(2, 0, 0, &mut mixer, &mem);
         assert_eq!(sig, Some(0x100));
         assert!(dm.notifications.iter().any(|n| {
             n.guid_type == GUID_NOTIFICATION_SEGMENT_BYTES && n.option == DMUS_NOTIFICATION_SEGSTART
         }));
 
-        dm.advance(250_000_000, &mut mixer);
+        dm.advance(250_000_000, &mut mixer, &mem);
         let blocks = mixer.due(250_000_000, &mem);
         assert!(!blocks.is_empty());
         assert!(
@@ -2061,6 +2399,315 @@ mod tests {
             assert!(!r.failed());
             assert_eq!(restored.master_volume, -500);
             assert!(restored.auto_download);
+        });
+    }
+
+    fn constant_dls_bank(sample: i16) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(128);
+        for _ in 0..64 {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let wave = tiny::wave(22_050, 16, &pcm, &[tiny::wsmp(60, 0, 0, Some((0, 64)))]);
+        let rgn = tiny::region((0, 127), 0, 0, 0, &[]);
+        let inst = tiny::instrument(0, 0, &[rgn], &[]);
+        tiny::bank(&[inst], &[wave], &[0])
+    }
+
+    fn load_memory_collection(ctx: &mut Ctx<'_>, loader: u32, dls_bytes: &[u8]) -> u32 {
+        const CLSID_COLL_BYTES: [u8; 16] = [
+            0xb0, 0xf4, 0x0f, 0x48, 0xb2, 0x28, 0xd1, 0x11, 0xbe, 0xf7, 0x00, 0xc0, 0x4f, 0xbf,
+            0x8f, 0xef,
+        ];
+        const IID_COLL_BYTES: [u8; 16] = [
+            0x7c, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+
+        let dls_ptr = ctx.state.heap.alloc(dls_bytes.len() as u32);
+        ctx.mem.write(dls_ptr, dls_bytes).unwrap();
+        let desc = ctx.state.heap.alloc(0x350);
+        ctx.mem.slice_mut(desc, 0x350).unwrap().fill(0);
+        ctx.mem.write_u32(desc, 0x350).unwrap();
+        ctx.mem
+            .write_u32(desc + 0x04, DMUS_OBJ_CLASS | DMUS_OBJ_MEMORY)
+            .unwrap();
+        ctx.mem.write(desc + 0x18, &CLSID_COLL_BYTES).unwrap();
+        ctx.mem
+            .write_u32(desc + 0x340, dls_bytes.len() as u32)
+            .unwrap();
+        ctx.mem.write_u32(desc + 0x348, dls_ptr).unwrap();
+        let riid = ctx.state.heap.alloc(16);
+        ctx.mem.write(riid, &IID_COLL_BYTES).unwrap();
+        let out_coll = ctx.state.heap.alloc(4);
+        assert_eq!(
+            super::loader_get_object(ctx, loader, &[desc, riid, out_coll]).unwrap(),
+            S_OK
+        );
+        let coll = ctx.mem.read_u32(out_coll).unwrap();
+        assert_ne!(coll, 0);
+        coll
+    }
+
+    #[test]
+    fn custom_dls_collection_connects_plays_audible_pcm_and_rehydrates_bit_exact() {
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+
+        const G_CONNECT_DLS: [u8; 16] = [
+            0x6b, 0xae, 0xb1, 0x1d, 0x2e, 0xe9, 0xd1, 0x11, 0xa8, 0xc5, 0x00, 0xc0, 0x4f, 0xa3,
+            0x72, 0x6e,
+        ];
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            // Start unbanked (`mixer.midi_out() == false`), matching custom-DLS titles.
+            assert!(!ctx.state.mixer.midi_out());
+
+            let loader =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_LOADER, ComState::None).unwrap();
+            let perf =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_PERFORMANCE, ComState::None).unwrap();
+
+            let coll = load_memory_collection(ctx, loader, &tiny::bytes());
+
+            // Create a sequence-track segment and bind the custom DLS collection to it.
+            let seg =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_SEGMENT, ComState::None).unwrap();
+            ctx.state.dmusic.segments.insert(
+                seg,
+                Segment {
+                    name: "CustomDlsSeg".to_owned(),
+                    length: 3072,
+                    seq_items: vec![dmusic::SeqItem {
+                        time: 0,
+                        duration: 1536,
+                        pchannel: 0,
+                        status: 0x90,
+                        byte1: 60,
+                        byte2: 120,
+                    }],
+                    ..Segment::default()
+                },
+            );
+
+            let g_conn = ctx.state.heap.alloc(16);
+            ctx.mem.write(g_conn, &G_CONNECT_DLS).unwrap();
+            assert_eq!(
+                super::seg_set_param(ctx, seg, &[g_conn, 0xffff_ffff, 0, 0, coll]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                super::perf_play_segment(ctx, perf, &[seg, 0x400, 0, 0, 0]).unwrap(),
+                S_OK
+            );
+            assert!(
+                ctx.state.mixer.midi_out(),
+                "PlaySegment opens Synth on the connected custom DLS bank"
+            );
+
+            // Advance 100 ms into the sounding note so voices are live in Synth.
+            ctx.state
+                .dmusic
+                .advance(100_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            let prefix = ctx.state.mixer.due(100_000_000, &*ctx.mem);
+            assert!(
+                prefix.iter().flatten().any(|&s| s != 0),
+                "custom DLS bank must render audible PCM"
+            );
+
+            // Snapshot mid-note and cold-restore onto a fresh unbanked Mixer + DirectMusic.
+            let mut w = Writer::new();
+            ctx.state.mixer.snap(&mut w);
+            ctx.state.dmusic.snap(&mut w);
+
+            let mut cold_mixer = Mixer::default();
+            let mut cold_dm = DirectMusic::default();
+            let mut r = Reader::new(&w.out);
+            cold_mixer.snap(&mut r);
+            cold_dm.snap(&mut r);
+            assert!(!r.failed());
+            assert!(cold_mixer.synth_awaiting_bank());
+            cold_dm
+                .rehydrate_assets(|_| None, &mut cold_mixer)
+                .expect("rehydrate custom DLS bank from raw_memory");
+            assert!(!cold_mixer.synth_awaiting_bank());
+
+            // Both live and cold-restored render bit-exact tail PCM across the next 200 ms.
+            ctx.state
+                .dmusic
+                .advance(300_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            cold_dm.advance(300_000_000, &mut cold_mixer, &*ctx.mem);
+            let tail_live = ctx.state.mixer.due(300_000_000, &*ctx.mem);
+            let tail_cold = cold_mixer.due(300_000_000, &*ctx.mem);
+            assert!(!tail_live.is_empty());
+            assert_eq!(tail_live, tail_cold);
+
+            // Restoring a snapshot with a synth and NO active custom collection onto an
+            // unbanked mixer must fail and clear the awaiting placeholder (ADR-0008).
+            let mut orphan_mixer = Mixer::default();
+            let mut orphan_dm = DirectMusic::default();
+            let mut r2 = Reader::new(&w.out);
+            orphan_mixer.snap(&mut r2);
+            orphan_dm.snap(&mut r2);
+            orphan_dm.active_collection = None;
+            assert_eq!(
+                orphan_dm.rehydrate_assets(|_| None, &mut orphan_mixer),
+                Err("mixer synth missing bank")
+            );
+            assert!(!orphan_mixer.midi_out());
+        });
+    }
+
+    #[test]
+    fn switching_between_two_custom_dls_banks_preserves_boundaries_and_snaps_bit_exact() {
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+
+        const G_CONNECT_DLS: [u8; 16] = [
+            0x6b, 0xae, 0xb1, 0x1d, 0x2e, 0xe9, 0xd1, 0x11, 0xa8, 0xc5, 0x00, 0xc0, 0x4f, 0xa3,
+            0x72, 0x6e,
+        ];
+        const G_DOWNLOAD: [u8; 16] = [
+            0xa7, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let loader =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_LOADER, ComState::None).unwrap();
+            let perf =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_PERFORMANCE, ComState::None).unwrap();
+
+            // Bank A emits positive PCM; Bank B emits negative PCM.
+            let coll_a = load_memory_collection(ctx, loader, &constant_dls_bank(16_000));
+            let coll_b = load_memory_collection(ctx, loader, &constant_dls_bank(-16_000));
+
+            let seg_a =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_SEGMENT, ComState::None).unwrap();
+            let seg_b =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_SEGMENT, ComState::None).unwrap();
+            let make_seg = |name: &str| Segment {
+                name: name.to_owned(),
+                length: 3072, // 1 measure at 120 BPM = 2.0 s
+                repeats: u32::MAX,
+                seq_items: vec![dmusic::SeqItem {
+                    time: 0,
+                    duration: 2800,
+                    pchannel: 0,
+                    status: 0x90,
+                    byte1: 60,
+                    byte2: 127,
+                }],
+                ..Segment::default()
+            };
+            ctx.state.dmusic.segments.insert(seg_a, make_seg("SegA"));
+            ctx.state.dmusic.segments.insert(seg_b, make_seg("SegB"));
+
+            let g_conn = ctx.state.heap.alloc(16);
+            ctx.mem.write(g_conn, &G_CONNECT_DLS).unwrap();
+            let g_dl = ctx.state.heap.alloc(16);
+            ctx.mem.write(g_dl, &G_DOWNLOAD).unwrap();
+            assert_eq!(
+                super::seg_set_param(ctx, seg_a, &[g_conn, 0xffff_ffff, 0, 0, coll_a]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                super::seg_set_param(ctx, seg_b, &[g_conn, 0xffff_ffff, 0, 0, coll_b]).unwrap(),
+                S_OK
+            );
+
+            // 1. Start Segment A on Bank A (t = 0).
+            assert_eq!(
+                super::perf_play_segment(ctx, perf, &[seg_a, 0, 0, 0, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.state.dmusic.active_collection, Some(coll_a));
+
+            // 2. GUID_DOWNLOAD and DMUS_SEGF_SECONDARY for Segment B while A plays
+            //    must NOT clobber Bank A's active synth.
+            assert_eq!(
+                super::seg_set_param(ctx, seg_b, &[g_dl, 0xffff_ffff, 0, 0, perf]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.state.dmusic.active_collection, Some(coll_a));
+            assert_eq!(
+                super::perf_play_segment(ctx, perf, &[seg_b, DMUS_SEGF_SECONDARY, 0, 0, 0])
+                    .unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.state.dmusic.active_collection, Some(coll_a));
+
+            // 3. Queue Segment B measure-aligned (`DMUS_SEGF_MEASURE`) at t = 500 ms.
+            //    Bank A stays active until the 2.0 s measure boundary, then switches cleanly
+            //    to Bank B after draining & catching up pre-boundary Bank A audio.
+            ctx.state
+                .dmusic
+                .advance(500_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            let before_switch = ctx.state.mixer.due(500_000_000, &*ctx.mem);
+            assert!(
+                before_switch.iter().flatten().any(|&s| s > 0)
+                    && before_switch.iter().flatten().all(|&s| s >= 0),
+                "pre-boundary audio must come strictly from Bank A"
+            );
+
+            ctx.state.dmusic.play_segment(
+                seg_b,
+                DMUS_SEGF_MEASURE,
+                500_000_000,
+                &mut ctx.state.mixer,
+                &*ctx.mem,
+            );
+            assert_eq!(ctx.state.dmusic.active_collection, Some(coll_a));
+
+            // Advance past the 2.0 s measure boundary in one step (to 2.5 s):
+            // pre-boundary blocks must carry Bank A (+), post-boundary blocks Bank B (-).
+            ctx.state
+                .dmusic
+                .advance(2_500_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            assert_eq!(ctx.state.dmusic.active_collection, Some(coll_b));
+            let across = ctx.state.mixer.due(2_500_000_000, &*ctx.mem);
+            assert!(
+                across.first().unwrap().iter().any(|&s| s > 0),
+                "outgoing measure before 2.0 s boundary must still render Bank A"
+            );
+            assert!(
+                across.last().unwrap().iter().any(|&s| s < 0),
+                "incoming measure after 2.0 s boundary must render Bank B"
+            );
+
+            // 4. Cold snapshot mid-Bank-B reproduces tail PCM bit-exact.
+            let mut w = Writer::new();
+            ctx.state.mixer.snap(&mut w);
+            ctx.state.dmusic.snap(&mut w);
+
+            let mut cold_mixer = Mixer::default();
+            let mut cold_dm = DirectMusic::default();
+            let mut r = Reader::new(&w.out);
+            cold_mixer.snap(&mut r);
+            cold_dm.snap(&mut r);
+            assert!(!r.failed());
+            cold_dm
+                .rehydrate_assets(|_| None, &mut cold_mixer)
+                .expect("rehydrate Bank B");
+            assert_eq!(cold_dm.active_collection, Some(coll_b));
+
+            ctx.state
+                .dmusic
+                .advance(2_800_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            cold_dm.advance(2_800_000_000, &mut cold_mixer, &*ctx.mem);
+            let live_tail = ctx.state.mixer.due(2_800_000_000, &*ctx.mem);
+            let cold_tail = cold_mixer.due(2_800_000_000, &*ctx.mem);
+            assert!(!live_tail.is_empty());
+            assert_eq!(live_tail, cold_tail);
+            assert!(live_tail.iter().flatten().any(|&s| s < 0));
+
+            // 5. Immediate switch back to Segment A swaps immediately to Bank A.
+            ctx.state
+                .dmusic
+                .play_segment(seg_a, 0, 2_800_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            assert_eq!(ctx.state.dmusic.active_collection, Some(coll_a));
+            ctx.state
+                .dmusic
+                .advance(3_000_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            let back_to_a = ctx.state.mixer.due(3_000_000_000, &*ctx.mem);
+            assert!(back_to_a.last().unwrap().iter().any(|&s| s > 0));
         });
     }
 }

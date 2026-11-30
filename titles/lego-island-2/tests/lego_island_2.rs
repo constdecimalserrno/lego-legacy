@@ -315,6 +315,7 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
         .assert_logged("installed 3150 files")
         .assert_logged("module mss32.dll base 0x40000000")
         .assert_logged("display mode 640x480x32 refresh 0")
+        .assert_logged("dmusic: loaded DLS collection \"Menu.dls\" (10 instruments, 29 waves)")
         .assert_logged("dmusic: PlaySegment \"Menu\"");
 
     assert_eq!(ran.finish.cursor, 1_426_406_955);
@@ -368,6 +369,65 @@ fn first_light_replays_to_the_same_machine_every_time() {
     };
     let second = testkit::run_headless(&LEGO_ISLAND_2, &cli, FIRST_LIGHT_BUDGET);
     first.assert_same_machine(&second);
+    assert_eq!(
+        first.host.audio_blocks, second.host.audio_blocks,
+        "custom-DLS DirectMusic PCM blocks must be bit-exact across replays"
+    );
+}
+
+#[test]
+fn first_light_synthesizes_audible_custom_dls_menu_music() {
+    let Some(ran) = first_light() else {
+        return;
+    };
+    let menu_rms = ran.loudness(1_468, 1_550);
+    let peak_rms = menu_rms.iter().copied().fold(0.0f64, f64::max);
+    let mean_rms = menu_rms.iter().sum::<f64>() / menu_rms.len().max(1) as f64;
+    let menu_samples: Vec<i16> = ran
+        .host
+        .audio_blocks
+        .iter()
+        .zip(&ran.host.audio_flips)
+        .filter(|(_, flip)| (1_468..1_550).contains(*flip))
+        .flat_map(|(block, _)| block.iter().copied())
+        .collect();
+    let peak_sample = menu_samples
+        .iter()
+        .map(|s| i32::from(*s).abs())
+        .max()
+        .unwrap_or(0);
+    let nonzero_samples = menu_samples.iter().filter(|&&s| s != 0).count();
+    let zero_crossings = menu_samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|f| f[0])
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| (w[0] < 0 && w[1] > 0) || (w[0] > 0 && w[1] < 0))
+        .count();
+
+    assert!(
+        !menu_rms.is_empty(),
+        "Main Menu flips 1468..1550 must produce mixed PCM blocks"
+    );
+    assert!(
+        peak_rms > 500.0 && mean_rms > 500.0,
+        "DirectMusic MENU.DLS synthesis must be clearly audible on Main Menu (peak RMS {peak_rms:.1}, mean RMS {mean_rms:.1})"
+    );
+    assert!(
+        peak_sample > 2_000,
+        "DirectMusic MENU.DLS peak sample must be non-trivial ({peak_sample})"
+    );
+    assert!(
+        nonzero_samples > menu_samples.len() / 2,
+        "at least half of Main Menu PCM samples must be non-zero ({nonzero_samples}/{})",
+        menu_samples.len()
+    );
+    assert!(
+        zero_crossings > 500,
+        "DirectMusic MENU.DLS waveform must be musically oscillating, not flat/DC ({zero_crossings} zero crossings)"
+    );
 }
 
 #[test]
@@ -737,4 +797,64 @@ fn miles_ds3d_provider_and_midi_dls_paths_mix_cleanly_without_walls() {
 
     drop(log);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn directmusic_corpus_parses_all_dls_sty_and_sgt_cleanly() {
+    if !scratch() {
+        return;
+    }
+    let mut tree = testkit::tree(&LEGO_ISLAND_2);
+    let mut dls_count = 0usize;
+    let mut sty_count = 0usize;
+    let mut sgt_count = 0usize;
+    let mut seq_segments = 0usize;
+    let mut waltz_segments = 0usize;
+
+    for (path, _, _) in tree.declared_files() {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".dls") {
+            let bytes = tree.read(&path).expect("read .dls from cabinet");
+            let bank = lego_legacy_core::dls::Bank::parse(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {path}: {e}"));
+            assert!(!bank.instruments.is_empty(), "{path} has instruments");
+            assert!(!bank.waves.is_empty(), "{path} has waves");
+            dls_count += 1;
+        } else if lower.ends_with(".sty") {
+            let bytes = tree.read(&path).expect("read .sty from cabinet");
+            let style = lego_legacy_core::dmusic::parse_style(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {path}: {e}"));
+            assert!(!style.parts.is_empty(), "{path} has parts");
+            assert!(!style.patterns.is_empty(), "{path} has patterns");
+            sty_count += 1;
+        } else if lower.ends_with(".sgt") {
+            let bytes = tree.read(&path).expect("read .sgt from cabinet");
+            let seg = lego_legacy_core::dmusic::parse_segment(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {path}: {e}"));
+            if !seg.seq_items.is_empty() {
+                seq_segments += 1;
+            }
+            if seg
+                .time_sigs
+                .iter()
+                .any(|ts| ts.time_sig.beats_per_measure == 3 && ts.time_sig.beat == 4)
+            {
+                waltz_segments += 1;
+            }
+            sgt_count += 1;
+        }
+    }
+
+    assert_eq!(dls_count, 31, "all 31 custom .dls soundbanks parsed");
+    assert_eq!(sty_count, 229, "all 229 .sty styles parsed");
+    assert_eq!(sgt_count, 50, "all 50 .sgt segments parsed");
+    assert_eq!(
+        seq_segments, 8,
+        "all 8 sequence-track .sgt segments (CLSID_DirectMusicSeqTrack) parsed"
+    );
+    assert_eq!(
+        waltz_segments, 2,
+        "both 3/4 time-signature .sgt segments (BDanube/BlueDanube) parsed"
+    );
+    assert!(tree.wall().is_none(), "corpus reads must not raise a wall");
 }
