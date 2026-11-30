@@ -244,6 +244,12 @@ fn open_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
                 caller: 0,
             });
         }
+        Err(OpenError::ParseMpeg1(e)) => {
+            return Err(Stop::NotWritten {
+                what: format!("IAMMultiMediaStream::OpenFile: {name}: {e}"),
+                caller: 0,
+            });
+        }
         Err(OpenError::NoVideo) => {
             return Err(Stop::NotWritten {
                 what: format!("IAMMultiMediaStream::OpenFile: {name} has no video"),
@@ -259,18 +265,11 @@ fn open_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
                 caller: 0,
             });
         }
-        Err(OpenError::UnsupportedContainer(kind)) => {
-            return Err(Stop::NotWritten {
-                what: format!(
-                    "IAMMultiMediaStream::OpenFile: {name} is {kind}, which nothing here decodes"
-                ),
-                caller: 0,
-            });
-        }
     };
     let (width, height) = movie.picture_size();
     ctx.log.line(&format!(
-        "movie {name} opened: {width}x{height} IV50, {} frames",
+        "movie {name} opened: {width}x{height} {}, {} frames",
+        movie.codec_label(),
         movie.frames()
     ));
     if let Some(player) = ctx.state.players.get_mut(&this) {
@@ -489,6 +488,13 @@ fn update(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
         .step_rgb565(ctx.mem, pixels, width, height, pitch)
         .map_err(|e| match e {
             StepError::Decode { index, error } => Stop::NotWritten {
+                what: format!(
+                    "IDirectDrawStreamSample::Update: {} frame {index}: {error}",
+                    movie.name()
+                ),
+                caller: 0,
+            },
+            StepError::DecodeMpeg1 { index, error } => Stop::NotWritten {
                 what: format!(
                     "IDirectDrawStreamSample::Update: {} frame {index}: {error}",
                     movie.name()

@@ -72,7 +72,7 @@ impl Picture {
 /// "Converting 8-bit YUV to RGB888" on its page "Recommended 8-Bit YUV
 /// Formats for Video Rendering". It is not derived from FFmpeg, whose own
 /// converter gives other values (NOTICE).
-fn bt601(y: i32, u: i32, v: i32) -> (u8, u8, u8) {
+pub(crate) fn bt601(y: i32, u: i32, v: i32) -> (u8, u8, u8) {
     let c = (y - 16) * 298;
     let (d, e) = (u - 128, v - 128);
     let clip = |x: i32| ((x + 128) >> 8).clamp(0, 255) as u8;

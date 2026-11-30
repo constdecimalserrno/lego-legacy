@@ -1,10 +1,11 @@
 //! DirectShow's filter graph (`CLSID_FilterGraph`): how a title plays an AVI
-//! movie directly into the window via `IGraphBuilder`, `IMediaControl`,
-//! `IMediaEvent`, `IVideoWindow`, and `IMediaPosition`.
+//! or MPEG-1 movie directly into the window via `IGraphBuilder`,
+//! `IMediaControl`, `IMediaEvent` / `IMediaEventEx`, `IVideoWindow`,
+//! `IBasicVideo`, and `IMediaPosition`.
 //!
-//! Playback, Indeo 5 decoding, declared-clock timing, and `Mixer` PCM sync
-//! live in [`crate::movie::MoviePlayer`]; this module is the COM adapter and
-//! `IVideoWindow` / `IMediaEvent` state machine.
+//! Playback, Indeo 5 / MPEG-1 + MP2 decoding, declared-clock timing, and
+//! `Mixer` PCM sync live in [`crate::movie::MoviePlayer`]; this module is the
+//! COM adapter and `IVideoWindow` / `IMediaEvent` state machine.
 
 use super::{ComState, Ctx, Object, Present, State};
 use crate::clock::FlipCost;
@@ -17,7 +18,6 @@ use std::collections::VecDeque;
 const E_POINTER: u32 = 0x8000_4003;
 const E_ABORT: u32 = 0x8000_4004;
 const VFW_E_NOT_FOUND: u32 = 0x8004_0216;
-const VFW_E_CANNOT_RENDER: u32 = 0x8004_0218;
 const HRESULT_ERROR_NOT_READY: u32 = 0x8007_0015;
 
 /// `EC_COMPLETE`: all data from a stream has been rendered.
@@ -50,7 +50,7 @@ pub struct FilterGraph {
     pub position: [i32; 4],
     /// Guest-heap RGB565 frame buffer owned by this graph (`width * height * 2` bytes).
     pub frame_buffer: u32,
-    /// Opened AVI media, once `IGraphBuilder::RenderFile` succeeds.
+    /// Opened AVI or MPEG-1 media, once `IGraphBuilder::RenderFile` succeeds.
     pub movie: Option<MoviePlayer>,
 }
 
@@ -490,6 +490,12 @@ fn render_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> 
                 caller: 0,
             });
         }
+        Err(OpenError::ParseMpeg1(e)) => {
+            return Err(Stop::NotWritten {
+                what: format!("IGraphBuilder::RenderFile: {name}: {e}"),
+                caller: 0,
+            });
+        }
         Err(OpenError::NoVideo) => {
             return Err(Stop::NotWritten {
                 what: format!("IGraphBuilder::RenderFile: {name} has no video stream"),
@@ -505,12 +511,6 @@ fn render_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> 
                 caller: 0,
             });
         }
-        Err(OpenError::UnsupportedContainer(kind)) => {
-            ctx.log.line(&format!(
-                "dshow {name} container {kind} has no installed filter (VFW_E_CANNOT_RENDER)"
-            ));
-            return Ok(VFW_E_CANNOT_RENDER);
-        }
     };
     let (width, height) = movie.picture_size();
     if width == 0 || height == 0 {
@@ -525,7 +525,8 @@ fn render_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> 
     let now = ctx.declared_millis();
     ctx.state.mixer.stop(identity, now * 1_000_000);
     ctx.log.line(&format!(
-        "dshow {name} rendered: {width}x{height} IV50, {} frames",
+        "dshow {name} rendered: {width}x{height} {}, {} frames",
+        movie.codec_label(),
         movie.frames()
     ));
     let event_handle = if let Some(graph) = ctx.state.filter_graphs.get_mut(&identity) {
@@ -606,6 +607,10 @@ fn decode_and_stage_frame(ctx: &mut Ctx<'_>, identity: u32) -> Result<(), Stop> 
             .step_rgb565(ctx.mem, buf, width, height, width * 2)
             .map_err(|e| match e {
                 StepError::Decode { index, error } => Stop::NotWritten {
+                    what: format!("dshow {} frame {index}: {error}", movie.name()),
+                    caller: 0,
+                },
+                StepError::DecodeMpeg1 { index, error } => Stop::NotWritten {
                     what: format!("dshow {} frame {index}: {error}", movie.name()),
                     caller: 0,
                 },
@@ -943,6 +948,110 @@ pub(super) enum WaitStep {
     TimedOut,
 }
 
+enum GraphStep {
+    FrameStaged,
+    Completed,
+    TimedOut,
+}
+
+fn refresh_compensation(ctx: &Ctx<'_>, visible: bool) -> u64 {
+    // When visible, compensate for `Clock::present(FlipCost::Refresh(hz))`
+    // snapping up to one refresh interval on flip so video stays locked to
+    // PCM audio with zero drift.
+    match ctx.title.flip_cost {
+        FlipCost::Refresh(hz) if visible && hz > 0 => 1000 / hz,
+        _ => 0,
+    }
+}
+
+/// Advance a single running `FilterGraph` by one video frame (or to
+/// `EC_COMPLETE`) on the declared clock, optionally bounded by `timeout_ms`.
+fn advance_graph(
+    ctx: &mut Ctx<'_>,
+    identity: u32,
+    timeout_ms: Option<u32>,
+) -> Result<Option<GraphStep>, Stop> {
+    let now = ctx.declared_millis();
+    let (has_next, target) = {
+        let Some(graph) = ctx.state.filter_graphs.get(&identity) else {
+            return Ok(None);
+        };
+        let Some(movie) = graph.movie.as_ref() else {
+            return Ok(None);
+        };
+        let refresh_ms = refresh_compensation(ctx, graph.visible);
+        let Some(deadline) = movie.next_deadline_millis(refresh_ms) else {
+            return Ok(None);
+        };
+        (movie.has_next(), deadline)
+    };
+    let wait_ms = target.saturating_sub(now);
+    if let Some(limit) = timeout_ms {
+        if u64::from(limit) < wait_ms {
+            ctx.state.waited_millis += u64::from(limit);
+            return Ok(Some(GraphStep::TimedOut));
+        }
+    }
+    ctx.state.waited_millis += wait_ms;
+
+    if has_next {
+        decode_and_stage_frame(ctx, identity)?;
+        return Ok(Some(GraphStep::FrameStaged));
+    }
+    if let Some(movie) = ctx
+        .state
+        .filter_graphs
+        .get_mut(&identity)
+        .and_then(|g| g.movie.as_mut())
+    {
+        movie.mark_completed();
+    }
+    push_event(ctx.state, identity, EC_COMPLETE, 0, 0);
+    Ok(Some(GraphStep::Completed))
+}
+
+/// Advance the earliest-deadline running `FilterGraph` whose registered
+/// `IMediaEventEx::SetNotifyWindow` target matches the `PeekMessage` filter
+/// `(window, first, last)` by one video frame (or to `EC_COMPLETE`) when no
+/// queued messages are waiting.
+///
+/// Graphs without `notify_window` (such as titles using
+/// `MsgWaitForMultipleObjects` + `GetEventHandle`) are untouched.
+pub(super) fn advance_notify_graphs(
+    ctx: &mut Ctx<'_>,
+    window: u32,
+    first: u32,
+    last: u32,
+) -> Result<bool, Stop> {
+    let matches_filter = |g: &FilterGraph| {
+        g.notify_window != 0
+            && g.is_running()
+            && (window == 0 || g.notify_window == window)
+            && ((first == 0 && last == 0) || (first..=last).contains(&g.notify_msg))
+    };
+    let identity = ctx
+        .state
+        .filter_graphs
+        .iter()
+        .filter_map(|(&id, g)| {
+            if !matches_filter(g) {
+                return None;
+            }
+            let refresh_ms = refresh_compensation(ctx, g.visible);
+            let deadline = g.movie.as_ref()?.next_deadline_millis(refresh_ms)?;
+            Some((deadline, id))
+        })
+        .min_by_key(|&(deadline, id)| (deadline, id))
+        .map(|(_, id)| id);
+    let Some(identity) = identity else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        advance_graph(ctx, identity, None)?,
+        Some(GraphStep::Completed)
+    ))
+}
+
 /// Advance a running `FilterGraph` whose notify event appears in `handles` by
 /// one video frame (or to `EC_COMPLETE`) on the declared clock.
 ///
@@ -963,48 +1072,12 @@ pub(super) fn advance_for_wait(
     let Some((idx, identity)) = found else {
         return Ok(None);
     };
-
-    let now = ctx.declared_millis();
-    let (has_next, target) = {
-        let Some(graph) = ctx.state.filter_graphs.get(&identity) else {
-            return Ok(None);
-        };
-        let Some(movie) = graph.movie.as_ref() else {
-            return Ok(None);
-        };
-        // When visible, compensate for `Clock::present(FlipCost::Refresh(hz))`
-        // snapping up to one refresh interval on flip so video stays locked to
-        // PCM audio with zero drift.
-        let refresh_ms = match ctx.title.flip_cost {
-            FlipCost::Refresh(hz) if graph.visible && hz > 0 => 1000 / hz,
-            _ => 0,
-        };
-        let Some(deadline) = movie.next_deadline_millis(refresh_ms) else {
-            return Ok(None);
-        };
-        (movie.has_next(), deadline)
-    };
-    let wait_ms = target.saturating_sub(now);
-    if timeout_ms != INFINITE && u64::from(timeout_ms) < wait_ms {
-        ctx.state.waited_millis += u64::from(timeout_ms);
-        return Ok(Some(WaitStep::TimedOut));
-    }
-    ctx.state.waited_millis += wait_ms;
-
-    if has_next {
-        decode_and_stage_frame(ctx, identity)?;
-        return Ok(Some(WaitStep::FrameStaged));
-    }
-    if let Some(movie) = ctx
-        .state
-        .filter_graphs
-        .get_mut(&identity)
-        .and_then(|g| g.movie.as_mut())
-    {
-        movie.mark_completed();
-    }
-    push_event(ctx.state, identity, EC_COMPLETE, 0, 0);
-    Ok(Some(WaitStep::Completed(idx)))
+    let limit = (timeout_ms != INFINITE).then_some(timeout_ms);
+    Ok(advance_graph(ctx, identity, limit)?.map(|step| match step {
+        GraphStep::FrameStaged => WaitStep::FrameStaged,
+        GraphStep::Completed => WaitStep::Completed(idx),
+        GraphStep::TimedOut => WaitStep::TimedOut,
+    }))
 }
 
 #[cfg(test)]
@@ -1232,13 +1305,14 @@ mod tests {
     }
 
     #[test]
-    fn mpeg_render_refuses_cleanly_and_media_event_ex_posts_completion_and_snaps() {
-        use super::{basic_video_size, set_notify_window, FilterGraph, VFW_E_CANNOT_RENDER};
+    fn corrupt_mpeg_render_walls_and_media_event_ex_posts_completion_and_snaps() {
+        use super::{basic_video_size, set_notify_window, FilterGraph};
+        use crate::cpu::Stop;
         use crate::snap::{Reader, Snap, Visitor, Writer};
 
         with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
             ctx.state.current_directory = "C:\\Game".to_owned();
-            // MPEG-1 pack start code (`00 00 01 BA`).
+            // Truncated MPEG-1 pack start code (`00 00 01 BA`) walls cleanly.
             ctx.tree.declare(
                 "C:\\Game\\intro.mpg",
                 vec![0x00, 0x00, 0x01, 0xba, 0x21, 0x00],
@@ -1247,10 +1321,10 @@ mod tests {
             let graph = create(ctx, &GRAPH_BUILDER).expect("create");
             let name_at = 0x2100u32;
             write_wide(ctx, name_at, "intro.mpg");
-            assert_eq!(
-                render_file(ctx, graph, &[name_at, 0]).unwrap(),
-                VFW_E_CANNOT_RENDER
-            );
+            assert!(matches!(
+                render_file(ctx, graph, &[name_at, 0]),
+                Err(Stop::NotWritten { .. })
+            ));
 
             // IMediaEventEx::SetNotifyWindow + Run with no movie posts notify_msg & EC_COMPLETE.
             assert_eq!(
@@ -1282,6 +1356,96 @@ mod tests {
                 .messages
                 .iter()
                 .any(|m| m.window == 0x1_0010 && m.message == 0x8001));
+            assert_eq!(
+                get_event(ctx, graph, &[out, out + 4, out + 8, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), EC_COMPLETE);
+        });
+    }
+
+    #[test]
+    fn notify_window_graph_advances_mpeg1_frames_respects_filter_and_picks_earliest_deadline() {
+        use super::{advance_notify_graphs, basic_video_size, set_notify_window};
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            ctx.state.current_directory = "C:\\Game".to_owned();
+            // 2-frame 16x16 @ 25 fps raw MPEG-1 video stream.
+            let mut mpg = vec![
+                0x00, 0x00, 0x01, 0xB3, 0x01, 0x00, 0x10, 0x13, 0xFF, 0xFF, 0xE0, 0x00,
+            ];
+            for _ in 0..2 {
+                mpg.extend_from_slice(&[
+                    0x00, 0x00, 0x01, 0x00, 0x00, 0x0F, 0xFF, 0xF8, 0x00, 0x00, 0x01, 0x01, 0x43,
+                    0x94, 0xA5, 0x22, 0x20,
+                ]);
+            }
+            ctx.tree.declare("C:\\Game\\logo.mpg", mpg);
+
+            let graph = create(ctx, &GRAPH_BUILDER).expect("create");
+            let name_at = 0x2100u32;
+            let out = 0x2200u32;
+            write_wide(ctx, name_at, "logo.mpg");
+            assert_eq!(render_file(ctx, graph, &[name_at, 0]).unwrap(), S_OK);
+            assert_eq!(basic_video_size(ctx, graph, &[out, out + 4]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), 16);
+            assert_eq!(ctx.mem.read_u32(out + 4).unwrap(), 16);
+
+            // Without SetNotifyWindow, advance_notify_graphs leaves the graph alone.
+            assert_eq!(run(ctx, graph, &[]).unwrap(), S_OK);
+            assert!(ctx.state.present.take().is_some()); // frame 0
+            assert!(!advance_notify_graphs(ctx, 0, 0, 0).unwrap());
+
+            // With SetNotifyWindow, non-matching window or message filter leaves the graph alone.
+            assert_eq!(
+                set_notify_window(ctx, graph, &[0x1_0010, 0x040d, 0]).unwrap(),
+                S_OK
+            );
+            assert!(!advance_notify_graphs(ctx, 0x9_9999, 0, 0).unwrap());
+            assert!(ctx.state.present.is_none());
+            assert!(!advance_notify_graphs(ctx, 0x1_0010, 0x0100, 0x0108).unwrap());
+            assert!(ctx.state.present.is_none());
+
+            // Second notify graph started later has a later deadline; earliest-deadline graph advances first.
+            let late_graph = create(ctx, &GRAPH_BUILDER).expect("create late");
+            assert_eq!(render_file(ctx, late_graph, &[name_at, 0]).unwrap(), S_OK);
+            assert_eq!(
+                set_notify_window(ctx, late_graph, &[0x1_0010, 0x040d, 0]).unwrap(),
+                S_OK
+            );
+            ctx.clock_millis = 20;
+            assert_eq!(run(ctx, late_graph, &[]).unwrap(), S_OK);
+            assert!(ctx.state.present.take().is_some()); // late_graph frame 0 at t=20 -> frame 1 due at 60
+
+            // `graph` frame 1 is due at t=40 (earlier than `late_graph` at t=60).
+            assert!(!advance_notify_graphs(ctx, 0x1_0010, 0, 0).unwrap());
+            assert_eq!(ctx.state.waited_millis, 20);
+            ctx.clock_millis += std::mem::take(&mut ctx.state.waited_millis);
+            assert!(ctx.state.present.take().is_some());
+            assert_eq!(
+                ctx.state.filter_graphs[&graph]
+                    .movie
+                    .as_ref()
+                    .unwrap()
+                    .next_frame(),
+                2
+            );
+            assert_eq!(
+                ctx.state.filter_graphs[&late_graph]
+                    .movie
+                    .as_ref()
+                    .unwrap()
+                    .next_frame(),
+                1
+            );
+            assert_eq!(stop(ctx, late_graph, &[]).unwrap(), S_OK);
+
+            assert!(advance_notify_graphs(ctx, 0, 0, 0).unwrap()); // EOS -> posts 0x040d + EC_COMPLETE
+            assert!(ctx
+                .state
+                .messages
+                .iter()
+                .any(|m| m.window == 0x1_0010 && m.message == 0x040d));
             assert_eq!(
                 get_event(ctx, graph, &[out, out + 4, out + 8, 0]).unwrap(),
                 S_OK

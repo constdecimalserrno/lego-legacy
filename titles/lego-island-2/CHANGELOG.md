@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-11-30
 
+Full MPEG-1 + MP2 DirectShow FMV playback (`titles/lego-island-2`, #430), running on `lego-legacy-core` `=2.0.0`:
+
+- Sets `click_in_a_movie: Some(0x39)` (Space `WM_KEYDOWN` translation so mouse clicks skip `SDLogo.mpg` and `IntroFMV.mpg` under the title's own rules while `LegoSoftware.mpg` stays unskippable) and updates `TitleGuide.hazards`.
+- Updates `routes/first-light.route` to play all 563 frames of `LegoSoftware.mpg` to natural `EC_COMPLETE`, skip `SDLogo.mpg` via `Space` at flip `580`, skip `IntroFMV.mpg` via click (`click_in_a_movie`) at flip `600`, load into the animated 3D Main Menu, navigate `QUIT` -> `OK`, and exit `0` (`cursor 1,423,625,458`, `flips 2,218`, `declared-ms 53,397`, `state_digest` `0db155547804f940…`).
+- Adds real-disc tests verifying full video + MP2 audio decode across all four retail `.mpg` streams (`LegoSoftware.mpg`, `SdLogo.mpg`, `IntroFmv.mpg`, `outroFmv.mpg`), live mixed PCM audio energy during FMV playback, replay determinism (`assert_same_machine`), and bit-exact `LLSNAP v2` cold snapshot round-trips both mid-FMV (flip `250`) and on the Main Menu (flip `2,100`), shifting the Miles speech options and DirectMusic Main Menu flip windows past the 600-flip intro FMV sequence.
+
 Custom-DLS DirectMusic interactive soundtrack (`titles/lego-island-2`, #431), running on `lego-legacy-core` `=2.0.0`:
 
 - Adds real-disc full corpus parse test (`directmusic_corpus_parses_all_dls_sty_and_sgt_cleanly`) verifying all `31` custom `.dls` banks (`102.7 MB`), `229` `.sty` styles, and `50` `.sgt` segments (including all `8` `CLSID_DirectMusicSeqTrack` segments and both `3/4` `CLSID_DirectMusicTimeSigTrack` waltz segments) unpack and parse cleanly from `original.iso`.

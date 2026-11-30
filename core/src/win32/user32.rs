@@ -1248,7 +1248,13 @@ fn peek_message(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // flips (#215); a title that finds nothing here gets on with drawing.
     const PM_REMOVE: u32 = 0x0001;
     let remove = args[4] & PM_REMOVE != 0;
-    Ok(u32::from(take_next(ctx, args, remove)?))
+    if take_next(ctx, args, remove)? {
+        return Ok(1);
+    }
+    if super::dshow::advance_notify_graphs(ctx, args[1], args[2], args[3])? {
+        return Ok(u32::from(take_next(ctx, args, remove)?));
+    }
+    Ok(0)
 }
 
 /// The next message a filter takes, in the order `GetMessage` documents:

@@ -82,7 +82,12 @@ pub const LEGO_ISLAND_2: Title = Title {
     // contain `.`: post-`SdLogo.mpg` path handling splits on the first dot in
     // the install path.
     install_dir: r"C:\Program Files\LEGO Media\LEGO Island 2",
-    click_in_a_movie: None,
+    // `MSFMV.cpp` skips skippable FMVs (`SDLogo.mpg`, `IntroFMV.mpg`) on
+    // `Space`/`Return`/`Escape` (`WM_KEYDOWN`), not mouse clicks, while
+    // refusing skips during `LegoSoftware.mpg`. Translating clicks to Space
+    // (`0x39`) lets players click through skippable movies under the title's
+    // own rules (#430).
+    click_in_a_movie: Some(0x39),
     pointer_speed: (1.0, 1.0),
     guide: TitleGuide {
         summary: "3D action-adventure sequel starring Pepper Roni across LEGO Island, Castle Island, Adventurers' Island, and Ogel Island to recover the Constructopedia pages from the Brickster.",
@@ -114,8 +119,7 @@ pub const LEGO_ISLAND_2: Title = Title {
             },
         ],
         hazards: &[
-            "Cold boot defaults to 640x480x32 per `_data\\Settings.set` and takes ~1,451 flips of CD/Pizza loading screens before the 3D Main Menu renders.",
-            "MPEG-1 intro/outro FMVs (#430) are deferred to a follow-up ticket; FMV playback currently returns VFW_E_CANNOT_RENDER cleanly so boot proceeds straight to loading.",
+            "Cold boot plays three MPEG-1 intro FMVs (`LegoSoftware.mpg` 563 flips unskippable, then `SDLogo.mpg` and `IntroFMV.mpg` skippable via Space/Return/Escape/click) before ~1,451 flips of CD/Pizza loading screens at 640x480x32 (`_data\\Settings.set`) reach the 3D Main Menu.",
         ],
         goals: &[
             Goal {

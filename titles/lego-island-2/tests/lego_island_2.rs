@@ -21,7 +21,7 @@ use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::route::Route;
 use lego_legacy_core::runlog::RunLog;
 use lego_legacy_core::title::EntryImage;
-use lego_legacy_core::{disc, hash, pe, testkit, Title};
+use lego_legacy_core::{disc, hash, mpeg1, pe, testkit, Title};
 
 const ROOT: &str = LEGO_ISLAND_2.install_dir;
 const FIRST_LIGHT_BUDGET: u64 = 2_000_000_000;
@@ -136,7 +136,7 @@ fn first_light() -> Option<&'static testkit::Ran> {
         scratch,
         &LEGO_ISLAND_2,
         &cli,
-        &[1_450, 1_500, 1_542],
+        &[260, 2_050, 2_100, 2_142],
         FIRST_LIGHT_BUDGET,
     )
 }
@@ -301,13 +301,32 @@ fn the_declared_tree_unpacks_is6_cabinet_and_verifies_key_files() {
     assert!(tree.wall().is_none(), "clean cabinet reads must not wall");
 }
 
+fn assert_pcm_healthy(label: &str, samples: &[i16]) {
+    assert!(!samples.is_empty(), "{label} produced no PCM samples");
+    let (rms, peak) = pcm_rms_peak(samples);
+    let clipped = samples
+        .iter()
+        .filter(|&&s| s == i16::MAX || s == i16::MIN)
+        .count();
+    assert!(rms > 200.0, "{label} audio too quiet: RMS={rms:.1}");
+    assert!(
+        peak > 2_000 && peak <= 32_768,
+        "{label} audio peak out of range: {peak}"
+    );
+    assert!(
+        clipped * 1000 < samples.len(),
+        "{label} excessive clipping: {clipped}/{}",
+        samples.len()
+    );
+}
+
 #[test]
 fn first_light_reaches_main_menu_and_exits_cleanly() {
     let Some(ran) = first_light() else {
         return;
     };
     ran.assert_exited(0)
-        .assert_flips(1_618)
+        .assert_flips(2_218)
         .assert_logged("image LEGO Island 2.exe")
         .assert_logged("base 0x00400000")
         .assert_logged("entry 0x00840370")
@@ -315,20 +334,28 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
         .assert_logged("installed 3150 files")
         .assert_logged("module mss32.dll base 0x40000000")
         .assert_logged("display mode 640x480x32 refresh 0")
+        .assert_logged("dshow D:\\Lego Island 2\\Movies\\LegoSoftware.mpg rendered: 640x480 MPEG-1, 563 frames")
+        .assert_logged("dshow D:\\Lego Island 2\\Movies\\SDLogo.mpg rendered: 640x480 MPEG-1, 531 frames")
+        .assert_logged("dshow D:\\Lego Island 2\\Movies\\IntroFMV.mpg rendered: 640x480 MPEG-1, 1935 frames")
+        .assert_logged("input flip 600 click as key 0x39")
         .assert_logged("dmusic: loaded DLS collection \"Menu.dls\" (10 instruments, 29 waves)")
         .assert_logged("dmusic: PlaySegment \"Menu\"");
 
-    assert_eq!(ran.finish.cursor, 1_426_406_955);
-    assert_eq!(ran.finish.declared_millis, 29_497);
+    assert_eq!(ran.finish.cursor, 1_423_625_458);
+    assert_eq!(ran.finish.declared_millis, 53_397);
     assert_eq!(
         ran.digest,
-        "a9066060eabd5c1b55ddf3f22cc974e867a85e4c064d6edf092a892c1fff0be0"
+        "0db155547804f940a1773d641cd9382bd65ad439e539a0f724c64b4e4637ebd8"
     );
 
+    // Live mixed MP2 PCM audio during intro FMV playback must be non-silent and non-clipping.
+    let fmv_pcm = pcm_in_flip_window(&ran.host, 1, 600);
+    assert_pcm_healthy("live FMV mixed", &fmv_pcm);
+
     // Unmodified guest mss32.dll mixes real PCM .wav menu SFX (UpDown1..4.wav,
-    // Select.wav) during interactive menu navigation on flips 1505..1585.
+    // Select.wav) during interactive menu navigation on flips 2110..2191.
     let menu_peak_rms = ran
-        .loudness(1_510, 1_591)
+        .loudness(2_110, 2_191)
         .into_iter()
         .fold(0.0f64, f64::max);
     assert!(
@@ -336,10 +363,12 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
         "menu WAV SFX should produce non-silent PCM (peak block rms={menu_peak_rms:.2})"
     );
 
-    let loading = ran.host.frame(1_450).expect("loading flip 1450 kept");
-    let menu = ran.host.frame(1_500).expect("main menu flip 1500 kept");
-    let quit_dialog = ran.host.frame(1_542).expect("quit dialog flip 1542 kept");
+    let fmv = ran.host.frame(260).expect("live FMV flip 260 kept");
+    let loading = ran.host.frame(2_050).expect("loading flip 2050 kept");
+    let menu = ran.host.frame(2_100).expect("main menu flip 2100 kept");
+    let quit_dialog = ran.host.frame(2_142).expect("quit dialog flip 2142 kept");
     for (label, frame) in [
+        ("live FMV", fmv),
         ("loading", loading),
         ("main menu", menu),
         ("quit dialog", quit_dialog),
@@ -347,6 +376,10 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
         assert_eq!((frame.width, frame.height), (640, 480), "{label} size");
         assert!(!frame.is_uniform(), "{label} frame must be non-black");
     }
+    assert_ne!(
+        fmv.pixels, menu.pixels,
+        "intro FMV transitions to main menu"
+    );
     assert_ne!(
         loading.pixels, menu.pixels,
         "loading screen transitions into rendered 3D main menu"
@@ -380,17 +413,10 @@ fn first_light_synthesizes_audible_custom_dls_menu_music() {
     let Some(ran) = first_light() else {
         return;
     };
-    let menu_rms = ran.loudness(1_468, 1_550);
+    let menu_rms = ran.loudness(2_068, 2_150);
     let peak_rms = menu_rms.iter().copied().fold(0.0f64, f64::max);
     let mean_rms = menu_rms.iter().sum::<f64>() / menu_rms.len().max(1) as f64;
-    let menu_samples: Vec<i16> = ran
-        .host
-        .audio_blocks
-        .iter()
-        .zip(&ran.host.audio_flips)
-        .filter(|(_, flip)| (1_468..1_550).contains(*flip))
-        .flat_map(|(block, _)| block.iter().copied())
-        .collect();
+    let menu_samples = pcm_in_flip_window(&ran.host, 2_068, 2_149);
     let peak_sample = menu_samples
         .iter()
         .map(|s| i32::from(*s).abs())
@@ -409,7 +435,7 @@ fn first_light_synthesizes_audible_custom_dls_menu_music() {
 
     assert!(
         !menu_rms.is_empty(),
-        "Main Menu flips 1468..1550 must produce mixed PCM blocks"
+        "Main Menu flips 2068..2150 must produce mixed PCM blocks"
     );
     assert!(
         peak_rms > 500.0 && mean_rms > 500.0,
@@ -430,16 +456,15 @@ fn first_light_synthesizes_audible_custom_dls_menu_music() {
     );
 }
 
-#[test]
-fn first_light_main_menu_snapshot_round_trips_bit_exact() {
+fn assert_first_light_snapshot(label: &str, snap_flip: u64) {
     let Some(baseline) = first_light() else {
         return;
     };
     let route = Route::load(&route_path("first-light.route")).expect("load route");
     assert_snapshot_round_trip(
-        "li2-snap-main-menu",
+        &format!("li2-snap-{label}"),
         &route,
-        1_500,
+        snap_flip,
         &baseline.finish,
         &baseline.digest,
         &baseline.host.audio_blocks,
@@ -451,43 +476,47 @@ fn options_sound_speech_slider_decodes_mp3_dialogue_deterministically_and_snaps(
     if !scratch() {
         return;
     }
-    // Navigate MAIN MENU -> OPTIONS -> SOUND -> SPEECH VOLUME, adjust Left to
-    // trigger real in-game RIFF-WAV MP3 (0x0055) speech playback
-    // (`_Data/sounds/speech/English/LECSIN09.mp3`) through unmodified guest
-    // `mss32.dll` + `redist\win32\Mp3dec.asi`, let it stream cleanly, then
-    // back out to MAIN MENU -> QUIT -> OK -> ExitProcess(0).
+    // Skip SDLogo + IntroFMV, then navigate MAIN MENU -> OPTIONS -> SOUND ->
+    // SPEECH VOLUME, adjust Left to trigger real in-game RIFF-WAV MP3 (0x0055)
+    // speech playback (`_Data/sounds/speech/English/LECSIN09.mp3`) through
+    // unmodified guest `mss32.dll` + `redist\win32\Mp3dec.asi`, let it stream
+    // cleanly, then back out to MAIN MENU -> QUIT -> OK -> ExitProcess(0).
     let route_text = "\
 #lego-legacy-route 1
-flip 1505 key Down down
-flip 1507 key Down up
-flip 1515 key Return down
-flip 1517 key Return up
-flip 1525 key Down down
-flip 1527 key Down up
-flip 1533 key Down down
-flip 1535 key Down up
-flip 1543 key Return down
-flip 1545 key Return up
-flip 1555 key Down down
-flip 1557 key Down up
-flip 1563 key Down down
-flip 1565 key Down up
-flip 1573 key Left down
-flip 1575 key Left up
-flip 1645 key Escape down
-flip 1647 key Escape up
-flip 1655 key Escape down
-flip 1657 key Escape up
-flip 1665 key Down down
-flip 1667 key Down up
-flip 1673 key Down down
-flip 1675 key Down up
-flip 1681 key Return down
-flip 1683 key Return up
-flip 1690 key Down down
-flip 1692 key Down up
-flip 1698 key Return down
-flip 1700 key Return up
+flip 580 key Space down
+flip 582 key Space up
+flip 600 down left
+flip 602 up left
+flip 2105 key Down down
+flip 2107 key Down up
+flip 2115 key Return down
+flip 2117 key Return up
+flip 2125 key Down down
+flip 2127 key Down up
+flip 2133 key Down down
+flip 2135 key Down up
+flip 2143 key Return down
+flip 2145 key Return up
+flip 2155 key Down down
+flip 2157 key Down up
+flip 2163 key Down down
+flip 2165 key Down up
+flip 2173 key Left down
+flip 2175 key Left up
+flip 2245 key Escape down
+flip 2247 key Escape up
+flip 2255 key Escape down
+flip 2257 key Escape up
+flip 2265 key Down down
+flip 2267 key Down up
+flip 2273 key Down down
+flip 2275 key Down up
+flip 2281 key Return down
+flip 2283 key Return up
+flip 2290 key Down down
+flip 2292 key Down up
+flip 2298 key Return down
+flip 2300 key Return up
 ";
     let route = Route::parse(route_text).expect("parse speech options route");
     let data_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -514,9 +543,9 @@ flip 1700 key Return up
         "expected Mp3dec.asi plugin load in run log"
     );
 
-    // Window after flip 1590 is strictly past the ~400ms menu click and inside
+    // Window after flip 2190 is strictly past the ~400ms menu click and inside
     // active MP3 speech playback (`LECSIN09.mp3` via `Mp3dec.asi`).
-    let speech_pcm = pcm_in_flip_window(&host1, 1_590, 1_645);
+    let speech_pcm = pcm_in_flip_window(&host1, 2_190, 2_245);
     let (speech_rms, speech_peak) = pcm_rms_peak(&speech_pcm);
     assert!(
         speech_rms > 3_000.0 && speech_peak > 15_000,
@@ -528,7 +557,7 @@ flip 1700 key Return up
     assert_snapshot_round_trip(
         "li2-speech-snap",
         &route,
-        1_595,
+        2_195,
         &finish1,
         &digest1,
         &host1.audio_blocks,
@@ -857,4 +886,66 @@ fn directmusic_corpus_parses_all_dls_sty_and_sgt_cleanly() {
         "both 3/4 time-signature .sgt segments (BDanube/BlueDanube) parsed"
     );
     assert!(tree.wall().is_none(), "corpus reads must not raise a wall");
+}
+
+#[test]
+fn first_light_mid_fmv_snapshot_round_trips_bit_exact() {
+    assert_first_light_snapshot("mid-fmv", 250);
+}
+
+#[test]
+fn first_light_main_menu_snapshot_round_trips_bit_exact() {
+    assert_first_light_snapshot("main-menu", 2_100);
+}
+
+#[test]
+fn all_four_retail_mpg_movies_decode_video_and_mp2_audio() {
+    if !scratch() {
+        return;
+    }
+    let mut tree = testkit::tree(&LEGO_ISLAND_2);
+    let specs = [
+        ("LegoSoftware.mpg", 563usize, 861usize),
+        ("SdLogo.mpg", 531, 812),
+        ("IntroFmv.mpg", 1_935, 2_962),
+        ("outroFmv.mpg", 2_044, 3_129),
+    ];
+
+    for (movie, expected_frames, expected_mp2_frames) in specs {
+        let path = format!("D:\\LEGO Island 2\\Movies\\{movie}");
+        let bytes = tree
+            .read(&path)
+            .unwrap_or_else(|| panic!("{path} missing from disc"));
+        let demuxed = mpeg1::demux(&bytes).unwrap_or_else(|e| panic!("demux {movie}: {e}"));
+        assert_eq!((demuxed.width, demuxed.height), (640, 480), "{movie} size");
+        assert_eq!((demuxed.fps_num, demuxed.fps_den), (25, 1), "{movie} fps");
+        assert_eq!(demuxed.frames(), expected_frames, "{movie} frame count");
+
+        let mut dec = mpeg1::video::Decoder::new();
+        let mut pic = mpeg1::Picture::default();
+        let mut decoded = 0usize;
+        let mut non_black_frames = 0usize;
+        while dec
+            .step_frame(&demuxed, &mut pic)
+            .unwrap_or_else(|e| panic!("decode {movie} frame {decoded}: {e}"))
+        {
+            if pic.y.iter().any(|&v| v > 32) {
+                non_black_frames += 1;
+            }
+            decoded += 1;
+        }
+        assert_eq!(decoded, expected_frames, "{movie} decoded display frames");
+        assert!(
+            non_black_frames > expected_frames / 4,
+            "{movie} expected mostly non-black frames, got {non_black_frames}/{decoded}"
+        );
+
+        let audio = mpeg1::mp2::decode(&demuxed.audio_es)
+            .unwrap_or_else(|e| panic!("mp2 decode {movie}: {e}"));
+        assert_eq!(audio.sample_rate, 44_100, "{movie} audio rate");
+        assert_eq!(audio.channels, 2, "{movie} stereo");
+        assert_eq!(audio.frames, expected_mp2_frames, "{movie} mp2 frames");
+        assert_eq!(audio.samples.len(), expected_mp2_frames * 1_152 * 2);
+        assert_pcm_healthy(movie, &audio.samples);
+    }
 }
