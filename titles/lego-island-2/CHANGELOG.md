@@ -3,7 +3,12 @@
 One heading per version, newest first. What each part of a title's version means is in
 [ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
 
-## 0.1.0 — 2026-11-29
+## 0.1.0 — 2026-11-30
+
+First light for LEGO Island 2 (`titles/lego-island-2`, #428), running on `lego-legacy-core` `=2.0.0`:
+
+- Adds committed `routes/first-light.route`: cold boot from `original.iso` through Miles Sound System (`mss32.dll` + 35 `.ASI`/`.M3D`/`.FLT` plugins), DirectDraw7/Direct3D7 HAL (`640x480x32` per `_data\Settings.set`), DirectInput8, DirectShow `MSFMV.cpp` (3 intro `.mpg` files), DirectSound, and DirectMusic (`MENU.SGT` + `MENU.DLS`), past the CD-ROM & spinning Pizza `LOADING` screens to the live animated 3D LEGO Island `MAIN MENU`, interactive navigation (`Down` x 3 -> `Return` -> `QUIT` dialog -> `Down` -> `OK` -> `Return`), and clean `ExitProcess(0)` (`cursor 1,426,312,479`, `flips 1,618`, `declared-ms 29,497`, `state_digest` `e2846fff476b2d4d…`).
+- Updates `TitleGuide` metadata (`resolution: (640, 480)`, `save_files: &["_data\\SaveDef.lgo"]`, verified menu controls and hazards) and replaces the initial boot-wall test with real-disc `first-light.route` replay, deterministic `state_digest()` (`assert_same_machine`), non-black frame assertions across loading/main menu/quit dialog, and `LLSNAP v2` cold snapshot round-trip parity at flip `1,500`.
 
 Initial roster crate for LEGO Island 2 (`titles/lego-island-2`, #427), running on `lego-legacy-core` `=2.0.0`:
 

@@ -264,6 +264,26 @@ pub const SHIMS: &[Shim] = &[
     stdcall("KERNEL32", "ExitThread", 1, exit_thread),
     stdcall("KERNEL32", "GetExitCodeThread", 2, get_exit_code_thread),
     stdcall("KERNEL32", "OutputDebugStringA", 1, output_debug_string),
+    stdcall("KERNEL32", "GetWindowsDirectoryA", 2, get_windows_directory),
+    stdcall("KERNEL32", "GetTempPathA", 2, get_temp_path),
+    stdcall("KERNEL32", "GlobalHandle", 1, global_handle),
+    stdcall("KERNEL32", "DuplicateHandle", 7, duplicate_handle),
+    stdcall("KERNEL32", "LocalFree", 1, local_free),
+    stdcall("KERNEL32", "HeapValidate", 3, heap_validate),
+    stdcall(
+        "KERNEL32",
+        "SetConsoleCtrlHandler",
+        2,
+        set_console_ctrl_handler,
+    ),
+    stdcall(
+        "KERNEL32",
+        "UnhandledExceptionFilter",
+        1,
+        unhandled_exception_filter,
+    ),
+    stdcall("KERNEL32", "FormatMessageA", 7, format_message_a),
+    stdcall("KERNEL32", "DebugBreak", 0, debug_break),
 ];
 
 fn set_thread_priority(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
@@ -3258,6 +3278,118 @@ fn get_system_directory(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     Ok(written)
 }
 
+fn get_windows_directory(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    const DIR: &str = "C:\\WINDOWS";
+    let need = DIR.len() as u32 + 1;
+    if args[0] == 0 || args[1] < need {
+        return Ok(need);
+    }
+    ctx.write_string(args[0], args[1], DIR).map_err(Stop::Fault)
+}
+
+fn get_temp_path(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // GetTempPathA(nBufferLength, lpBuffer).
+    const DIR: &str = "C:\\WINDOWS\\TEMP\\";
+    let need = DIR.len() as u32 + 1;
+    if args[1] == 0 || args[0] < need {
+        return Ok(need);
+    }
+    ctx.write_string(args[1], args[0], DIR).map_err(Stop::Fault)
+}
+
+fn global_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let addr = args[0];
+    if ctx.state.heap.size_of(addr).is_some() {
+        Ok(addr)
+    } else {
+        ctx.state.last_error = ERROR_INVALID_HANDLE;
+        Ok(0)
+    }
+}
+
+fn local_free(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] != 0 {
+        ctx.state.heap.free(args[0]);
+    }
+    Ok(0)
+}
+
+fn heap_validate(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(1)
+}
+
+fn set_console_ctrl_handler(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(1)
+}
+
+fn unhandled_exception_filter(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    // EXCEPTION_CONTINUE_SEARCH = 0.
+    Ok(0)
+}
+
+fn debug_break(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Err(Stop::NotWritten {
+        what: "KERNEL32.dll!DebugBreak".to_owned(),
+        caller: 0,
+    })
+}
+
+fn duplicate_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // DuplicateHandle(hSrcProc, hSrc, hDstProc, lpDst, access, inherit, opts).
+    let (src, dst_ptr) = (args[1], args[3]);
+    if dst_ptr == 0 {
+        ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    }
+    let dup = if src == 0xffff_fffe {
+        Object::Named {
+            kind: "thread",
+            name: String::new(),
+            signalled: false,
+            manual: true,
+            held: None,
+        }
+    } else if let Some(obj) = ctx.state.object(src).cloned() {
+        obj
+    } else {
+        ctx.state.last_error = ERROR_INVALID_HANDLE;
+        return Ok(0);
+    };
+    let handle = ctx.state.give(dup);
+    ctx.mem.write_u32(dst_ptr, handle).map_err(Stop::Fault)?;
+    Ok(1)
+}
+
+fn format_message_a(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // FormatMessageA(dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer, nSize, Arguments).
+    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0100;
+    const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0400;
+    let (flags, source, msg_id, buf_arg, size) = (args[0], args[1], args[2], args[4], args[5]);
+    if buf_arg == 0 {
+        ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    }
+    let text = if flags & FORMAT_MESSAGE_FROM_STRING != 0 && source != 0 {
+        ctx.string(source).map_err(Stop::Fault)?
+    } else {
+        format!("Error {msg_id:#010x}")
+    };
+    if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
+        let alloc_len = (text.len() as u32 + 1).max(size);
+        let mem = ctx.state.heap.alloc(alloc_len);
+        if mem == 0 {
+            return Ok(0);
+        }
+        let written = ctx
+            .write_string(mem, alloc_len, &text)
+            .map_err(Stop::Fault)?;
+        ctx.mem.write_u32(buf_arg, mem).map_err(Stop::Fault)?;
+        Ok(written)
+    } else {
+        ctx.write_string(buf_arg, size, &text).map_err(Stop::Fault)
+    }
+}
+
 /// What Windows 9x answers for a library the machine does not have: Wine's
 /// conformance test from when it still ran on 9x accepts this or
 /// `ERROR_MOD_NOT_FOUND`, and names this one 9x's (wine-1.0,
@@ -3291,7 +3423,24 @@ fn load_library(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     if let Some(module) = ctx.modules.base_of_name(&file) {
         return Ok(module);
     }
-    match load_and_bind(ctx, &file)? {
+    let loaded = if name.contains(['\\', '/']) {
+        let probe = if has_ext {
+            name.clone()
+        } else {
+            format!("{name}.DLL")
+        };
+        let abs = ctx.absolute(&probe);
+        let dir = abs
+            .rsplit_once(['\\', '/'])
+            .map_or(ctx.title.install_dir, |(d, _)| d);
+        match load_and_bind_under(ctx, &file, dir)? {
+            Some(base) => Some(base),
+            None => load_and_bind(ctx, &file)?,
+        }
+    } else {
+        load_and_bind(ctx, &file)?
+    };
+    match loaded {
         Some(base) => {
             // Its own code attaches it, as it does for the ones loaded before
             // the title started. A dynamic load passes no reserved argument.
@@ -3353,7 +3502,10 @@ fn load_library(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 /// # Errors
 /// When the image will not load, or its address table is outside the arena.
 pub(super) fn load_and_bind(ctx: &mut Ctx<'_>, file: &str) -> Result<Option<u32>, Stop> {
-    let under = ctx.title.install_dir;
+    load_and_bind_under(ctx, file, ctx.title.install_dir)
+}
+
+fn load_and_bind_under(ctx: &mut Ctx<'_>, file: &str, under: &str) -> Result<Option<u32>, Stop> {
     let Some(base) = ctx
         .modules
         .load(file, under, ctx.tree, ctx.mem)
@@ -4225,6 +4377,55 @@ mod tests {
                 super::load_library_ex(ctx, &[dll, 0, 1]),
                 Err(crate::cpu::Stop::NotWritten { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn windows_dir_temp_path_global_handle_duplicate_handle_and_local_free_match_win32() {
+        use crate::guest::GuestMem;
+        use crate::win32::tests::with_test_ctx;
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let buf = ctx.state.heap.alloc(64);
+            let win_len = super::get_windows_directory(ctx, &[buf, 64]).unwrap();
+            assert_eq!(win_len, 10);
+            assert_eq!(ctx.string(buf).unwrap(), r"C:\WINDOWS");
+
+            // GetTempPathA takes (nBufferLength, lpBuffer).
+            let tmp_len = super::get_temp_path(ctx, &[64, buf]).unwrap();
+            assert_eq!(tmp_len, 16);
+            assert_eq!(ctx.string(buf).unwrap(), r"C:\WINDOWS\TEMP\");
+
+            // GlobalHandle returns the handle for live heap blocks and 0 otherwise.
+            let block = ctx.state.heap.alloc(32);
+            assert_eq!(super::global_handle(ctx, &[block]).unwrap(), block);
+            assert_eq!(super::global_handle(ctx, &[0]).unwrap(), 0);
+            assert_eq!(super::local_free(ctx, &[block]).unwrap(), 0);
+            assert_eq!(super::global_handle(ctx, &[block]).unwrap(), 0);
+
+            // DuplicateHandle duplicates current-thread pseudo-handle (0xfffffffe).
+            let out_h = ctx.state.heap.alloc(4);
+            assert_eq!(
+                super::duplicate_handle(
+                    ctx,
+                    &[0xffff_ffff, 0xffff_fffe, 0xffff_ffff, out_h, 0, 0, 2]
+                )
+                .unwrap(),
+                1
+            );
+            let dup = ctx.mem.read_u32(out_h).unwrap();
+            assert_ne!(dup, 0);
+            assert!(ctx.state.object(dup).is_some());
+
+            // HeapValidate / SetConsoleCtrlHandler / UnhandledExceptionFilter / FormatMessageA.
+            assert_eq!(super::heap_validate(ctx, &[0x110, 0, 0]).unwrap(), 1);
+            assert_eq!(super::set_console_ctrl_handler(ctx, &[0, 1]).unwrap(), 1);
+            assert_eq!(super::unhandled_exception_filter(ctx, &[0]).unwrap(), 0);
+            assert_eq!(
+                super::format_message_a(ctx, &[0x1000, 0, 0, 0, buf, 64, 0]).unwrap(),
+                16
+            );
+            assert_eq!(ctx.string(buf).unwrap(), "Error 0x00000000");
         });
     }
 }

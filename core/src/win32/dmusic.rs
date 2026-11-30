@@ -57,16 +57,22 @@ const IID_IUNKNOWN: &str = "00000000-0000-0000-c000-000000000046";
 const CLSID_DM_SEGMENT: &str = "d2ac2882-b39b-11d1-8704-00600893b1bd";
 const CLSID_DM_STYLE: &str = "d2ac288a-b39b-11d1-8704-00600893b1bd";
 const CLSID_DM_BAND: &str = "79ba9e00-b6ee-11d1-86be-00c04fbf8fef";
+const CLSID_DM_COLLECTION: &str = "480ff4b0-28b2-11d1-bef7-00c04fbf8fef";
 const GUID_ALL_TYPES: &str = "d2ac2893-b39b-11d1-8704-00600893b1bd";
 
 const IID_DM_SEGMENT: &str = "f96029a2-4282-11d2-8717-00600893b1bd";
 const IID_DM_STYLE: &str = "d2ac28bd-b39b-11d1-8704-00600893b1bd";
 const IID_DM_BAND: &str = "d2ac28c0-b39b-11d1-8704-00600893b1bd";
+const IID_DM_COLLECTION: &str = "d2ac287c-b39b-11d1-8704-00600893b1bd";
 
 const GUID_DOWNLOAD: &str = "d2ac28a7-b39b-11d1-8704-00600893b1bd";
 const GUID_UNLOAD: &str = "d2ac28a8-b39b-11d1-8704-00600893b1bd";
+const GUID_CONNECT_TO_DLS_COLLECTION: &str = "1db1ae6b-e92e-11d1-a8c5-00c04fa3726e";
+const GUID_PERF_MASTER_TEMPO: &str = "d2ac28b0-b39b-11d1-8704-00600893b1bd";
+const GUID_PERF_MASTER_VOLUME: &str = "d2ac28b1-b39b-11d1-8704-00600893b1bd";
 const GUID_PERF_MASTER_GROOVE_LEVEL: &str = "d2ac28b2-b39b-11d1-8704-00600893b1bd";
-const GUID_PERF_MASTER_VOLUME: &str = "d2ac28b3-b39b-11d1-8704-00600893b1bd";
+const GUID_PERF_MASTER_VOLUME_ALT: &str = "d2ac28b3-b39b-11d1-8704-00600893b1bd";
+const GUID_PERF_AUTO_DOWNLOAD: &str = "fb09565b-3631-11d2-bcb8-00a0c922e6eb";
 
 const GUID_NOTIFICATION_SEGMENT_BYTES: [u8; 16] = [
     0x99, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd,
@@ -157,6 +163,10 @@ pub struct DirectMusic {
     pub bound_dsound_buffer: u32,
     /// Master groove level offset (`GUID_PerfMasterGrooveLevel`, signed `i8`).
     pub master_groove_offset: i8,
+    /// Master volume (`GUID_PerfMasterVolume`, hundredths of a dB).
+    pub master_volume: i32,
+    /// Auto-download flag (`GUID_PerfAutoDownload`).
+    pub auto_download: bool,
     /// Active per-channel band transposition in semitones (`DMUS_IO_INST_TRANSPOSE`).
     pub channel_transpose: [i16; 16],
     /// Currently playing primary segment.
@@ -606,15 +616,15 @@ pub static DIRECT_MUSIC: Interface = Interface {
         QUERY_INTERFACE,
         ADD_REF,
         RELEASE,
-        wall("EnumPort", 2),
+        method("EnumPort", 2, dm_enum_port),
         wall("CreateMusicBuffer", 3),
         method("CreatePort", 4, dm_create_port),
         wall("EnumMasterClock", 2),
         wall("GetMasterClock", 2),
         wall("SetMasterClock", 1),
-        wall("Activate", 1),
-        wall("GetDefaultPort", 1),
-        wall("SetDirectSound", 2),
+        method("Activate", 1, ok),
+        method("GetDefaultPort", 1, dm_get_default_port),
+        method("SetDirectSound", 2, ok),
     ],
 };
 
@@ -632,7 +642,7 @@ pub static DIRECT_MUSIC_PORT: Interface = Interface {
         wall("GetLatencyClock", 1),
         wall("GetRunningStats", 1),
         wall("Compact", 0),
-        wall("GetCaps", 1),
+        method("GetCaps", 1, port_get_caps),
         wall("DeviceIoControl", 7),
         wall("SetNumChannelGroups", 1),
         wall("GetNumChannelGroups", 1),
@@ -661,7 +671,7 @@ pub static DIRECT_MUSIC_PERFORMANCE: Interface = Interface {
         wall("SendPMsg", 1),
         wall("MusicToReferenceTime", 2),
         wall("ReferenceToMusicTime", 3),
-        wall("IsPlaying", 2),
+        method("IsPlaying", 2, perf_is_playing),
         wall("GetTime", 2),
         wall("AllocPMsg", 2),
         method("FreePMsg", 1, perf_free_pmsg),
@@ -681,10 +691,10 @@ pub static DIRECT_MUSIC_PERFORMANCE: Interface = Interface {
         wall("AssignPChannel", 4),
         wall("PChannelInfo", 4),
         wall("DownloadInstrument", 8),
-        wall("Invalidate", 2),
+        method("Invalidate", 2, ok),
         wall("GetParam", 6),
         wall("SetParam", 5),
-        wall("GetGlobalParam", 3),
+        method("GetGlobalParam", 3, perf_get_global_param),
         method("SetGlobalParam", 3, perf_set_global_param),
         wall("GetLatencyTime", 1),
         wall("GetQueueTime", 1),
@@ -795,6 +805,17 @@ pub static DIRECT_MUSIC_BAND: Interface = Interface {
     ],
 };
 
+pub static DIRECT_MUSIC_COLLECTION: Interface = Interface {
+    name: "IDirectMusicCollection",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        wall("GetInstrument", 2),
+        wall("EnumInstrument", 4),
+    ],
+};
+
 pub static INTERFACES: &[&Interface] = &[
     &DIRECT_MUSIC,
     &DIRECT_MUSIC_PORT,
@@ -804,11 +825,71 @@ pub static INTERFACES: &[&Interface] = &[
     &DIRECT_MUSIC_STYLE,
     &DIRECT_MUSIC_COMPOSER,
     &DIRECT_MUSIC_BAND,
+    &DIRECT_MUSIC_COLLECTION,
 ];
 
 // ---------------------------------------------------------------------------
 // IDirectMusic / IDirectMusicPort methods
 // ---------------------------------------------------------------------------
+
+const CLSID_DIRECT_MUSIC_SYNTH: [u8; 16] = [
+    0xd0, 0xb4, 0xc2, 0x58, 0xe7, 0x46, 0xd1, 0x11, 0x89, 0xac, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29,
+];
+
+fn dm_enum_port(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        port_get_caps(ctx, this, &[args[1]])
+    } else {
+        Ok(S_FALSE)
+    }
+}
+
+fn dm_get_default_port(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    ctx.mem
+        .write(args[0], &CLSID_DIRECT_MUSIC_SYNTH)
+        .map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn port_get_caps(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let at = args[0];
+    if at == 0 {
+        return Ok(E_POINTER);
+    }
+    let size = ctx.mem.read_u32(at).map_err(Stop::Fault)?;
+    if size < 0x134 {
+        return Ok(E_INVALIDARG);
+    }
+    ctx.mem
+        .slice_mut(at, size as usize)
+        .map_err(Stop::Fault)?
+        .fill(0);
+    // DMUS_PC_DLS | DMUS_PC_GMINHARDWARE | DMUS_PC_SOFTWARESYNTH | DMUS_PC_DIRECTSOUND.
+    const FLAGS: u32 = 0x0000_0001 | 0x0000_0010 | 0x0000_0080 | 0x0000_0100;
+    ctx.mem.write_u32(at, size).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(at + 0x04, FLAGS).map_err(Stop::Fault)?;
+    ctx.mem
+        .write(at + 0x08, &CLSID_DIRECT_MUSIC_SYNTH)
+        .map_err(Stop::Fault)?;
+    ctx.mem.write_u32(at + 0x18, 1).map_err(Stop::Fault)?; // DMUS_PC_OUTPUTCLASS
+    ctx.mem.write_u32(at + 0x1c, 1).map_err(Stop::Fault)?; // DMUS_PORT_USER_MODE_SYNTH
+    ctx.mem
+        .write_u32(at + 0x20, 0x7fff_ffff)
+        .map_err(Stop::Fault)?; // DMUS_PC_SYSTEMMEMORY
+    ctx.mem.write_u32(at + 0x24, 1000).map_err(Stop::Fault)?; // dwMaxChannelGroups
+    ctx.mem.write_u32(at + 0x28, 64).map_err(Stop::Fault)?; // dwMaxVoices
+    ctx.mem.write_u32(at + 0x2c, 2).map_err(Stop::Fault)?; // dwMaxAudioChannels
+    ctx.mem.write_u32(at + 0x30, 0).map_err(Stop::Fault)?; // dwEffectFlags
+    for (i, ch) in "Microsoft Synthesizer".encode_utf16().enumerate() {
+        ctx.mem
+            .write_u16(at + 0x34 + (i as u32) * 2, ch)
+            .map_err(Stop::Fault)?;
+    }
+    Ok(S_OK)
+}
 
 fn dm_create_port(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     let out = args[2];
@@ -1001,6 +1082,63 @@ fn set_notification_type(ctx: &mut Ctx<'_>, args: &[u32], enabled: bool) -> Resu
     }
 }
 
+fn perf_is_playing(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let seg_ptr = args[0];
+    let playing = ctx
+        .state
+        .dmusic
+        .playing
+        .as_ref()
+        .is_some_and(|cur| seg_ptr == 0 || cur.seg_id == ctx.state.com.identity(seg_ptr));
+    Ok(if playing { S_OK } else { S_FALSE })
+}
+
+fn perf_get_global_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 || args[1] == 0 {
+        return Ok(E_POINTER);
+    }
+    let guid = iid_text(&read_iid(ctx, args[0])?);
+    let size = args[2];
+    if guid == GUID_PERF_MASTER_GROOVE_LEVEL {
+        if size < 1 {
+            return Ok(E_INVALIDARG);
+        }
+        ctx.mem
+            .write_u8(args[1], ctx.state.dmusic.master_groove_offset as u8)
+            .map_err(Stop::Fault)?;
+        Ok(S_OK)
+    } else if guid == GUID_PERF_MASTER_VOLUME || guid == GUID_PERF_MASTER_VOLUME_ALT {
+        if size < 4 {
+            return Ok(E_INVALIDARG);
+        }
+        ctx.mem
+            .write_u32(args[1], ctx.state.dmusic.master_volume as u32)
+            .map_err(Stop::Fault)?;
+        Ok(S_OK)
+    } else if guid == GUID_PERF_MASTER_TEMPO {
+        if size < 4 {
+            return Ok(E_INVALIDARG);
+        }
+        ctx.mem
+            .write_u32(args[1], 1.0f32.to_bits())
+            .map_err(Stop::Fault)?;
+        Ok(S_OK)
+    } else if guid == GUID_PERF_AUTO_DOWNLOAD {
+        if size < 4 {
+            return Ok(E_INVALIDARG);
+        }
+        ctx.mem
+            .write_u32(args[1], u32::from(ctx.state.dmusic.auto_download))
+            .map_err(Stop::Fault)?;
+        Ok(S_OK)
+    } else {
+        Err(Stop::NotWritten {
+            what: format!("IDirectMusicPerformance::GetGlobalParam: {guid}"),
+            caller: 0,
+        })
+    }
+}
+
 fn perf_set_global_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     if args[0] == 0 || args[1] == 0 {
         return Ok(E_POINTER);
@@ -1014,17 +1152,24 @@ fn perf_set_global_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<
         let raw = ctx.mem.read_u8(args[1]).map_err(Stop::Fault)?;
         ctx.state.dmusic.master_groove_offset = raw as i8;
         Ok(S_OK)
-    } else if guid == GUID_PERF_MASTER_VOLUME {
+    } else if guid == GUID_PERF_MASTER_VOLUME || guid == GUID_PERF_MASTER_VOLUME_ALT {
         if size < 4 {
             return Ok(E_INVALIDARG);
         }
         let vol = ctx.mem.read_u32(args[1]).map_err(Stop::Fault)? as i32;
+        ctx.state.dmusic.master_volume = vol;
         let now_nanos = ctx.declared_millis().saturating_mul(1_000_000);
         ctx.state.mixer.midi_volume(
             now_nanos,
             &*ctx.mem,
             dsound_volume_to_synth_attenuation(vol),
         );
+        Ok(S_OK)
+    } else if guid == GUID_PERF_AUTO_DOWNLOAD {
+        if size < 4 {
+            return Ok(E_INVALIDARG);
+        }
+        ctx.state.dmusic.auto_download = ctx.mem.read_u32(args[1]).map_err(Stop::Fault)? != 0;
         Ok(S_OK)
     } else {
         Err(Stop::NotWritten {
@@ -1286,6 +1431,18 @@ fn loader_get_object(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32,
             ctx.mem.write_u32(out_at, obj).map_err(Stop::Fault)?;
             Ok(S_OK)
         }
+        CLSID_DM_COLLECTION => {
+            if riid_str != IID_DM_COLLECTION && riid_str != IID_IUNKNOWN {
+                return Ok(E_NOINTERFACE);
+            }
+            if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"DLS ") {
+                return Ok(DMUS_E_LOADER_FAILEDOPEN);
+            }
+            let obj =
+                com::create(ctx, &DIRECT_MUSIC_COLLECTION, ComState::None).map_err(Stop::Fault)?;
+            ctx.mem.write_u32(out_at, obj).map_err(Stop::Fault)?;
+            Ok(S_OK)
+        }
         _ => Ok(DMUS_E_LOADER_OBJECTNOTFOUND),
     }
 }
@@ -1405,8 +1562,9 @@ fn seg_set_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Sto
         return Ok(E_POINTER);
     }
     let guid = iid_text(&read_iid(ctx, args[0])?);
-    if guid == GUID_DOWNLOAD || guid == GUID_UNLOAD {
-        // Instruments are already backed by the declared DLS bank in `Mixer::synth`.
+    if guid == GUID_DOWNLOAD || guid == GUID_UNLOAD || guid == GUID_CONNECT_TO_DLS_COLLECTION {
+        // Instruments are backed by the declared DLS bank in `Mixer::synth`
+        // (custom per-title DLS synthesis belongs to #431).
         return Ok(S_OK);
     }
     Err(Stop::NotWritten {
@@ -1516,6 +1674,8 @@ impl Snap for DirectMusic {
             notifications,
             bound_dsound_buffer,
             master_groove_offset,
+            master_volume,
+            auto_download,
             channel_transpose,
             playing,
             pending_segment,
@@ -1541,6 +1701,8 @@ impl Snap for DirectMusic {
         if v.is_reading() {
             *master_groove_offset = groove_u8 as i8;
         }
+        v.i32(master_volume);
+        v.bool(auto_download);
         for t in channel_transpose {
             v.i16(t);
         }
@@ -1586,6 +1748,13 @@ mod tests {
 
     #[test]
     fn com_lifecycle_regdb_fallback_pmsg_pack8_and_dsound_volume_propagation() {
+        use crate::title::Title;
+
+        const BANKED: Title = Title {
+            bank: &[Title::STUB.image],
+            ..Title::STUB
+        };
+
         with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
             let clsid_at = 0x1000u32;
             let iid_at = 0x1020u32;
@@ -1594,11 +1763,14 @@ mod tests {
             ctx.mem.write(iid_at, &IID_PERF_BYTES).unwrap();
             let co_create = crate::win32::find("ole32", "CoCreateInstance").unwrap();
 
-            // 1. Without a loaded DLS bank, CoCreateInstance refuses with REGDB_E_CLASSNOTREG.
+            // 1. When a title declares an external GM bank and none is loaded,
+            //    CoCreateInstance refuses with REGDB_E_CLASSNOTREG.
+            ctx.title = &BANKED;
             ctx.mem.write_u32(out_at, 0xdead_beef).unwrap();
             let hr = (co_create.run)(ctx, &[clsid_at, 0, 3, iid_at, out_at]).unwrap();
             assert_eq!(hr, 0x8004_0154);
             assert_eq!(ctx.mem.read_u32(out_at).unwrap(), 0);
+            ctx.title = &Title::STUB;
 
             // 2. With a DLS bank, CoCreateInstance instantiates IDirectMusicPerformance.
             let bank = Bank::parse(&tiny::bytes()).expect("tiny bank");
@@ -1832,5 +2004,84 @@ mod tests {
         assert!(dm.playing.is_some());
         dm.stop_playback(Some(2), 300_000_000, &mut mixer);
         assert!(dm.playing.is_none());
+    }
+
+    #[test]
+    fn enum_port_caps_global_params_and_dls_collection_round_trip_and_snap() {
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+
+        // GUID_PerfMasterVolume = {d2ac28b1-b39b-11d1-8704-00600893b1bd}
+        const G_VOL: [u8; 16] = [
+            0xb1, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+        // GUID_PerfAutoDownload = {fb09565b-3631-11d2-bcb8-00a0c922e6eb}
+        const G_DL: [u8; 16] = [
+            0x5b, 0x56, 0x09, 0xfb, 0x31, 0x36, 0xd2, 0x11, 0xbc, 0xb8, 0x00, 0xa0, 0xc9, 0x22,
+            0xe6, 0xeb,
+        ];
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let dm = crate::com::create(ctx, &super::DIRECT_MUSIC, crate::win32::ComState::None)
+                .unwrap();
+            let port =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_PORT, crate::win32::ComState::None)
+                    .unwrap();
+            let perf = crate::com::create(
+                ctx,
+                &super::DIRECT_MUSIC_PERFORMANCE,
+                crate::win32::ComState::None,
+            )
+            .unwrap();
+
+            // EnumPort(0) returns DMUS_PC_OUTPUTCLASS (1); EnumPort(1) returns S_FALSE (1).
+            let caps = ctx.state.heap.alloc(0x134);
+            ctx.mem.write_u32(caps, 0x134).unwrap();
+            assert_eq!(super::dm_enum_port(ctx, dm, &[0, caps]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u32(caps + 24).unwrap(), 1); // DMUS_PC_OUTPUTCLASS
+            assert_eq!(super::dm_enum_port(ctx, dm, &[1, caps]).unwrap(), 1); // S_FALSE
+            assert_eq!(super::port_get_caps(ctx, port, &[caps]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u32(caps + 24).unwrap(), 1);
+
+            // SetGlobalParam + GetGlobalParam round-trip master volume & auto-download.
+            let g_vol = ctx.state.heap.alloc(16);
+            let g_dl = ctx.state.heap.alloc(16);
+            let val = ctx.state.heap.alloc(4);
+            ctx.mem.write(g_vol, &G_VOL).unwrap();
+            ctx.mem.write(g_dl, &G_DL).unwrap();
+            ctx.mem.write_u32(val, (-500i32) as u32).unwrap();
+            assert_eq!(
+                super::perf_set_global_param(ctx, perf, &[g_vol, val, 4]).unwrap(),
+                S_OK
+            );
+            ctx.mem.write_u32(val, 1).unwrap();
+            assert_eq!(
+                super::perf_set_global_param(ctx, perf, &[g_dl, val, 4]).unwrap(),
+                S_OK
+            );
+
+            let out = ctx.state.heap.alloc(4);
+            assert_eq!(
+                super::perf_get_global_param(ctx, perf, &[g_vol, out, 4]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(out).unwrap() as i32, -500);
+            assert_eq!(
+                super::perf_get_global_param(ctx, perf, &[g_dl, out, 4]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), 1);
+            assert_eq!(super::perf_is_playing(ctx, perf, &[0, 0]).unwrap(), 1); // S_FALSE
+
+            // DirectMusic::snap preserves master_volume and auto_download.
+            let mut w = Writer::new();
+            ctx.state.dmusic.snap(&mut w);
+            let mut restored = DirectMusic::default();
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            assert_eq!(restored.master_volume, -500);
+            assert!(restored.auto_download);
+        });
     }
 }

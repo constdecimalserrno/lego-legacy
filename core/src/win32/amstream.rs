@@ -259,6 +259,14 @@ fn open_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
                 caller: 0,
             });
         }
+        Err(OpenError::UnsupportedContainer(kind)) => {
+            return Err(Stop::NotWritten {
+                what: format!(
+                    "IAMMultiMediaStream::OpenFile: {name} is {kind}, which nothing here decodes"
+                ),
+                caller: 0,
+            });
+        }
     };
     let (width, height) = movie.picture_size();
     ctx.log.line(&format!(

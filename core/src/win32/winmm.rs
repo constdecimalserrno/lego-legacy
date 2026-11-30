@@ -37,7 +37,48 @@ pub const SHIMS: &[Shim] = &[
     stdcall("WINMM", "midiOutPrepareHeader", 3, midi_out_prepare),
     stdcall("WINMM", "midiOutUnprepareHeader", 3, midi_out_unprepare),
     stdcall("WINMM", "midiOutReset", 1, midi_out_reset),
+    stdcall("WINMM", "midiOutOpen", 5, midi_out_open),
+    stdcall("WINMM", "midiOutClose", 1, midi_out_close),
+    stdcall("WINMM", "midiOutShortMsg", 2, midi_out_short_msg),
+    stdcall("WINMM", "midiOutLongMsg", 3, midi_out_long_msg),
+    stdcall("WINMM", "auxGetNumDevs", 0, zero_devices),
+    stdcall("WINMM", "auxGetDevCapsA", 3, bad_device_id),
+    stdcall("WINMM", "auxGetVolume", 2, bad_device_id),
+    stdcall("WINMM", "auxSetVolume", 2, bad_device_id),
+    stdcall("WINMM", "mixerOpen", 5, bad_device_id),
+    stdcall("WINMM", "mixerClose", 1, inval_handle),
+    stdcall("WINMM", "mixerGetLineInfoA", 3, inval_handle),
+    stdcall("WINMM", "mixerGetLineControlsA", 3, inval_handle),
+    stdcall("WINMM", "mixerGetControlDetailsA", 3, inval_handle),
+    stdcall("WINMM", "mixerSetControlDetails", 3, inval_handle),
+    stdcall("WINMM", "waveInOpen", 6, bad_device_id),
+    stdcall("WINMM", "waveInClose", 1, inval_handle),
+    stdcall("WINMM", "waveInPrepareHeader", 3, inval_handle),
+    stdcall("WINMM", "waveInUnprepareHeader", 3, inval_handle),
+    stdcall("WINMM", "waveInAddBuffer", 3, inval_handle),
+    stdcall("WINMM", "waveInStart", 1, inval_handle),
+    stdcall("WINMM", "waveInReset", 1, inval_handle),
+    stdcall("WINMM", "waveOutGetDevCapsA", 3, bad_device_id),
+    stdcall("WINMM", "waveOutOpen", 6, bad_device_id),
+    stdcall("WINMM", "waveOutClose", 1, inval_handle),
+    stdcall("WINMM", "waveOutPrepareHeader", 3, inval_handle),
+    stdcall("WINMM", "waveOutUnprepareHeader", 3, inval_handle),
+    stdcall("WINMM", "waveOutWrite", 3, inval_handle),
+    stdcall("WINMM", "waveOutReset", 1, inval_handle),
+    stdcall("WINMM", "waveOutGetID", 2, inval_handle),
 ];
+
+fn zero_devices(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(0)
+}
+
+fn bad_device_id(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(MMSYSERR_BADDEVICEID)
+}
+
+fn inval_handle(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(MMSYSERR_INVALHANDLE)
+}
 
 /// The `cdaudio` device: whether it is open; the title's Red Book pressing,
 /// once it is open, if the title has one; whether it counts positions in
@@ -909,11 +950,71 @@ fn midi_stream_stop(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     Ok(0)
 }
 
+fn is_midi_out(state: &super::State, handle: u32) -> bool {
+    matches!(state.object(handle), Some(Object::MidiOut))
+}
+
+/// `midiOutOpen(lphmo, uDeviceID, dwCallback, dwInstance, fdwOpen)`: opens a
+/// MIDI output handle on `MIDI_MAPPER` (`0xffffffff`) or device `0` when a
+/// MIDI synth is present or the title does not require an external GM bank.
+fn midi_out_open(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (out_at, device, _callback, _instance, _flags) =
+        (args[0], args[1], args[2], args[3], args[4]);
+    if out_at == 0 {
+        return Ok(MMSYSERR_INVALPARAM);
+    }
+    if (!ctx.state.mixer.midi_out() && !ctx.title.bank.is_empty())
+        || ![MIDI_MAPPER, 0].contains(&device)
+    {
+        return Ok(MMSYSERR_BADDEVICEID);
+    }
+    let handle = ctx.state.give(Object::MidiOut);
+    ctx.mem.write_u32(out_at, handle).map_err(Stop::Fault)?;
+    Ok(0)
+}
+
+fn midi_out_close(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    if !is_midi_out(ctx.state, args[0]) {
+        return Ok(MMSYSERR_INVALHANDLE);
+    }
+    ctx.state.close(args[0]);
+    Ok(0)
+}
+
+fn midi_out_short_msg(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (handle, message) = (args[0], args[1]);
+    if !is_midi_out(ctx.state, handle) {
+        return Ok(MMSYSERR_INVALHANDLE);
+    }
+    if ctx.state.mixer.midi_out() {
+        send(ctx, now(ctx), message)?;
+    }
+    Ok(0)
+}
+
+fn midi_out_long_msg(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (handle, header, size) = (args[0], args[1], args[2]);
+    if !is_midi_out(ctx.state, handle) {
+        return Ok(MMSYSERR_INVALHANDLE);
+    }
+    if header == 0 || size < MIDIHDR_LEAST {
+        return Ok(MMSYSERR_INVALPARAM);
+    }
+    let flags = ctx.mem.read_u32(header + 16).map_err(Stop::Fault)?;
+    ctx.mem
+        .write_u32(header + 16, flags | MHDR_DONE)
+        .map_err(Stop::Fault)?;
+    Ok(0)
+}
+
 /// midiOutReset(stream): it returns the stream's queued buffers to the
 /// callback, stops playback, and sends a note-off for every note on every
 /// channel and turns each channel's sustain off, as the call's page says.
 fn midi_out_reset(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let (handle, at) = (args[0], now(ctx));
+    if is_midi_out(ctx.state, handle) {
+        return Ok(0);
+    }
     let Some(stream) = stream(ctx.state, handle) else {
         return Ok(MMSYSERR_INVALHANDLE);
     };
@@ -936,7 +1037,7 @@ fn midi_out_reset(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 /// as the conformance tests record.
 fn midi_out_prepare(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let (handle, header, size) = (args[0], args[1], args[2]);
-    if stream(ctx.state, handle).is_none() {
+    if stream(ctx.state, handle).is_none() && !is_midi_out(ctx.state, handle) {
         return Ok(MMSYSERR_INVALHANDLE);
     }
     if header == 0 || size < MIDIHDR_LEAST {
@@ -957,7 +1058,7 @@ fn midi_out_prepare(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 /// says and the conformance tests check in that order.
 fn midi_out_unprepare(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let (handle, header, size) = (args[0], args[1], args[2]);
-    if stream(ctx.state, handle).is_none() {
+    if stream(ctx.state, handle).is_none() && !is_midi_out(ctx.state, handle) {
         return Ok(MMSYSERR_INVALHANDLE);
     }
     if header == 0 || size < MIDIHDR_LEAST {
@@ -1788,5 +1889,59 @@ mod tests {
             find_chunk(&wave, 12, 38, Find::Chunk(fourcc(b"cue "))),
             None
         );
+    }
+
+    #[test]
+    fn midi_out_open_lifecycle_respects_bank_policy_and_snaps() {
+        use crate::guest::GuestMem;
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+        use crate::title::Title;
+        use crate::win32::tests::with_test_ctx;
+        use crate::win32::Object;
+
+        const BANKED: Title = Title {
+            bank: &[Title::STUB.image],
+            ..Title::STUB
+        };
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let out_h = ctx.state.heap.alloc(4);
+            // Banked title without GM synth -> MMSYSERR_BADDEVICEID (2).
+            ctx.title = &BANKED;
+            assert_eq!(
+                super::midi_out_open(ctx, &[out_h, super::MIDI_MAPPER, 0, 0, 0]).unwrap(),
+                super::MMSYSERR_BADDEVICEID
+            );
+
+            // Title without external GM bank -> opens Object::MidiOut handle cleanly.
+            ctx.title = &Title::STUB;
+            assert_eq!(
+                super::midi_out_open(ctx, &[out_h, super::MIDI_MAPPER, 0, 0, 0]).unwrap(),
+                0
+            );
+            let hmo = ctx.mem.read_u32(out_h).unwrap();
+            assert_eq!(ctx.state.object(hmo), Some(&Object::MidiOut));
+            assert_eq!(
+                super::midi_out_short_msg(ctx, &[hmo, 0x0040_3c90]).unwrap(),
+                0
+            );
+            assert_eq!(super::midi_out_reset(ctx, &[hmo]).unwrap(), 0);
+
+            // Object::MidiOut survives LLSNAP v2 Snap round-trip.
+            let mut w = Writer::new();
+            let mut obj = Object::MidiOut;
+            obj.snap(&mut w);
+            let mut r = Reader::new(&w.out);
+            let mut restored = Object::Heap;
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            assert_eq!(restored, Object::MidiOut);
+
+            assert_eq!(super::midi_out_close(ctx, &[hmo]).unwrap(), 0);
+            assert_eq!(
+                super::midi_out_close(ctx, &[hmo]).unwrap(),
+                super::MMSYSERR_INVALHANDLE
+            );
+        });
     }
 }

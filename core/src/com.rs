@@ -1295,8 +1295,11 @@ const FILTER_GRAPH_FACES: &[&str] = &[
     "IGraphBuilder",
     "IMediaControl",
     "IMediaEvent",
+    "IMediaEventEx",
     "IMediaPosition",
+    "IMediaSeeking",
     "IVideoWindow",
+    "IBasicVideo",
 ];
 
 /// Every interface this machine hands out, and the identifier it is asked for
@@ -1471,6 +1474,14 @@ const OWN: &[(&str, [u8; 16])] = &[
         parse_iid("5944e680-c92e-11cf-bfc7-444553540000"),
     ),
     (
+        "IDirectInput8A",
+        parse_iid("bf798030-483a-4da2-aa99-5d64ed369700"),
+    ),
+    (
+        "IDirectInputDevice8A",
+        parse_iid("54d41080-dc15-4833-a41b-748f73a38179"),
+    ),
+    (
         "IDirectSound",
         parse_iid("279afa83-4981-11ce-a521-0020af0be560"),
     ),
@@ -1519,6 +1530,10 @@ const OWN: &[(&str, [u8; 16])] = &[
         parse_iid("d2ac28c0-b39b-11d1-8704-00600893b1bd"),
     ),
     (
+        "IDirectMusicCollection",
+        parse_iid("d2ac287c-b39b-11d1-8704-00600893b1bd"),
+    ),
+    (
         "IMediaStream",
         parse_iid("b502d1bd-9a57-11d0-8fde-00c04fd9189d"),
     ),
@@ -1541,6 +1556,18 @@ const OWN: &[(&str, [u8; 16])] = &[
     (
         "IMediaEvent",
         parse_iid("56a868b6-0ad4-11ce-b03a-0020af0ba770"),
+    ),
+    (
+        "IMediaEventEx",
+        parse_iid("56a868c0-0ad4-11ce-b03a-0020af0ba770"),
+    ),
+    (
+        "IMediaSeeking",
+        parse_iid("36b73880-c2c8-11cf-8b46-00805f6cef60"),
+    ),
+    (
+        "IBasicVideo",
+        parse_iid("56a868b5-0ad4-11ce-b03a-0020af0ba770"),
     ),
 ];
 

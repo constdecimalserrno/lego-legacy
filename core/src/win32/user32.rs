@@ -111,6 +111,12 @@ pub const SHIMS: &[Shim] = &[
     stdcall("USER32", "ReleaseCapture", 0, succeed),
     cdecl("USER32", "wsprintfA", 2, wsprintf),
     stdcall("USER32", "SystemParametersInfoA", 4, system_parameters),
+    stdcall("USER32", "GetTopWindow", 1, get_top_window),
+    stdcall("USER32", "GetWindow", 2, succeed_zero),
+    stdcall("USER32", "GetWindowTextA", 3, get_window_text),
+    stdcall("USER32", "LoadImageA", 6, load_resource),
+    stdcall("USER32", "CreateDialogParamA", 5, create_dialog_param),
+    stdcall("USER32", "SendDlgItemMessageA", 5, send_dlg_item_message),
 ];
 
 /// The one window the declared machine has.
@@ -1465,26 +1471,34 @@ fn set_timer(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // a drag if the button is still held a second later (`LEGO1.DLL`
     // 0x1005cfca).
     let (window, id, elapse, callback) = (args[0], args[1], args[2], args[3]);
-    if window != WINDOW || !ctx.state.window_made {
-        // A timer with no window is the thread's, numbered by Windows, and a
-        // window that is gone (#140) has none; no title on the roster sets
-        // either.
+    let assigned_id = if window == 0 {
+        let timers = &ctx.state.timers;
+        if id != 0 && timers.iter().any(|t| t.window == 0 && t.id == id) {
+            id
+        } else {
+            (1u32..)
+                .find(|&cand| !timers.iter().any(|t| t.window == 0 && t.id == cand))
+                .unwrap_or(1)
+        }
+    } else if window == WINDOW && ctx.state.window_made {
+        id
+    } else {
         return Err(Stop::NotWritten {
             what: format!("USER32.dll!SetTimer: timer {id} of window {window:#x}"),
             caller: 0,
         });
-    }
+    };
     let period = u64::from(elapse.clamp(0x0a, 0x7fff_ffff));
     let timers = &mut ctx.state.timers;
-    timers.retain(|t| (t.window, t.id) != (window, id));
+    timers.retain(|t| (t.window, t.id) != (window, assigned_id));
     timers.push(Timer {
         window,
-        id,
+        id: assigned_id,
         period,
         due: ctx.clock_millis + period,
         callback,
     });
-    Ok(id.max(1))
+    Ok(assigned_id.max(1))
 }
 
 fn kill_timer(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
@@ -2426,6 +2440,36 @@ fn end_dialog(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     }
 }
 
+fn get_top_window(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 && ctx.state.window_made {
+        Ok(WINDOW)
+    } else {
+        Ok(0)
+    }
+}
+
+fn get_window_text(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    ctx.write_string(args[1], args[2], "").map_err(Stop::Fault)
+}
+
+fn create_dialog_param(_ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    Err(Stop::NotWritten {
+        what: format!(
+            "USER32.dll!CreateDialogParamA: template {:#x}, proc {:#010x}",
+            args[1], args[3]
+        ),
+        caller: 0,
+    })
+}
+
+fn send_dlg_item_message(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let item = dialog_item(ctx, &[args[0], args[1]])?;
+    if item == 0 {
+        return Ok(0);
+    }
+    send_message(ctx, &[item, args[2], args[3], args[4]])
+}
+
 fn dialog_item(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     Ok(match &ctx.state.dialog {
         Some(dialog) if args[0] == dialog.window => control(args[1]),
@@ -3316,6 +3360,25 @@ mod tests {
             assert_eq!(key_state(ctx, &[0x10]).unwrap() & 0x8000, 0x8000);
             assert!(ctx.state.keys_pressed.contains(&0x10));
             assert_eq!(key_state(ctx, &[0x41]).unwrap(), 0);
+
+            // Windowless SetTimer(NULL, ...) auto-assigns a non-zero timer id and KillTimer removes it.
+            let tid1 = super::set_timer(ctx, &[0, 0, 50, 0x4001_0000]).unwrap();
+            let tid2 = super::set_timer(ctx, &[0, 0, 50, 0x4001_0000]).unwrap();
+            assert_ne!(tid1, 0);
+            assert_ne!(tid1, tid2);
+            assert_eq!(super::kill_timer(ctx, &[0, tid1]).unwrap(), 1);
+            assert_eq!(super::kill_timer(ctx, &[0, tid2]).unwrap(), 1);
+            assert_eq!(super::kill_timer(ctx, &[0, tid1]).unwrap(), 0);
+
+            // GetTopWindow returns WINDOW when the window exists and 0 for other parents.
+            assert_eq!(super::get_top_window(ctx, &[0]).unwrap(), 0);
+            ctx.state.window_made = true;
+            assert_eq!(super::get_top_window(ctx, &[0]).unwrap(), super::WINDOW);
+            assert_eq!(super::get_top_window(ctx, &[super::WINDOW]).unwrap(), 0);
+            let title_buf = ctx.state.heap.alloc(64);
+            let len = super::get_window_text(ctx, &[super::WINDOW, title_buf, 64]).unwrap();
+            assert_eq!(len, 0);
+            assert_eq!(ctx.string(title_buf).unwrap(), "");
         });
     }
 }

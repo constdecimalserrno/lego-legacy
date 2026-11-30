@@ -12,6 +12,11 @@ use crate::raster::Vertex;
 pub mod fvf {
     pub const XYZ: u32 = 0x002;
     pub const XYZRHW: u32 = 0x004;
+    pub const XYZB1: u32 = 0x006;
+    pub const XYZB2: u32 = 0x008;
+    pub const XYZB3: u32 = 0x00a;
+    pub const XYZB4: u32 = 0x00c;
+    pub const XYZB5: u32 = 0x00e;
     pub const POSITION_MASK: u32 = 0x00e;
     pub const NORMAL: u32 = 0x010;
     pub const RESERVED1: u32 = 0x020;
@@ -36,7 +41,11 @@ pub struct Input {
 pub fn vertex_size(format: u32) -> Option<usize> {
     let position = match format & fvf::POSITION_MASK {
         fvf::XYZ => 12,
-        fvf::XYZRHW => 16,
+        fvf::XYZRHW | fvf::XYZB1 => 16,
+        fvf::XYZB2 => 20,
+        fvf::XYZB3 => 24,
+        fvf::XYZB4 => 28,
+        fvf::XYZB5 => 32,
         _ => return None,
     };
     let flag = |bit: u32, size: usize| if format & bit != 0 { size } else { 0 };
@@ -65,8 +74,32 @@ pub fn read_vertex(format: u32, bytes: &[u8]) -> Input {
         position: [float(), float(), float(), 1.0],
         ..Input::default()
     };
-    if format & fvf::POSITION_MASK == fvf::XYZRHW {
-        out.position[3] = float();
+    match format & fvf::POSITION_MASK {
+        fvf::XYZRHW => out.position[3] = float(),
+        fvf::XYZB1 => {
+            float();
+        }
+        fvf::XYZB2 => {
+            for _ in 0..2 {
+                float();
+            }
+        }
+        fvf::XYZB3 => {
+            for _ in 0..3 {
+                float();
+            }
+        }
+        fvf::XYZB4 => {
+            for _ in 0..4 {
+                float();
+            }
+        }
+        fvf::XYZB5 => {
+            for _ in 0..5 {
+                float();
+            }
+        }
+        _ => {}
     }
     if format & fvf::NORMAL != 0 {
         out.normal = Some([float(), float(), float()]);
@@ -1125,6 +1158,15 @@ mod tests {
         // D3DLVERTEX: position, reserved, colour, specular, uv.
         assert_eq!(vertex_size(0x1e2), Some(32));
         assert_eq!(colour(0x80ff_0000), [1.0, 0.0, 0.0, 128.0 / 255.0]);
+        // D3DFVF_XYZB1..XYZB5 add 1..5 blend-weight floats after XYZ before diffuse/UV.
+        assert_eq!(vertex_size(0x006), Some(16));
+        assert_eq!(vertex_size(0x008), Some(20));
+        assert_eq!(vertex_size(0x106), Some(24));
+        let b1_floats = [1.0f32, 2.0, 3.0, 0.5, 0.25, 0.75];
+        let b1_bytes: Vec<u8> = b1_floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let vb1 = read_vertex(0x106, &b1_bytes);
+        assert_eq!(vb1.position, [1.0, 2.0, 3.0, 1.0]);
+        assert_eq!(vb1.uv, [0.25, 0.75]);
     }
 
     #[test]

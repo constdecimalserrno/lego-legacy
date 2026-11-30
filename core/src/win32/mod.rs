@@ -8,6 +8,7 @@
 pub mod advapi32;
 pub mod amstream;
 pub mod avifile;
+pub mod comctl32;
 pub mod d3d;
 pub mod d3drm;
 pub mod ddraw;
@@ -143,6 +144,8 @@ pub enum Object {
     /// A MIDI stream a title has open; what it is playing is in `State::midi`
     /// (#154).
     MidiStream,
+    /// A MIDI output device opened via `midiOutOpen`.
+    MidiOut,
     /// A multimedia file over guest memory, and where it is reading; `owned`
     /// when the machine put the file there and frees it on close.
     Mmio {
@@ -1415,6 +1418,7 @@ fn written(dll: &str) -> impl Iterator<Item = &'static Shim> + '_ {
     [
         kernel32::SHIMS,
         user32::SHIMS,
+        comctl32::SHIMS,
         msvcrt::SHIMS,
         advapi32::SHIMS,
         dinput::SHIMS,
@@ -1504,6 +1508,7 @@ impl crate::snap::Snap for Object {
             Self::Key { .. } => 9u8,
             Self::MidiStream => 10u8,
             Self::Mmio { .. } => 11u8,
+            Self::MidiOut => 12u8,
         };
         v.u8(&mut tag);
         if v.is_reading() {
@@ -1611,6 +1616,7 @@ impl crate::snap::Snap for Object {
                         owned,
                     };
                 }
+                12 => *self = Self::MidiOut,
                 _ => v.mark_corrupt("win32::Object tag"),
             }
         } else {
@@ -1619,7 +1625,7 @@ impl crate::snap::Snap for Object {
                     v.string(name);
                     v.u32(base);
                 }
-                Self::Heap | Self::MidiStream => {}
+                Self::Heap | Self::MidiStream | Self::MidiOut => {}
                 Self::Std(n) | Self::Hook(n) => v.u32(n),
                 Self::File {
                     path,

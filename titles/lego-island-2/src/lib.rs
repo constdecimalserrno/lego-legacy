@@ -86,7 +86,7 @@ pub const LEGO_ISLAND_2: Title = Title {
     pointer_speed: (1.0, 1.0),
     guide: TitleGuide {
         summary: "3D action-adventure sequel starring Pepper Roni across LEGO Island, Castle Island, Adventurers' Island, and Ogel Island to recover the Constructopedia pages from the Brickster.",
-        resolution: (800, 600),
+        resolution: (640, 480),
         bpp: 32,
         refresh_hz: 60,
         mouse_mode: MouseMode::AbsoluteKept,
@@ -99,13 +99,13 @@ pub const LEGO_ISLAND_2: Title = Title {
         controls: &[
             ControlHint {
                 input: "Up / Down / Left / Right",
-                action: "Move Pepper Roni / Steer Vehicles",
-                notes: "Initial roster metadata; controls and hotspots will be calibrated during bringup.",
+                action: "Move Pepper Roni / Navigate Menus / Steer Vehicles",
+                notes: "Main Menu uses Up/Down to select between START, OPTIONS, GAME CREDITS, and QUIT.",
             },
             ControlHint {
                 input: "Space / Return",
                 action: "Jump / Confirm / Skip Cutscenes",
-                notes: "Initial roster metadata; exact skip behavior will be verified at first light.",
+                notes: "Return confirms the highlighted menu item or QUIT confirmation dialog.",
             },
             ControlHint {
                 input: "Escape",
@@ -114,7 +114,8 @@ pub const LEGO_ISLAND_2: Title = Title {
             },
         ],
         hazards: &[
-            "Title is in initial roster bringup (#427): cold boot stops at the first unimplemented Win32/DirectX wall until bringup lands.",
+            "Cold boot defaults to 640x480x32 per `_data\\Settings.set` and takes ~1,451 flips of CD/Pizza loading screens before the 3D Main Menu renders.",
+            "MPEG-1 intro/outro FMVs (#430) and custom-DLS DirectMusic synthesis (#431) are deferred to follow-up tickets; FMV playback currently returns VFW_E_CANNOT_RENDER cleanly so boot proceeds straight to loading.",
         ],
         goals: &[
             Goal {
@@ -136,7 +137,7 @@ pub const LEGO_ISLAND_2: Title = Title {
                 description: "Clear LEGO Island, Castle Island, Adventurers' Island, and Ogel Island to defeat the Brickster and reach Credits.",
             },
         ],
-        save_files: &[],
+        save_files: &["_data\\SaveDef.lgo"],
     },
 };
 

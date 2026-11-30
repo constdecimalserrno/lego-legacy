@@ -141,6 +141,9 @@ pub enum OpenError {
     NoVideo,
     /// Video stream uses a codec other than `IV50`.
     UnsupportedCodec([u8; 4]),
+    /// File is a recognized non-AVI container (e.g. MPEG-1 Program Stream) with
+    /// no installed DirectShow splitter filter yet.
+    UnsupportedContainer(&'static str),
 }
 
 /// Outcome of calling [`MoviePlayer::start`].
@@ -196,6 +199,9 @@ impl MoviePlayer {
             return Err(OpenError::Missing);
         };
         let parsed = (|| {
+            if bytes.starts_with(b"\x00\x00\x01\xba") || bytes.starts_with(b"\x00\x00\x01\xb3") {
+                return Err(OpenError::UnsupportedContainer("MPEG-1"));
+            }
             let avi = avi::parse(&bytes).map_err(OpenError::Parse)?;
             let video = avi
                 .streams

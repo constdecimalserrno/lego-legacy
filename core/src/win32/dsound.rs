@@ -22,7 +22,9 @@ pub const SHIMS: &[Shim] = &[
     // DirectSound exports its creator by ordinal as well as by name, and Rock
     // Raiders imports the ordinal.
     stdcall("DSOUND", "#1", 3, create),
+    stdcall("DSOUND", "#2", 2, enumerate_a),
     stdcall("DSOUND", "DirectSoundCreate", 3, create),
+    stdcall("DSOUND", "DirectSoundEnumerateA", 2, enumerate_a),
 ];
 
 /// Every buffer, by the object the guest holds, and the listener.
@@ -30,6 +32,7 @@ pub const SHIMS: &[Shim] = &[
 pub struct Sounds {
     buffers: BTreeMap<u32, Buffer>,
     listener: Listener,
+    primary_format: Option<Format>,
 }
 
 /// Read-only summary of one DirectSound buffer (#309).
@@ -308,7 +311,11 @@ impl crate::snap::Snap for Buffer {
 
 impl crate::snap::Snap for Sounds {
     fn snap(&mut self, v: &mut dyn crate::snap::Visitor) {
-        let Self { buffers, listener } = self;
+        let Self {
+            buffers,
+            listener,
+            primary_format,
+        } = self;
         crate::snap::snap_btree_map_with(
             v,
             buffers,
@@ -333,6 +340,19 @@ impl crate::snap::Snap for Sounds {
             |b, v| b.snap(v),
         );
         listener.snap(v);
+        crate::snap::snap_option_with(
+            v,
+            primary_format,
+            || Format {
+                tag: 0,
+                channels: 0,
+                rate: 0,
+                block_align: 0,
+                bits: 0,
+                coefficients: Vec::new(),
+            },
+            |f, v| f.snap(v),
+        );
     }
 }
 
@@ -349,6 +369,20 @@ fn create(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // DirectSoundCreate(guid, out, outer).
     let object = make(ctx)?;
     ctx.mem.write_u32(args[1], object).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn enumerate_a(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // DirectSoundEnumerateA(lpDSEnumCallback, lpContext): one primary sound
+    // driver identified by NULL GUID, matching Windows' default device.
+    let (callback, context) = (args[0], args[1]);
+    let description = ctx.intern("Primary Sound Driver").map_err(Stop::Fault)?;
+    let module = ctx.intern("").map_err(Stop::Fault)?;
+    ctx.log
+        .line("dsound enumerate: one driver, and it is the primary");
+    if callback != 0 {
+        ctx.call_guest = Some((callback, vec![0, description, module, context]));
+    }
     Ok(S_OK)
 }
 
@@ -444,7 +478,7 @@ pub static DIRECT_SOUND_BUFFER: Interface = Interface {
         RELEASE,
         method("GetCaps", 1, caps),
         method("GetCurrentPosition", 2, position),
-        wall("GetFormat", 3),
+        method("GetFormat", 3, get_format),
         method("GetVolume", 1, |ctx, this, args| {
             let volume = buffer(ctx, this).map(|b| b.volume as u32);
             write_word(ctx, args[0], volume)
@@ -1172,13 +1206,60 @@ fn change(
 
 fn set_format(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     // SetFormat(format): the primary buffer's, which is what a card would
-    // play the mix at. The mix is the machine's own rate whatever it is set
-    // to, so it is logged rather than kept.
+    // play the mix at. Remember it so GetFormat answers accurately.
     let format = read_format(ctx, args[0])?;
     ctx.log.line(&format!(
         "dsound primary format {} Hz, {} channels, {} bits",
         format.rate, format.channels, format.bits
     ));
+    ctx.state.sound.primary_format = Some(format);
+    Ok(S_OK)
+}
+
+fn get_format(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // GetFormat(lpwfxFormat, dwSizeAllocated, lpdwSizeWritten).
+    let (out, size, written_at) = (args[0], args[1], args[2]);
+    let Some(b) = ctx.state.sound.buffers.get(&ctx.state.com.identity(this)) else {
+        return Ok(DSERR_INVALIDCALL);
+    };
+    let fmt = b
+        .format
+        .as_ref()
+        .or(ctx.state.sound.primary_format.as_ref());
+    let (tag, channels, rate, bits, block_align) = match fmt {
+        Some(f) => (f.tag, f.channels, f.rate, f.bits, f.block_align),
+        None => (1u16, 2u16, 22_050u32, 16u16, 4u16),
+    };
+    const WAVEFORMATEX_SIZE: u32 = 18;
+    if out == 0 {
+        if written_at != 0 {
+            ctx.mem
+                .write_u32(written_at, WAVEFORMATEX_SIZE)
+                .map_err(Stop::Fault)?;
+        }
+        return Ok(S_OK);
+    }
+    if size < 16 {
+        return Ok(0x8007_0057); // DSERR_INVALIDPARAM
+    }
+    let avg_bytes = rate.saturating_mul(u32::from(block_align));
+    ctx.mem.write_u16(out, tag).map_err(Stop::Fault)?;
+    ctx.mem.write_u16(out + 2, channels).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(out + 4, rate).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(out + 8, avg_bytes).map_err(Stop::Fault)?;
+    ctx.mem
+        .write_u16(out + 12, block_align)
+        .map_err(Stop::Fault)?;
+    ctx.mem.write_u16(out + 14, bits).map_err(Stop::Fault)?;
+    let wrote = if size >= WAVEFORMATEX_SIZE {
+        ctx.mem.write_u16(out + 16, 0).map_err(Stop::Fault)?;
+        WAVEFORMATEX_SIZE
+    } else {
+        16
+    };
+    if written_at != 0 {
+        ctx.mem.write_u32(written_at, wrote).map_err(Stop::Fault)?;
+    }
     Ok(S_OK)
 }
 
@@ -1614,6 +1695,70 @@ mod tests {
                 ctx.state.sound_pool.alloc(&mut ctx.state.heap, 2_048),
                 "restored sound_pool must hand back the exact same pooled store"
             );
+        });
+    }
+
+    #[test]
+    fn directsound_enumerate_and_primary_set_get_format_round_trip_and_snap() {
+        use super::{create_buffer, get_format, make, set_format, Sounds};
+        use crate::com::S_OK;
+        use crate::guest::heap::HEAP_BASE;
+        use crate::guest::GuestMem;
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+        use crate::win32::tests::with_test_ctx;
+
+        with_test_ctx(HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let enum_a = crate::win32::find("DSOUND", "DirectSoundEnumerateA")
+                .expect("DSOUND!DirectSoundEnumerateA");
+            assert_eq!((enum_a.run)(ctx, &[0x4010, 0x33]).unwrap(), S_OK);
+            let (cb, args) = ctx
+                .call_guest
+                .take()
+                .expect("DirectSoundEnumerateA callback");
+            assert_eq!(cb, 0x4010);
+            assert_eq!(args.len(), 4);
+            assert_eq!(args[0], 0);
+            assert_eq!(args[3], 0x33);
+
+            let ds = make(ctx).unwrap();
+            let desc_at = ctx.state.heap.alloc(20);
+            let out_at = ctx.state.heap.alloc(4);
+            ctx.mem.write_u32(desc_at, 20).unwrap();
+            ctx.mem.write_u32(desc_at + 4, 0x1).unwrap(); // DSBCAPS_PRIMARYBUFFER
+            assert_eq!(create_buffer(ctx, ds, &[desc_at, out_at, 0]).unwrap(), S_OK);
+            let primary = ctx.mem.read_u32(out_at).unwrap();
+
+            // Write 44,100 Hz stereo 16-bit PCM WAVEFORMATEX.
+            let fmt_in = ctx.state.heap.alloc(18);
+            ctx.mem.write_u16(fmt_in, 1).unwrap();
+            ctx.mem.write_u16(fmt_in + 2, 2).unwrap();
+            ctx.mem.write_u32(fmt_in + 4, 44_100).unwrap();
+            ctx.mem.write_u32(fmt_in + 8, 176_400).unwrap();
+            ctx.mem.write_u16(fmt_in + 12, 4).unwrap();
+            ctx.mem.write_u16(fmt_in + 14, 16).unwrap();
+            ctx.mem.write_u16(fmt_in + 16, 0).unwrap();
+            assert_eq!(set_format(ctx, primary, &[fmt_in]).unwrap(), S_OK);
+
+            let fmt_out = ctx.state.heap.alloc(18);
+            let written = ctx.state.heap.alloc(4);
+            assert_eq!(
+                get_format(ctx, primary, &[fmt_out, 18, written]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(written).unwrap(), 18);
+            assert_eq!(ctx.mem.read_u16(fmt_out).unwrap(), 1);
+            assert_eq!(ctx.mem.read_u16(fmt_out + 2).unwrap(), 2);
+            assert_eq!(ctx.mem.read_u32(fmt_out + 4).unwrap(), 44_100);
+            assert_eq!(ctx.mem.read_u16(fmt_out + 14).unwrap(), 16);
+
+            // Sounds::snap preserves primary_format.
+            let mut w = Writer::new();
+            ctx.state.sound.snap(&mut w);
+            let mut restored = Sounds::default();
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            assert_eq!(restored.primary_format, ctx.state.sound.primary_format);
         });
     }
 }

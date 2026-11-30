@@ -201,7 +201,10 @@ fn create_instance(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
             "56a868b1-0ad4-11ce-b03a-0020af0ba770" => &super::dshow::MEDIA_CONTROL,
             "56a868b2-0ad4-11ce-b03a-0020af0ba770" => &super::dshow::MEDIA_POSITION,
             "56a868b4-0ad4-11ce-b03a-0020af0ba770" => &super::dshow::VIDEO_WINDOW,
+            "56a868b5-0ad4-11ce-b03a-0020af0ba770" => &super::dshow::BASIC_VIDEO,
             "56a868b6-0ad4-11ce-b03a-0020af0ba770" => &super::dshow::MEDIA_EVENT,
+            "56a868c0-0ad4-11ce-b03a-0020af0ba770" => &super::dshow::MEDIA_EVENT_EX,
+            "36b73880-c2c8-11cf-8b46-00805f6cef60" => &super::dshow::MEDIA_SEEKING,
             _ => {
                 return Err(Stop::NotWritten {
                     what: format!(
@@ -284,7 +287,7 @@ fn create_instance(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
             if args[4] == 0 {
                 return Ok(0x8000_4003); // E_POINTER
             }
-            if !ctx.state.mixer.midi_out() {
+            if !ctx.title.bank.is_empty() && !ctx.state.mixer.midi_out() {
                 ctx.mem.write_u32(args[4], 0).map_err(Stop::Fault)?;
                 ctx.log.line(&format!(
                     "com: {class} is not registered on the declared machine"
@@ -365,8 +368,14 @@ mod tests {
     }
 
     #[test]
-    fn directmusic_clsids_return_regdb_e_classnotreg_and_zero_out_ptr() {
+    fn directmusic_clsids_respect_bank_requirement_and_zero_out_ptr_when_absent() {
+        use crate::title::Title;
         use crate::win32::tests::with_test_ctx;
+
+        const BANKED: Title = Title {
+            bank: &[Title::STUB.image],
+            ..Title::STUB
+        };
 
         with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
             // CLSID_DirectMusicPerformance = {d2ac2890-b39b-11d1-8704-00600893b1bd}
@@ -385,9 +394,17 @@ mod tests {
             ctx.mem.write(p_iid, &iid).unwrap();
             ctx.mem.write_u32(ppv, 0xdead_beef).unwrap();
 
+            // A title declaring a GM bank without one loaded gets REGDB_E_CLASSNOTREG.
+            ctx.title = &BANKED;
             let hr = super::create_instance(ctx, &[p_clsid, 0, 1, p_iid, ppv]).unwrap();
             assert_eq!(hr, 0x8004_0154);
             assert_eq!(ctx.mem.read_u32(ppv).unwrap(), 0);
+
+            // A title with no external GM bank (`bank: &[]`) instantiates DirectMusic directly.
+            ctx.title = &Title::STUB;
+            let hr = super::create_instance(ctx, &[p_clsid, 0, 1, p_iid, ppv]).unwrap();
+            assert_eq!(hr, 0);
+            assert_ne!(ctx.mem.read_u32(ppv).unwrap(), 0);
         });
     }
 }

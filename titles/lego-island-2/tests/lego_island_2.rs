@@ -1,23 +1,35 @@
 //! LEGO Island 2, run headless from the player's rip: the launcher finding the
 //! original pressing, its Joliet subdirectory InstallShield 6.22 cabinet tree
 //! (`LEGO Island 2/data1.hdr`, `data1.cab`, `data2.cab`), Joliet disc sentinel
-//! and movie paths, and deterministic cold boot up to the first unimplemented
-//! Win32/DirectX wall (#427).
+//! and movie paths, and deterministic first-light replay to the animated 3D
+//! Main Menu, interactive `QUIT` -> `OK` clean exit 0, and `LLSNAP v2` cold
+//! snapshot round-trip parity (#427, #428).
 //!
 //! Disc tests need the player's own rip under `game-data/`. Without it the
 //! disc tests print a skip line and pass, which is a gate that did not run
 //! rather than one that held: `LEGO_LEGACY_REQUIRE_DISC=1` turns the skip into
 //! a failure.
 
+use std::path::PathBuf;
+
 use lego_island_2::LEGO_ISLAND_2;
 use lego_legacy_core::cli::{Cli, Trace};
-use lego_legacy_core::machine::Outcome;
+use lego_legacy_core::host::headless::Headless;
+use lego_legacy_core::machine::Machine;
 use lego_legacy_core::roster::{self, Found};
+use lego_legacy_core::route::Route;
+use lego_legacy_core::runlog::RunLog;
 use lego_legacy_core::title::EntryImage;
 use lego_legacy_core::{disc, hash, pe, testkit, Title};
 
 const ROOT: &str = LEGO_ISLAND_2.install_dir;
-const BOOT_BUDGET: u64 = 50_000_000;
+const FIRST_LIGHT_BUDGET: u64 = 2_000_000_000;
+
+fn route_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("routes")
+        .join(name)
+}
 
 /// Keep run directories out of the checkout.
 fn runs() {
@@ -28,6 +40,23 @@ fn runs() {
 fn scratch() -> bool {
     runs();
     testkit::rips(&LEGO_ISLAND_2.image)
+}
+
+fn first_light() -> Option<&'static testkit::Ran> {
+    static RAN: std::sync::OnceLock<Option<testkit::Ran>> = std::sync::OnceLock::new();
+    let cli = Cli {
+        route: Some(route_path("first-light.route")),
+        trace: Trace::Off,
+        ..Cli::default()
+    };
+    testkit::replay(
+        &RAN,
+        scratch,
+        &LEGO_ISLAND_2,
+        &cli,
+        &[1_450, 1_500, 1_542],
+        FIRST_LIGHT_BUDGET,
+    )
 }
 
 #[test]
@@ -191,35 +220,118 @@ fn the_declared_tree_unpacks_is6_cabinet_and_verifies_key_files() {
 }
 
 #[test]
-fn cold_boot_stops_deterministically_at_the_first_wall() {
-    if !scratch() {
+fn first_light_reaches_main_menu_and_exits_cleanly() {
+    let Some(ran) = first_light() else {
         return;
-    }
-    let cli = Cli {
-        trace: Trace::Off,
-        ..Cli::default()
     };
-    let first = testkit::run_headless(&LEGO_ISLAND_2, &cli, BOOT_BUDGET);
-    let second = testkit::run_headless(&LEGO_ISLAND_2, &cli, BOOT_BUDGET);
-    first.assert_same_machine(&second);
-
-    assert_eq!(
-        first.finish.outcome,
-        Outcome::Wall {
-            what: "KERNEL32.dll!GetWindowsDirectoryA is imported and not written yet, called from 0x40001d12".to_owned(),
-        }
-    );
-    assert_eq!(first.finish.cursor, 14_352);
-    assert_eq!(first.finish.flips, 0);
-    assert_eq!(
-        first.digest,
-        "5876729df0b29ead4e2223a3fd3422fbc59d1d8696242958e9ec0cf68801a938"
-    );
-    first
+    ran.assert_exited(0)
+        .assert_flips(1_618)
         .assert_logged("image LEGO Island 2.exe")
         .assert_logged("base 0x00400000")
         .assert_logged("entry 0x00840370")
         .assert_logged("imports 202")
         .assert_logged("installed 3150 files")
-        .assert_logged("module mss32.dll base 0x40000000");
+        .assert_logged("module mss32.dll base 0x40000000")
+        .assert_logged("display mode 640x480x32 refresh 0")
+        .assert_logged("dmusic: PlaySegment \"Menu\"");
+
+    assert_eq!(ran.finish.cursor, 1_426_312_479);
+    assert_eq!(ran.finish.declared_millis, 29_497);
+    assert_eq!(
+        ran.digest,
+        "e2846fff476b2d4d0bff4d8936009ba51708b035bd8e4750367a36450bc44504"
+    );
+
+    let loading = ran.host.frame(1_450).expect("loading flip 1450 kept");
+    let menu = ran.host.frame(1_500).expect("main menu flip 1500 kept");
+    let quit_dialog = ran.host.frame(1_542).expect("quit dialog flip 1542 kept");
+    for (label, frame) in [
+        ("loading", loading),
+        ("main menu", menu),
+        ("quit dialog", quit_dialog),
+    ] {
+        assert_eq!((frame.width, frame.height), (640, 480), "{label} size");
+        assert!(!frame.is_uniform(), "{label} frame must be non-black");
+    }
+    assert_ne!(
+        loading.pixels, menu.pixels,
+        "loading screen transitions into rendered 3D main menu"
+    );
+    assert_ne!(
+        menu.pixels, quit_dialog.pixels,
+        "interactive Down x3 + Return opens the QUIT confirmation dialog"
+    );
+}
+
+#[test]
+fn first_light_replays_to_the_same_machine_every_time() {
+    let Some(first) = first_light() else {
+        return;
+    };
+    let cli = Cli {
+        route: Some(route_path("first-light.route")),
+        trace: Trace::Off,
+        ..Cli::default()
+    };
+    let second = testkit::run_headless(&LEGO_ISLAND_2, &cli, FIRST_LIGHT_BUDGET);
+    first.assert_same_machine(&second);
+}
+
+#[test]
+fn first_light_main_menu_snapshot_round_trips_bit_exact() {
+    let Some(baseline) = first_light() else {
+        return;
+    };
+    let route = Route::load(&route_path("first-light.route")).expect("load route");
+    let data_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("li2-snap-main-menu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_root);
+
+    let snap_flip = 1_500u64;
+    let mut host_a = Headless::new();
+    let mut machine_a = Machine::new(&LEGO_ISLAND_2, &mut host_a).expect("machine");
+    machine_a.load_title(&LEGO_ISLAND_2).expect("load title");
+    machine_a.route = Some(route.clone());
+    machine_a.tree.set_profile(data_root.join("a"));
+    let mut log_a = RunLog::create("lego-island-2-snap-a", Trace::Off).expect("log");
+    let dir_a = log_a.dir().to_path_buf();
+    while machine_a.flips() < snap_flip {
+        assert!(
+            machine_a
+                .step(&mut host_a, &mut log_a, FIRST_LIGHT_BUDGET, true)
+                .is_none(),
+            "should reach main menu flip {snap_flip} without ending"
+        );
+    }
+    let snap = machine_a.snapshot_v2().expect("capture LLSNAP v2");
+
+    let mut host_b = Headless::new();
+    let mut machine_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
+    machine_b.load_title(&LEGO_ISLAND_2).expect("load title");
+    machine_b.route = Some(route);
+    machine_b.tree.set_profile(data_root.join("b"));
+    machine_b.restore_v2(&snap).expect("cold restore LLSNAP v2");
+    let mut log_b = RunLog::create("lego-island-2-snap-b", Trace::Off).expect("log");
+    let dir_b = log_b.dir().to_path_buf();
+    let finish_b = machine_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
+
+    assert_eq!(finish_b.outcome, baseline.finish.outcome, "snap outcome");
+    assert_eq!(finish_b.cursor, baseline.finish.cursor, "snap cursor");
+    assert_eq!(finish_b.flips, baseline.finish.flips, "snap flips");
+    assert_eq!(
+        finish_b.declared_millis, baseline.finish.declared_millis,
+        "snap declared_millis"
+    );
+    assert_eq!(machine_b.state_digest(), baseline.digest, "snap digest");
+    host_a.audio_blocks.extend(host_b.audio_blocks);
+    assert_eq!(
+        host_a.audio_blocks, baseline.host.audio_blocks,
+        "mixed PCM audio before + after LLSNAP v2 restore is bit-exact"
+    );
+
+    drop(log_a);
+    drop(log_b);
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+    let _ = std::fs::remove_dir_all(&data_root);
 }

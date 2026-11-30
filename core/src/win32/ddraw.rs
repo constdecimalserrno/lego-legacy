@@ -15,6 +15,7 @@ pub const SHIMS: &[Shim] = &[
     stdcall("DDRAW", "DirectDrawCreateEx", 4, create_ex),
     stdcall("DDRAW", "DirectDrawCreateClipper", 3, create_clipper_export),
     stdcall("DDRAW", "DirectDrawEnumerateA", 2, enumerate),
+    stdcall("DDRAW", "DirectDrawEnumerateExA", 3, enumerate_ex),
 ];
 
 fn create(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
@@ -70,6 +71,20 @@ fn enumerate(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
         .line("ddraw enumerate: one display, and it is the primary");
     if callback != 0 {
         ctx.call_guest = Some((callback, vec![0, description, name, context]));
+    }
+    Ok(S_OK)
+}
+
+fn enumerate_ex(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // DirectDrawEnumerateExA(lpCallback, lpContext, dwFlags).
+    // Callback receives (lpGUID=NULL, lpDriverDescription, lpDriverName, lpContext, hm=NULL).
+    let (callback, context) = (args[0], args[1]);
+    let description = ctx.intern("Primary Display Driver").map_err(Stop::Fault)?;
+    let name = ctx.intern("display").map_err(Stop::Fault)?;
+    ctx.log
+        .line("ddraw enumerate ex: one display, and it is the primary");
+    if callback != 0 {
+        ctx.call_guest = Some((callback, vec![0, description, name, context, 0]));
     }
     Ok(S_OK)
 }
@@ -1736,37 +1751,43 @@ fn enum_display_modes4(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u3
 fn enumerate_modes(ctx: &mut Ctx<'_>, args: &[u32], size: u32) -> Result<u32, Stop> {
     let (context, callback) = (args[2], args[3]);
     let modes = ctx.title.declared.modes;
-    // ponytail: one callback per enumeration, which is all a machine that
-    // declares one mode needs. A second declared mode needs the callback's
-    // answer read between calls, the way a dialog's turns are.
-    let [(width, height, depth)] = modes else {
-        return Err(Stop::NotWritten {
-            what: format!(
-                "IDirectDraw::EnumDisplayModes: {} declared modes, and only one is handed out",
-                modes.len()
-            ),
-            caller: 0,
-        });
-    };
-    let desc = ctx.state.heap.alloc(size);
-    ctx.mem
-        .write(desc, &vec![0; size as usize])
-        .map_err(Stop::Fault)?;
-    let pitch = pitch_for(*width, *depth);
-    write_surface_desc(
-        ctx,
-        desc,
-        (*width, *height, pitch),
-        screen_format(*depth),
-        0,
-    )?;
-    ctx.mem.write_u32(desc, size).map_err(Stop::Fault)?;
-    ctx.log.line(&format!(
-        "ddraw modes: {width}x{height}x{depth}, the only one declared"
-    ));
-    if callback != 0 {
-        ctx.call_guest = Some((callback, vec![desc, context]));
+    if modes.is_empty() || callback == 0 {
+        return Ok(S_OK);
     }
+    if let [(width, height, depth)] = modes {
+        let desc = ctx.state.heap.alloc(size);
+        ctx.mem
+            .write(desc, &vec![0; size as usize])
+            .map_err(Stop::Fault)?;
+        let pitch = pitch_for(*width, *depth);
+        write_surface_desc(
+            ctx,
+            desc,
+            (*width, *height, pitch),
+            screen_format(*depth),
+            0,
+        )?;
+        ctx.mem.write_u32(desc, size).map_err(Stop::Fault)?;
+        ctx.log.line(&format!(
+            "ddraw modes: {width}x{height}x{depth}, the only one declared"
+        ));
+        ctx.call_guest = Some((callback, vec![desc, context]));
+        return Ok(S_OK);
+    }
+    let mut calls = Vec::with_capacity(modes.len());
+    for &(width, height, depth) in modes {
+        let desc = ctx.state.heap.alloc(size);
+        ctx.mem
+            .write(desc, &vec![0; size as usize])
+            .map_err(Stop::Fault)?;
+        let pitch = pitch_for(width, depth);
+        write_surface_desc(ctx, desc, (width, height, pitch), screen_format(depth), 0)?;
+        ctx.mem.write_u32(desc, size).map_err(Stop::Fault)?;
+        calls.push(vec![desc, context]);
+    }
+    ctx.log
+        .line(&format!("ddraw modes: {} declared", modes.len()));
+    super::call_each(ctx, callback, &calls, true)?;
     Ok(S_OK)
 }
 
@@ -2960,6 +2981,44 @@ mod tests {
                 ctx.state.com.interface_of(clipper),
                 Some(DIRECT_DRAW_CLIPPER.name)
             );
+        });
+    }
+
+    #[test]
+    fn directdraw_enumerate_ex_and_multi_mode_enum_schedule_callbacks() {
+        use super::{enumerate_ex, enumerate_modes, SURFACE_DESC2_BYTES};
+        use crate::com::S_OK;
+        use crate::title::{Declared, Title};
+        use crate::win32::tests::with_test_ctx;
+
+        const MULTI_MODE: Title = Title {
+            declared: Declared {
+                modes: &[(640, 480, 16), (800, 600, 32)],
+                ..Title::STUB.declared
+            },
+            ..Title::STUB
+        };
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            assert_eq!(enumerate_ex(ctx, &[0x4010, 0x77, 0]).unwrap(), S_OK);
+            let (cb, args) = ctx
+                .call_guest
+                .take()
+                .expect("DirectDrawEnumerateExA callback");
+            assert_eq!(cb, 0x4010);
+            assert_eq!(args.len(), 5);
+            assert_eq!(args[0], 0);
+            assert_eq!(args[3], 0x77);
+            assert_eq!(args[4], 0);
+
+            ctx.title = &MULTI_MODE;
+            assert_eq!(
+                enumerate_modes(ctx, &[0, 0, 0x55, 0x4020], SURFACE_DESC2_BYTES).unwrap(),
+                S_OK
+            );
+            let (trampoline, t_args) = ctx.call_guest.take().expect("multi-mode trampoline");
+            assert_ne!(trampoline, 0);
+            assert!(t_args.is_empty());
         });
     }
 }

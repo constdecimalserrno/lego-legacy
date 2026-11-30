@@ -875,7 +875,7 @@ fn inspect_win32(machine: &Machine) -> String {
             Object::Key { .. } => keys += 1,
             Object::Mmio { .. } => mmio += 1,
             Object::Find { .. } => find += 1,
-            Object::Std(_) | Object::Hook(_) | Object::MidiStream => other += 1,
+            Object::Std(_) | Object::Hook(_) | Object::MidiStream | Object::MidiOut => other += 1,
         }
     }
     let _ = write!(

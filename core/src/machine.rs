@@ -3066,11 +3066,14 @@ mod tests {
         SendMessageA GetDesktopWindow \
         PostMessageA SetActiveWindow SetTimer KillTimer ClientToScreen MoveWindow EnableWindow \
         SetWindowTextA IsWindow SetCapture ReleaseCapture wsprintfA SystemParametersInfoA \
-        DirectInputCreateA QueryInterface AddRef Release CreateDevice EnumDevices GetDeviceStatus \
-        RunControlPanel Initialize GetCapabilities EnumObjects GetProperty SetProperty Acquire \
+        GetTopWindow GetWindow GetWindowTextA LoadImageA CreateDialogParamA SendDlgItemMessageA \
+        DirectInputCreateA DirectInput8Create QueryInterface AddRef Release CreateDevice \
+        EnumDevices GetDeviceStatus RunControlPanel Initialize FindDevice EnumDevicesBySemantics \
+        ConfigureDevices GetCapabilities EnumObjects GetProperty SetProperty Acquire \
         Unacquire SetDataFormat SetEventNotification SetCooperativeLevel GetObjectInfo \
         GetDeviceInfo CreateEffect EnumEffects GetEffectInfo GetForceFeedbackState \
-        SendForceFeedbackCommand EnumCreatedEffectObjects Escape Poll SendDeviceData";
+        SendForceFeedbackCommand EnumCreatedEffectObjects Escape Poll SendDeviceData \
+        EnumEffectsInFile WriteEffectToFile BuildActionMap SetActionMap GetImageInfo";
 
     /// Every USER32 and DirectInput call core has written is a poll or named
     /// as not one, so a reader written later cannot be left off `POLLS`, and

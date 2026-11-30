@@ -1,0 +1,34 @@
+#lego-legacy-route 1
+# LEGO Island 2: cold boot from original.iso through Miles Sound System
+# (`mss32.dll` + 35 `.ASI`/`.M3D`/`.FLT` plugins), DirectDraw7/Direct3D7 HAL
+# (`640x480x32` per `_data\Settings.set`), DirectInput8, DirectShow `MSFMV.cpp`
+# (3 intro `.mpg` files), and DirectMusic (`MENU.SGT` + `MENU.DLS`) to the
+# animated 3D Main Menu, interactive navigation to `QUIT` -> `OK`, and clean
+# `ExitProcess(0)` (#428).
+#
+# Sequence:
+# - Flips 0..1450: CD-ROM & spinning Pizza `LOADING` screens while LEGO Island
+#   3D assets (`z60FRE`) and 72 menu textures (`Text000..Text071.tga`) load and
+#   `_data\SaveDef.lgo` is written.
+# - Flips 1451..1504: spinning Pizza fades out over live 3D LEGO Island (Pepper
+#   Roni skateboarding past the Pizzeria, palm shadows, fluttering butterflies)
+#   and the translucent LEGO-stud `MAIN MENU` (`START`, `OPTIONS`, `GAME
+#   CREDITS`, `QUIT`) appears.
+# - Flips 1505..1521: `Down` x 3 moves selection from `START` to `QUIT`.
+# - Flips 1528..1530: `Return` opens the `QUIT` confirmation dialog
+#   (`CANCEL` / `OK`).
+# - Flips 1537..1539: `Down` highlights `OK`.
+# - Flips 1545..1547: `Return` confirms `OK` -> clean shutdown through
+#   DirectMusic/Miles/CRT teardown -> `ExitProcess(0)` at flip 1618.
+flip 1505 key Down down
+flip 1507 key Down up
+flip 1512 key Down down
+flip 1514 key Down up
+flip 1519 key Down down
+flip 1521 key Down up
+flip 1528 key Return down
+flip 1530 key Return up
+flip 1537 key Down down
+flip 1539 key Down up
+flip 1545 key Return down
+flip 1547 key Return up

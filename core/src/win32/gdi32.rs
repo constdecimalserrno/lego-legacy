@@ -44,6 +44,7 @@ pub const SHIMS: &[Shim] = &[
     ),
     stdcall("GDI32", "GetDeviceCaps", 2, device_caps),
     stdcall("GDI32", "GetRegionData", 3, region_data),
+    stdcall("GDI32", "GetObjectA", 3, get_object_a),
 ];
 
 /// Legacy region pseudo-handle returned by `CreateRectRgn`.
@@ -929,6 +930,12 @@ fn wrap_lines(
         lines.push(current);
     }
     lines
+}
+
+fn get_object_a(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    // GetObjectA(hgdiobj, cbBuffer, lpvObject): return 0 when no GDI bitmap/
+    // font/pen descriptor is backed by this handle.
+    Ok(0)
 }
 
 /// Implementation of `USER32.dll!DrawTextA(hdc, lpchText, cchText, lprc, format)`.

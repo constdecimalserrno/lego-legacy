@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 const E_POINTER: u32 = 0x8000_4003;
 const E_ABORT: u32 = 0x8000_4004;
 const VFW_E_NOT_FOUND: u32 = 0x8004_0216;
+const VFW_E_CANNOT_RENDER: u32 = 0x8004_0218;
 const HRESULT_ERROR_NOT_READY: u32 = 0x8007_0015;
 
 /// `EC_COMPLETE`: all data from a stream has been rendered.
@@ -35,6 +36,11 @@ pub struct FilterGraph {
     pub event_handle: u32,
     /// Queued `(event_code, param1, param2)` notifications for `IMediaEvent::GetEvent`.
     pub events: VecDeque<(u32, u32, u32)>,
+    /// `IMediaEventEx::SetNotifyWindow` / `SetNotifyFlags` target.
+    pub notify_window: u32,
+    pub notify_msg: u32,
+    pub notify_instance: u32,
+    pub notify_flags: u32,
     /// `IVideoWindow` properties.
     pub window_style: u32,
     pub owner: u32,
@@ -54,6 +60,10 @@ impl Default for FilterGraph {
         Self {
             event_handle: 0,
             events: VecDeque::new(),
+            notify_window: 0,
+            notify_msg: 0,
+            notify_instance: 0,
+            notify_flags: 0,
             window_style: DEFAULT_VIDEO_STYLE,
             owner: 0,
             message_drain: 0,
@@ -80,6 +90,10 @@ impl crate::snap::Snap for FilterGraph {
         let Self {
             event_handle,
             events,
+            notify_window,
+            notify_msg,
+            notify_instance,
+            notify_flags,
             window_style,
             owner,
             message_drain,
@@ -96,6 +110,10 @@ impl crate::snap::Snap for FilterGraph {
             v.u32(p1);
             v.u32(p2);
         });
+        v.u32(notify_window);
+        v.u32(notify_msg);
+        v.u32(notify_instance);
+        v.u32(notify_flags);
         v.u32(window_style);
         v.u32(owner);
         v.u32(message_drain);
@@ -220,7 +238,7 @@ pub static VIDEO_WINDOW: Interface = Interface {
         method("get_WindowStyle", 1, get_window_style),
         wall("put_WindowStyleEx", 1),
         wall("get_WindowStyleEx", 1),
-        wall("put_AutoShow", 1),
+        method("put_AutoShow", 1, crate::com::ok),
         wall("get_AutoShow", 1),
         wall("put_WindowState", 1),
         wall("get_WindowState", 1),
@@ -244,7 +262,7 @@ pub static VIDEO_WINDOW: Interface = Interface {
         wall("put_BorderColor", 1),
         method("get_FullScreenMode", 1, get_fullscreen_mode),
         method("put_FullScreenMode", 1, put_fullscreen_mode),
-        wall("SetWindowForeground", 1),
+        method("SetWindowForeground", 1, crate::com::ok),
         wall("NotifyOwnerMessage", 4),
         method("SetWindowPosition", 4, set_window_position),
         method("GetWindowPosition", 4, get_window_position),
@@ -256,12 +274,111 @@ pub static VIDEO_WINDOW: Interface = Interface {
     ],
 };
 
+/// `IMediaEventEx` (inherits `IMediaEvent` [0..12], adds [13..15]).
+pub static MEDIA_EVENT_EX: Interface = Interface {
+    name: "IMediaEventEx",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        wall("GetTypeInfoCount", 1),
+        wall("GetTypeInfo", 3),
+        wall("GetIDsOfNames", 5),
+        wall("Invoke", 8),
+        method("GetEventHandle", 1, get_event_handle),
+        method("GetEvent", 4, get_event),
+        wall("WaitForCompletion", 2),
+        wall("CancelDefaultHandling", 1),
+        wall("RestoreDefaultHandling", 1),
+        method("FreeEventParams", 3, crate::com::ok),
+        method("SetNotifyWindow", 3, set_notify_window),
+        method("SetNotifyFlags", 1, set_notify_flags),
+        method("GetNotifyFlags", 1, get_notify_flags),
+    ],
+};
+
+/// `IMediaSeeking` (inherits `IUnknown` [0..2], adds [3..19]).
+pub static MEDIA_SEEKING: Interface = Interface {
+    name: "IMediaSeeking",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        wall("GetCapabilities", 1),
+        wall("CheckCapabilities", 1),
+        wall("IsFormatSupported", 1),
+        wall("QueryPreferredFormat", 1),
+        wall("GetTimeFormat", 1),
+        wall("IsUsingTimeFormat", 1),
+        wall("SetTimeFormat", 1),
+        method("GetDuration", 1, seeking_get_duration),
+        method("GetStopPosition", 1, seeking_get_stop),
+        method("GetCurrentPosition", 1, seeking_get_current),
+        wall("ConvertTimeFormat", 5),
+        method("SetPositions", 4, seeking_set_positions),
+        method("GetPositions", 2, seeking_get_positions),
+        wall("GetAvailable", 2),
+        wall("SetRate", 2),
+        wall("GetRate", 1),
+        wall("GetPreroll", 1),
+    ],
+};
+
+/// `IBasicVideo` (inherits `IDispatch` [0..6], adds [7..38]).
+pub static BASIC_VIDEO: Interface = Interface {
+    name: "IBasicVideo",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        wall("GetTypeInfoCount", 1),
+        wall("GetTypeInfo", 3),
+        wall("GetIDsOfNames", 5),
+        wall("Invoke", 8),
+        wall("get_AvgTimePerFrame", 1),
+        wall("get_BitRate", 1),
+        wall("get_BitErrorRate", 1),
+        method("get_VideoWidth", 1, basic_video_width),
+        method("get_VideoHeight", 1, basic_video_height),
+        wall("put_SourceLeft", 1),
+        wall("get_SourceLeft", 1),
+        wall("put_SourceWidth", 1),
+        wall("get_SourceWidth", 1),
+        wall("put_SourceTop", 1),
+        wall("get_SourceTop", 1),
+        wall("put_SourceHeight", 1),
+        wall("get_SourceHeight", 1),
+        wall("put_DestinationLeft", 1),
+        wall("get_DestinationLeft", 1),
+        wall("put_DestinationWidth", 1),
+        wall("get_DestinationWidth", 1),
+        wall("put_DestinationTop", 1),
+        wall("get_DestinationTop", 1),
+        wall("put_DestinationHeight", 1),
+        wall("get_DestinationHeight", 1),
+        wall("SetSourcePosition", 4),
+        wall("GetSourcePosition", 4),
+        wall("SetDefaultSourcePosition", 0),
+        wall("SetDestinationPosition", 4),
+        wall("GetDestinationPosition", 4),
+        wall("SetDefaultDestinationPosition", 0),
+        method("GetVideoSize", 2, basic_video_size),
+        wall("GetVideoPaletteEntries", 4),
+        wall("GetCurrentImage", 2),
+        wall("IsUsingDefaultSource", 0),
+        wall("IsUsingDefaultDestination", 0),
+    ],
+};
+
 pub static INTERFACES: &[&Interface] = &[
     &GRAPH_BUILDER,
     &MEDIA_CONTROL,
     &MEDIA_EVENT,
+    &MEDIA_EVENT_EX,
     &MEDIA_POSITION,
+    &MEDIA_SEEKING,
     &VIDEO_WINDOW,
+    &BASIC_VIDEO,
 ];
 
 /// Create a `CLSID_FilterGraph` COM object for `CoCreateInstance`, returning
@@ -325,13 +442,28 @@ fn set_event_signalled(state: &mut State, handle: u32, value: bool) {
 }
 
 fn push_event(state: &mut State, identity: u32, code: u32, param1: u32, param2: u32) {
-    let handle = if let Some(graph) = state.filter_graphs.get_mut(&identity) {
+    let (handle, notify) = if let Some(graph) = state.filter_graphs.get_mut(&identity) {
         graph.events.push_back((code, param1, param2));
-        graph.event_handle
+        let notify = (graph.notify_window != 0 && graph.notify_flags == 0).then_some((
+            graph.notify_window,
+            graph.notify_msg,
+            graph.notify_instance,
+        ));
+        (graph.event_handle, notify)
     } else {
-        0
+        (0, None)
     };
     set_event_signalled(state, handle, true);
+    if let Some((window, message, lparam)) = notify {
+        state.messages.push_back(super::Message {
+            window,
+            message,
+            wparam: 0,
+            lparam,
+            time: 0,
+            point: state.pointer,
+        });
+    }
 }
 
 fn render_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
@@ -376,6 +508,12 @@ fn render_file(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> 
                 ),
                 caller: 0,
             });
+        }
+        Err(OpenError::UnsupportedContainer(kind)) => {
+            ctx.log.line(&format!(
+                "dshow {name} container {kind} has no installed filter (VFW_E_CANNOT_RENDER)"
+            ));
+            return Ok(VFW_E_CANNOT_RENDER);
         }
     };
     let (width, height) = movie.picture_size();
@@ -501,6 +639,7 @@ fn run(ctx: &mut Ctx<'_>, this: u32, _args: &[u32]) -> Result<u32, Stop> {
             .get_mut(&identity)
             .and_then(|g| g.movie.as_mut())
         else {
+            push_event(state, identity, EC_COMPLETE, 0, 0);
             return Ok(S_OK);
         };
         let outcome =
@@ -620,6 +759,148 @@ fn get_event(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
         ctx.state.waited_millis += u64::from(timeout);
     }
     Ok(E_ABORT)
+}
+
+fn set_notify_window(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let identity = ctx.state.com.identity(this);
+    if let Some(graph) = ctx.state.filter_graphs.get_mut(&identity) {
+        graph.notify_window = args[0];
+        graph.notify_msg = args[1];
+        graph.notify_instance = args[2];
+    }
+    Ok(S_OK)
+}
+
+fn set_notify_flags(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let identity = ctx.state.com.identity(this);
+    if let Some(graph) = ctx.state.filter_graphs.get_mut(&identity) {
+        graph.notify_flags = args[0];
+    }
+    Ok(S_OK)
+}
+
+fn get_notify_flags(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    let identity = ctx.state.com.identity(this);
+    let flags = ctx
+        .state
+        .filter_graphs
+        .get(&identity)
+        .map_or(0, |g| g.notify_flags);
+    ctx.mem.write_u32(args[0], flags).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn duration_100ns(ctx: &Ctx<'_>, this: u32) -> u64 {
+    let identity = ctx.state.com.identity(this);
+    let secs = ctx
+        .state
+        .filter_graphs
+        .get(&identity)
+        .and_then(|g| g.movie.as_ref())
+        .map_or(0.0, MoviePlayer::duration_secs);
+    (secs * 10_000_000.0).max(0.0) as u64
+}
+
+fn current_100ns(ctx: &Ctx<'_>, this: u32) -> u64 {
+    let identity = ctx.state.com.identity(this);
+    let now = ctx.declared_millis();
+    let secs = ctx
+        .state
+        .filter_graphs
+        .get(&identity)
+        .and_then(|g| g.movie.as_ref())
+        .map_or(0.0, |m| m.position_secs(now));
+    (secs * 10_000_000.0).max(0.0) as u64
+}
+
+fn seeking_get_duration(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    ctx.mem
+        .write_u64(args[0], duration_100ns(ctx, this))
+        .map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn seeking_get_stop(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    seeking_get_duration(ctx, this, args)
+}
+
+fn seeking_get_current(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    ctx.mem
+        .write_u64(args[0], current_100ns(ctx, this))
+        .map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn seeking_get_positions(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] != 0 {
+        ctx.mem
+            .write_u64(args[0], current_100ns(ctx, this))
+            .map_err(Stop::Fault)?;
+    }
+    if args[1] != 0 {
+        ctx.mem
+            .write_u64(args[1], duration_100ns(ctx, this))
+            .map_err(Stop::Fault)?;
+    }
+    Ok(S_OK)
+}
+
+fn seeking_set_positions(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // SetPositions(pCurrent, dwCurrentFlags, pStop, dwStopFlags).
+    let (p_cur, cur_flags) = (args[0], args[1]);
+    if p_cur != 0 && (cur_flags & 0x07) != 0 {
+        let pos = ctx.mem.read_u64(p_cur).map_err(Stop::Fault)?;
+        let secs = (pos as f64) / 10_000_000.0;
+        let bits = secs.to_bits();
+        return put_current_position(ctx, this, &[bits as u32, (bits >> 32) as u32]);
+    }
+    Ok(S_OK)
+}
+
+fn basic_video_dims(ctx: &Ctx<'_>, this: u32) -> (u32, u32) {
+    let identity = ctx.state.com.identity(this);
+    ctx.state
+        .filter_graphs
+        .get(&identity)
+        .and_then(|g| g.movie.as_ref())
+        .map_or((0, 0), MoviePlayer::picture_size)
+}
+
+fn basic_video_width(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    let (w, _) = basic_video_dims(ctx, this);
+    ctx.mem.write_u32(args[0], w).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn basic_video_height(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    let (_, h) = basic_video_dims(ctx, this);
+    ctx.mem.write_u32(args[0], h).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn basic_video_size(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 || args[1] == 0 {
+        return Ok(E_POINTER);
+    }
+    let (w, h) = basic_video_dims(ctx, this);
+    ctx.mem.write_u32(args[0], w).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(args[1], h).map_err(Stop::Fault)?;
+    Ok(S_OK)
 }
 
 fn get_duration(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
@@ -1067,6 +1348,70 @@ mod tests {
             assert_eq!(release_ref(ctx, graph), 0);
             assert!(ctx.state.filter_graphs.is_empty());
             assert!(ctx.state.object(h_event).is_none());
+        });
+    }
+
+    #[test]
+    fn mpeg_render_refuses_cleanly_and_media_event_ex_posts_completion_and_snaps() {
+        use super::{
+            basic_video_size, seeking_get_duration, set_notify_window, FilterGraph,
+            VFW_E_CANNOT_RENDER,
+        };
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            ctx.state.current_directory = "C:\\Game".to_owned();
+            // MPEG-1 pack start code (`00 00 01 BA`).
+            ctx.tree.declare(
+                "C:\\Game\\intro.mpg",
+                vec![0x00, 0x00, 0x01, 0xba, 0x21, 0x00],
+            );
+
+            let graph = create(ctx, &GRAPH_BUILDER).expect("create");
+            let name_at = 0x2100u32;
+            write_wide(ctx, name_at, "intro.mpg");
+            assert_eq!(
+                render_file(ctx, graph, &[name_at, 0]).unwrap(),
+                VFW_E_CANNOT_RENDER
+            );
+
+            // IMediaEventEx::SetNotifyWindow + Run with no movie posts notify_msg & EC_COMPLETE.
+            assert_eq!(
+                set_notify_window(ctx, graph, &[0x1_0010, 0x8001, 0x42]).unwrap(),
+                S_OK
+            );
+            let out = 0x2200u32;
+            assert_eq!(seeking_get_duration(ctx, graph, &[out]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u64(out).unwrap(), 0);
+            assert_eq!(basic_video_size(ctx, graph, &[out, out + 4]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), 0);
+
+            // FilterGraph::snap preserves notify window fields.
+            let mut w = Writer::new();
+            ctx.state
+                .filter_graphs
+                .get_mut(&graph)
+                .unwrap()
+                .snap(&mut w);
+            let mut restored = FilterGraph::default();
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            assert_eq!(restored.notify_window, 0x1_0010);
+            assert_eq!(restored.notify_msg, 0x8001);
+            assert_eq!(restored.notify_instance, 0x42);
+
+            assert_eq!(run(ctx, graph, &[]).unwrap(), S_OK);
+            assert!(ctx
+                .state
+                .messages
+                .iter()
+                .any(|m| m.window == 0x1_0010 && m.message == 0x8001));
+            assert_eq!(
+                get_event(ctx, graph, &[out, out + 4, out + 8, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(out).unwrap(), EC_COMPLETE);
         });
     }
 }

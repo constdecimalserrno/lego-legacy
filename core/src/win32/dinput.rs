@@ -10,7 +10,10 @@ use crate::com::{self, method, ok, wall, Interface, ADD_REF, QUERY_INTERFACE, RE
 use crate::cpu::Stop;
 use crate::guest::GuestMem;
 
-pub const SHIMS: &[Shim] = &[stdcall("DINPUT", "DirectInputCreateA", 4, create)];
+pub const SHIMS: &[Shim] = &[
+    stdcall("DINPUT", "DirectInputCreateA", 4, create),
+    stdcall("DINPUT8", "DirectInput8Create", 5, create8),
+];
 
 const DI_OK: u32 = S_OK;
 const DIERR_NOTACQUIRED: u32 = 0x8007_000c;
@@ -171,6 +174,89 @@ fn create(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     Ok(DI_OK)
 }
 
+fn create8(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // DirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter).
+    if args[4] != 0 {
+        return Ok(0x8004_0110); // CLASS_E_NOAGGREGATION
+    }
+    if args[2] == 0 || args[3] == 0 {
+        return Ok(DIERR_INVALIDPARAM);
+    }
+    let iid = com::iid_text(&com::read_iid(ctx, args[2])?);
+    if iid != "bf798030-483a-4da2-aa99-5d64ed369700" {
+        return Err(Stop::NotWritten {
+            what: format!(
+                "DINPUT8.dll!DirectInput8Create: asked for {iid}, and this call only makes \
+                 IDirectInput8A"
+            ),
+            caller: 0,
+        });
+    }
+    let object = com::create(ctx, &DIRECT_INPUT8, ComState::None).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(args[3], object).map_err(Stop::Fault)?;
+    ctx.log.line(&format!("dinput8 created at {object:#010x}"));
+    Ok(DI_OK)
+}
+
+/// `IDirectInput8A`, in slot order (`dinput.h`).
+pub static DIRECT_INPUT8: Interface = Interface {
+    name: "IDirectInput8A",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        method("CreateDevice", 3, create_device8),
+        method("EnumDevices", 4, enum_devices),
+        method("GetDeviceStatus", 1, device_status),
+        method("RunControlPanel", 2, ok),
+        method("Initialize", 2, ok),
+        wall("FindDevice", 3),
+        wall("EnumDevicesBySemantics", 5),
+        wall("ConfigureDevices", 4),
+    ],
+};
+
+/// `IDirectInputDevice8A`, in slot order (`dinput.h`). Slots 0..26 match
+/// `IDirectInputDevice2A`; slots 27..31 add DirectInput 8's action-mapping
+/// and effect-file methods.
+pub static DIRECT_INPUT_DEVICE8: Interface = Interface {
+    name: "IDirectInputDevice8A",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        method("GetCapabilities", 1, get_capabilities),
+        method("EnumObjects", 3, enum_objects),
+        method("GetProperty", 2, ok),
+        method("SetProperty", 2, ok),
+        method("Acquire", 0, acquire),
+        method("Unacquire", 0, unacquire),
+        method("GetDeviceState", 2, device_state),
+        method("GetDeviceData", 4, device_data),
+        method("SetDataFormat", 1, ok),
+        method("SetEventNotification", 1, ok),
+        method("SetCooperativeLevel", 2, set_cooperative_level),
+        method("GetObjectInfo", 3, ok),
+        method("GetDeviceInfo", 1, get_device_info),
+        method("RunControlPanel", 2, ok),
+        method("Initialize", 3, ok),
+        wall("CreateEffect", 4),
+        wall("EnumEffects", 3),
+        wall("GetEffectInfo", 2),
+        wall("GetForceFeedbackState", 1),
+        wall("SendForceFeedbackCommand", 1),
+        wall("EnumCreatedEffectObjects", 3),
+        wall("Escape", 1),
+        method("Poll", 0, ok),
+        wall("SendDeviceData", 4),
+        wall("EnumEffectsInFile", 4),
+        wall("WriteEffectToFile", 4),
+        wall("BuildActionMap", 3),
+        wall("SetActionMap", 3),
+        wall("GetImageInfo", 1),
+    ],
+};
+
 /// `IDirectInputA`, in slot order.
 pub static DIRECT_INPUT: Interface = Interface {
     name: "IDirectInputA",
@@ -226,7 +312,12 @@ pub static DIRECT_INPUT_DEVICE: Interface = Interface {
 };
 
 /// Every interface this module can hand out.
-pub static INTERFACES: &[&Interface] = &[&DIRECT_INPUT, &DIRECT_INPUT_DEVICE];
+pub static INTERFACES: &[&Interface] = &[
+    &DIRECT_INPUT,
+    &DIRECT_INPUT_DEVICE,
+    &DIRECT_INPUT8,
+    &DIRECT_INPUT_DEVICE8,
+];
 
 /// A method that has nothing to do on this machine, and says so by
 /// succeeding: there is no device to configure behind it.
@@ -238,6 +329,18 @@ const GUID_KEYBOARD: u32 = 0x6f1d_2b61;
 const GUID_MOUSE: u32 = 0x6f1d_2b60;
 
 fn create_device(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    create_device_for(ctx, args, &DIRECT_INPUT_DEVICE)
+}
+
+fn create_device8(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    create_device_for(ctx, args, &DIRECT_INPUT_DEVICE8)
+}
+
+fn create_device_for(
+    ctx: &mut Ctx<'_>,
+    args: &[u32],
+    interface: &'static Interface,
+) -> Result<u32, Stop> {
     // CreateDevice(guid, out, outer).
     let guid = ctx.mem.read_u32(args[0]).map_err(Stop::Fault)?;
     let keyboard = guid == GUID_KEYBOARD;
@@ -251,7 +354,7 @@ fn create_device(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Sto
     }
     let object = com::create(
         ctx,
-        &DIRECT_INPUT_DEVICE,
+        interface,
         ComState::Device {
             keyboard,
             exclusive: false,
@@ -482,6 +585,13 @@ fn device_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop>
     };
     let take = (size as usize).min(state.len());
     ctx.mem.write(out, &state[..take]).map_err(Stop::Fault)?;
+    if (size as usize) > take {
+        // DIMOUSESTATE2 (20 bytes) has 4 extra buttons beyond DIMOUSESTATE (16 bytes).
+        ctx.mem
+            .slice_mut(out + take as u32, (size as usize) - take)
+            .map_err(Stop::Fault)?
+            .fill(0);
+    }
     Ok(DI_OK)
 }
 
@@ -942,6 +1052,54 @@ mod tests {
                 device_state(ctx, mouse, &[16, out_mouse]).unwrap(),
                 DIERR_NOTACQUIRED_CODE
             );
+        });
+    }
+
+    #[test]
+    fn directinput8_create_and_dimousestate2_zero_fills_extra_buttons() {
+        use super::{acquire, create_device8, device_state, GUID_SYS_MOUSE};
+
+        // IID_IDirectInput8A = {bf798030-483a-4da2-aa99-5d64ed369700}
+        const IID_DI8A: [u8; 16] = [
+            0x30, 0x80, 0x79, 0xbf, 0x3a, 0x48, 0xa2, 0x4d, 0xaa, 0x99, 0x5d, 0x64, 0xed, 0x36,
+            0x97, 0x00,
+        ];
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let create8 = crate::win32::find("DINPUT8", "DirectInput8Create")
+                .expect("DINPUT8!DirectInput8Create");
+            let iid_at = ctx.state.heap.alloc(16);
+            ctx.mem.write(iid_at, &IID_DI8A).unwrap();
+            let out_di = ctx.state.heap.alloc(4);
+            assert_eq!(
+                (create8.run)(ctx, &[0x40_0000, 0x800, iid_at, out_di, 0]).unwrap(),
+                DI_OK
+            );
+            let di8 = ctx.mem.read_u32(out_di).unwrap();
+            assert_eq!(ctx.state.com.interface_of(di8), Some("IDirectInput8A"));
+
+            let guid_at = ctx.state.heap.alloc(16);
+            let out_dev = ctx.state.heap.alloc(4);
+            ctx.mem.write(guid_at, &GUID_SYS_MOUSE).unwrap();
+            assert_eq!(
+                create_device8(ctx, di8, &[guid_at, out_dev, 0]).unwrap(),
+                DI_OK
+            );
+            let dev8 = ctx.mem.read_u32(out_dev).unwrap();
+            assert_eq!(
+                ctx.state.com.interface_of(dev8),
+                Some("IDirectInputDevice8A")
+            );
+            assert_eq!(acquire(ctx, dev8, &[]).unwrap(), DI_OK);
+
+            // Fill DIMOUSESTATE2 (20 bytes) with sentinel 0xaa and verify bytes 16..20 zeroed.
+            let state2 = ctx.state.heap.alloc(20);
+            ctx.mem.write(state2, &[0xaa; 20]).unwrap();
+            ctx.state.mouse_delta = (3, -4);
+            assert_eq!(device_state(ctx, dev8, &[20, state2]).unwrap(), DI_OK);
+            assert_eq!(ctx.mem.read_u32(state2).unwrap() as i32, 3);
+            assert_eq!(ctx.mem.read_u32(state2 + 4).unwrap() as i32, -4);
+            assert_eq!(ctx.mem.slice(state2 + 16, 4).unwrap(), &[0, 0, 0, 0]);
         });
     }
 }
