@@ -21,7 +21,7 @@ pub const LEGO_ISLAND_2: Title = Title {
     name: "LEGO Island 2",
     version: env!("CARGO_PKG_VERSION"),
     // Verified empirically across live 3D LEGO Island hub (`z02LGI`, flips
-    // `8600..9200`: 600 flips in 10.00 s declared time, `guest_fps = 60.0`,
+    // `8600..9000`: 400 flips in 6.67 s declared time, `guest_fps = 60.0`,
     // `stalls = 0`, `instructions_passed = 0`, ~2.34 M insns/flip vs Pentium II
     // 450's 7.5 M/flip budget) and Skate Park minigame (`z01BPK`: 2:00 timer
     // ticks at exact 60-flip / 1.00 s intervals, #432). Cold-boot MPEG-1 FMVs
@@ -174,7 +174,10 @@ pub const LEGO_ISLAND_2: Title = Title {
                 description: "Clear LEGO Island, Castle Island, Adventurers' Island, and Ogel Island to defeat the Brickster and reach Credits.",
             },
         ],
-        save_files: &["_data\\SaveDef.lgo", "_data\\Save00.lgo"],
+        // `_data\SaveDef.lgo` is written on boot/exit, `_data\Save00.lgo`..`Save06.lgo`
+        // on manual `PAUSE -> SAVE`, and `_data\Settings.set` (92 B) when changing
+        // options under `OPTIONS` (stays read-only when options are untouched).
+        save_files: &["_data\\SaveDef.lgo", "_data\\Save00.lgo", "_data\\Settings.set"],
     },
 };
 

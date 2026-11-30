@@ -33,50 +33,7 @@ const RELOAD_BUDGET: u64 = 12_000_000_000;
 const PROFILE_DIR_REL: &str = "profile/C/PROGRAM FILES/LEGO MEDIA/LEGO ISLAND 2/_DATA";
 const SAVE_LEN: usize = 334_988;
 const SAVE_HEADER: &[u8; 4] = b"\x66\x6a\x03\x00";
-
-const RELOAD_SAVE_ROUTE: &str = "\
-#lego-legacy-route 1
-flip 580 key Space down
-flip 582 key Space up
-flip 600 down left
-flip 602 up left
-flip 2105 key Return down
-flip 2107 key Return up
-flip 2115 key Down down
-flip 2117 key Down up
-flip 2123 key Return down
-flip 2125 key Return up
-flip 2135 key Return down
-flip 2137 key Return up
-flip 2145 key Down down
-flip 2147 key Down up
-flip 2155 key Return down
-flip 2157 key Return up
-flip 6510 key Left down
-flip 6535 key Left up
-flip 6550 key Escape down
-flip 6552 key Escape up
-flip 6560 key Up down
-flip 6562 key Up up
-flip 6570 key Return down
-flip 6572 key Return up
-flip 6582 key Down down
-flip 6584 key Down up
-flip 6592 key Return down
-flip 6594 key Return up
-flip 8320 key Down down
-flip 8322 key Down up
-flip 8328 key Down down
-flip 8330 key Down up
-flip 8336 key Down down
-flip 8338 key Down up
-flip 8344 key Return down
-flip 8346 key Return up
-flip 8354 key Down down
-flip 8356 key Down up
-flip 8364 key Return down
-flip 8366 key Return up
-";
+const HUB_SNAP_FLIP: u64 = 11_150;
 
 struct TempDir(PathBuf);
 
@@ -123,74 +80,111 @@ fn pcm_in_flip_window(host: &Headless, min_flip: u64, max_flip: u64) -> Vec<i16>
         .collect()
 }
 
+struct SnapshotBaseline<'a> {
+    finish: &'a Finish,
+    digest: &'a str,
+    audio_blocks: &'a [Vec<i16>],
+    audio_flips: &'a [u64],
+}
+
+fn assert_cold_restore_matches(
+    tag: &str,
+    route: &Route,
+    budget: u64,
+    snap_flip: u64,
+    snap: &[u8],
+    expected: &SnapshotBaseline<'_>,
+) {
+    let data_root = TempDir::new(&format!("{tag}-restore"));
+    let mut host_b = Headless::new();
+    let mut machine_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
+    machine_b.load_title(&LEGO_ISLAND_2).expect("load title");
+    machine_b.route = Some(route.clone());
+    machine_b.tree.set_profile(data_root.path().join("b"));
+    machine_b.restore_v2(snap).expect("cold restore LLSNAP v2");
+    let mut log_b = RunLog::create(&format!("{tag}-b"), Trace::Off).expect("log");
+    let _dir_b = TempDir(log_b.dir().to_path_buf());
+    let finish_b = machine_b.run(&mut host_b, &mut log_b, budget);
+    drop(log_b);
+
+    assert_eq!(&finish_b, expected.finish, "{tag} snap finish");
+    assert_eq!(
+        machine_b.state_digest(),
+        expected.digest,
+        "{tag} snap digest"
+    );
+    assert!(
+        !host_b.audio_blocks.is_empty() && host_b.audio_blocks.len() < expected.audio_blocks.len(),
+        "{tag}: restored run must mix a non-empty strict suffix of PCM audio"
+    );
+    assert_eq!(
+        expected.audio_blocks.len(),
+        expected.audio_flips.len(),
+        "{tag}: baseline audio_blocks/audio_flips length match"
+    );
+    let split = expected.audio_blocks.len() - host_b.audio_blocks.len();
+    assert!(
+        expected.audio_flips[split] >= snap_flip,
+        "{tag}: first post-restore block flip {} precedes snap_flip {snap_flip}",
+        expected.audio_flips[split]
+    );
+    assert!(
+        split == 0 || expected.audio_flips[split - 1] <= snap_flip,
+        "{tag}: last pre-restore block flip {} exceeds snap_flip {snap_flip}",
+        expected.audio_flips[split - 1]
+    );
+    let shifted_flips: Vec<u64> = host_b.audio_flips.iter().map(|&f| f + snap_flip).collect();
+    assert_eq!(
+        shifted_flips.as_slice(),
+        &expected.audio_flips[split..],
+        "{tag}: post-restore audio block flips align with baseline"
+    );
+    assert_eq!(
+        host_b.audio_blocks.as_slice(),
+        &expected.audio_blocks[split..],
+        "{tag}: mixed PCM audio after LLSNAP v2 restore is bit-exact"
+    );
+}
+
 fn assert_snapshot_round_trip(
     tag: &str,
     route: &Route,
     budget: u64,
     snap_flip: u64,
-    expected_finish: &Finish,
-    expected_digest: &str,
-    expected_audio: &[Vec<i16>],
+    expected: &SnapshotBaseline<'_>,
 ) {
-    let data_root =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&data_root);
+    let data_root = TempDir::new(&format!("{tag}-capture"));
 
     let mut host_a = Headless::new();
     let mut machine_a = Machine::new(&LEGO_ISLAND_2, &mut host_a).expect("machine");
     machine_a.load_title(&LEGO_ISLAND_2).expect("load title");
     machine_a.route = Some(route.clone());
     machine_a.snapshot_every = Some(snap_flip);
-    machine_a.tree.set_profile(data_root.join("a"));
+    machine_a.tree.set_profile(data_root.path().join("a"));
     let mut log_a = RunLog::create(&format!("{tag}-a"), Trace::Off).expect("log");
-    let dir_a = log_a.dir().to_path_buf();
+    let dir_a = TempDir(log_a.dir().to_path_buf());
     let finish_a = machine_a.run(&mut host_a, &mut log_a, budget);
-    assert_eq!(&finish_a, expected_finish, "{tag} baseline finish");
+    drop(log_a);
+    assert_eq!(&finish_a, expected.finish, "{tag} baseline finish");
     assert_eq!(
         machine_a.state_digest(),
-        expected_digest,
+        expected.digest,
         "{tag} baseline digest"
     );
     assert_eq!(
         host_a.audio_blocks.as_slice(),
-        expected_audio,
+        expected.audio_blocks,
         "{tag} baseline audio"
     );
-    let snap = std::fs::read(dir_a.join(format!("flip-{snap_flip}.snapshot")))
+    assert_eq!(
+        host_a.audio_flips.as_slice(),
+        expected.audio_flips,
+        "{tag} baseline audio flips"
+    );
+    let snap = std::fs::read(dir_a.path().join(format!("flip-{snap_flip}.snapshot")))
         .unwrap_or_else(|e| panic!("{tag}: read flip-{snap_flip}.snapshot: {e}"));
 
-    let mut host_b = Headless::new();
-    let mut machine_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
-    machine_b.load_title(&LEGO_ISLAND_2).expect("load title");
-    machine_b.route = Some(route.clone());
-    machine_b.tree.set_profile(data_root.join("b"));
-    machine_b.restore_v2(&snap).expect("cold restore LLSNAP v2");
-    let mut log_b = RunLog::create(&format!("{tag}-b"), Trace::Off).expect("log");
-    let dir_b = log_b.dir().to_path_buf();
-    let finish_b = machine_b.run(&mut host_b, &mut log_b, budget);
-
-    assert_eq!(&finish_b, expected_finish, "{tag} snap finish");
-    assert_eq!(
-        machine_b.state_digest(),
-        expected_digest,
-        "{tag} snap digest"
-    );
-    assert!(
-        !host_b.audio_blocks.is_empty() && host_b.audio_blocks.len() < expected_audio.len(),
-        "{tag}: restored run must mix a non-empty strict suffix of PCM audio"
-    );
-    let split = expected_audio.len() - host_b.audio_blocks.len();
-    assert_eq!(
-        host_b.audio_blocks.as_slice(),
-        &expected_audio[split..],
-        "{tag}: mixed PCM audio after LLSNAP v2 restore is bit-exact"
-    );
-
-    drop(log_a);
-    drop(log_b);
-    let _ = std::fs::remove_dir_all(dir_a);
-    let _ = std::fs::remove_dir_all(dir_b);
-    let _ = std::fs::remove_dir_all(&data_root);
+    assert_cold_restore_matches(tag, route, budget, snap_flip, &snap, expected);
 }
 
 fn route_path(name: &str) -> PathBuf {
@@ -552,9 +546,12 @@ fn assert_first_light_snapshot(label: &str, snap_flip: u64) {
         &route,
         FIRST_LIGHT_BUDGET,
         snap_flip,
-        &baseline.finish,
-        &baseline.digest,
-        &baseline.host.audio_blocks,
+        &SnapshotBaseline {
+            finish: &baseline.finish,
+            digest: &baseline.digest,
+            audio_blocks: &baseline.host.audio_blocks,
+            audio_flips: &baseline.host.audio_flips,
+        },
     );
 }
 
@@ -629,6 +626,10 @@ flip 2300 key Return up
         log_text.contains("MP3DEC.ASI"),
         "expected Mp3dec.asi plugin load in run log"
     );
+    assert!(
+        log_text.contains("Settings.set, 92 bytes"),
+        "changing OPTIONS -> SOUND should persist _data\\Settings.set (92 bytes)"
+    );
 
     // Window after flip 2190 is strictly past the ~400ms menu click and inside
     // active MP3 speech playback (`LECSIN09.mp3` via `Mp3dec.asi`).
@@ -646,9 +647,12 @@ flip 2300 key Return up
         &route,
         FIRST_LIGHT_BUDGET,
         2_195,
-        &finish1,
-        &digest1,
-        &host1.audio_blocks,
+        &SnapshotBaseline {
+            finish: &finish1,
+            digest: &digest1,
+            audio_blocks: &host1.audio_blocks,
+            audio_flips: &host1.audio_flips,
+        },
     );
 }
 
@@ -1041,6 +1045,7 @@ fn all_four_retail_mpg_movies_decode_video_and_mp2_audio() {
 struct HubRun {
     ran: testkit::Ran,
     save00: Vec<u8>,
+    snap_mid_skate_park: Vec<u8>,
 }
 
 fn read_save00(data_root: &std::path::Path) -> Vec<u8> {
@@ -1061,6 +1066,7 @@ fn hub_run() -> Option<&'static HubRun> {
         let cli = Cli {
             route: Some(route_path("lego-island-hub.route")),
             data_root: Some(data_root.path().to_path_buf()),
+            snapshot_every: Some(HUB_SNAP_FLIP),
             trace: Trace::Off,
             ..Cli::default()
         };
@@ -1071,7 +1077,15 @@ fn hub_run() -> Option<&'static HubRun> {
             HUB_BUDGET,
         );
         let save00 = read_save00(data_root.path());
-        Some(HubRun { ran, save00 })
+        let snap_path = ran.dir.join(format!("flip-{HUB_SNAP_FLIP}.snapshot"));
+        let snap_mid_skate_park = std::fs::read(&snap_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", snap_path.display()));
+        let _ = std::fs::remove_file(&snap_path);
+        Some(HubRun {
+            ran,
+            save00,
+            snap_mid_skate_park,
+        })
     })
     .as_ref()
 }
@@ -1181,14 +1195,11 @@ fn lego_island_hub_persists_save_and_reloads_across_cold_restart() {
     std::fs::create_dir_all(&save_dir).expect("create cold-reload profile dir");
     std::fs::write(save_dir.join("SAVE00.LGO"), &hub.save00).expect("seed persisted SAVE00.LGO");
 
-    let reload_route = reload_root.path().join("reload-save.route");
-    std::fs::write(&reload_route, RELOAD_SAVE_ROUTE).expect("write reload route");
-
     let reloaded = testkit::run_on(
         Headless::new().keeping(&[2_130, 6_535]),
         &LEGO_ISLAND_2,
         &Cli {
-            route: Some(reload_route),
+            route: Some(route_path("reload-save.route")),
             data_root: Some(reload_root.path().to_path_buf()),
             trace: Trace::Off,
             ..Cli::default()
@@ -1233,13 +1244,17 @@ fn lego_island_hub_mid_skate_park_snapshot_round_trips_bit_exact() {
         return;
     };
     let route = Route::load(&route_path("lego-island-hub.route")).expect("load playable route");
-    assert_snapshot_round_trip(
+    assert_cold_restore_matches(
         "li2-hub-skate-park",
         &route,
         HUB_BUDGET,
-        11_150,
-        &hub.ran.finish,
-        &hub.ran.digest,
-        &hub.ran.host.audio_blocks,
+        HUB_SNAP_FLIP,
+        &hub.snap_mid_skate_park,
+        &SnapshotBaseline {
+            finish: &hub.ran.finish,
+            digest: &hub.ran.digest,
+            audio_blocks: &hub.ran.host.audio_blocks,
+            audio_flips: &hub.ran.host.audio_flips,
+        },
     );
 }

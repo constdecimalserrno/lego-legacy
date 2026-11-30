@@ -1,0 +1,60 @@
+#lego-legacy-route 1
+# LEGO Island 2 cold-restart save reload route (expects `_data\Save00.lgo`
+# already present in the profile directory from `lego-island-hub.route`):
+# cold boot -> MPEG-1 intro FMVs -> 3D Main Menu (`Menu.dls`) -> `START` ->
+# `LOAD GAME` -> Slot 1 (`LI-PIZZA DELIVERY-1/100`) -> `OK` -> loads directly
+# into `z02LGI` LEGO Island 3D hub (`LI2 Town Custom.dls`, skipping the
+# opening cutscene) -> move Pepper left -> `PAUSE -> QUIT -> OK` -> Main Menu
+# (`Menu.dls`) -> `QUIT -> OK` -> clean `ExitProcess(0)` (#432).
+#
+# Sequence:
+# - Flips 1..602: `LegoSoftware.mpg` completes naturally; `SDLogo.mpg` skipped
+#   via `Space` (580); `IntroFMV.mpg` skipped via click (600).
+# - Flips 2105..2157: `MAIN MENU` -> `START` -> `Down` (`LOAD GAME`) ->
+#   `Return` (shows Slot 1 `LI-PIZZA DELIVERY-1/100` at flip 2130) -> `Return`
+#   -> `Down` (`OK`) -> `Return` loads `z02LGI` directly at saved position.
+# - Flips 6510..6535: Pepper runs/vaults left across the Skate Park courtyard.
+# - Flips 6550..6594: `PAUSE` -> `Up` (`QUIT`) -> `Return` -> `Down` (`OK`) ->
+#   `Return` reloads `MAIN MENU` (`Menu.dls`).
+# - Flips 8320..8366: `MAIN MENU` -> `Down` x 3 (`QUIT`) -> `Return` ->
+#   `Down` (`OK`) -> `Return` -> clean `ExitProcess(0)`.
+flip 580 key Space down
+flip 582 key Space up
+flip 600 down left
+flip 602 up left
+flip 2105 key Return down
+flip 2107 key Return up
+flip 2115 key Down down
+flip 2117 key Down up
+flip 2123 key Return down
+flip 2125 key Return up
+flip 2135 key Return down
+flip 2137 key Return up
+flip 2145 key Down down
+flip 2147 key Down up
+flip 2155 key Return down
+flip 2157 key Return up
+flip 6510 key Left down
+flip 6535 key Left up
+flip 6550 key Escape down
+flip 6552 key Escape up
+flip 6560 key Up down
+flip 6562 key Up up
+flip 6570 key Return down
+flip 6572 key Return up
+flip 6582 key Down down
+flip 6584 key Down up
+flip 6592 key Return down
+flip 6594 key Return up
+flip 8320 key Down down
+flip 8322 key Down up
+flip 8328 key Down down
+flip 8330 key Down up
+flip 8336 key Down down
+flip 8338 key Down up
+flip 8344 key Return down
+flip 8346 key Return up
+flip 8354 key Down down
+flip 8356 key Down up
+flip 8364 key Return down
+flip 8366 key Return up

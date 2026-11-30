@@ -4384,26 +4384,38 @@ mod tests {
                 super::capture_state_block(ctx, dev, &[0xdead_beef]).unwrap(),
                 super::DDERR_INVALIDPARAMS
             );
-            assert_eq!(super::set_render_state(ctx, dev, &[22, 2]).unwrap(), S_OK);
             assert_eq!(
-                super::set_texture_stage_state(ctx, dev, &[0, 16, 1]).unwrap(),
+                super::set_render_state(ctx, dev, &[super::rs::CULLMODE, 2]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                super::set_texture_stage_state(ctx, dev, &[0, super::tss::MAGFILTER, 1]).unwrap(),
                 S_OK
             );
             assert_eq!(super::capture_state_block(ctx, dev, &[sb]).unwrap(), S_OK);
-            assert_eq!(super::set_render_state(ctx, dev, &[22, 3]).unwrap(), S_OK);
             assert_eq!(
-                super::set_texture_stage_state(ctx, dev, &[0, 16, 2]).unwrap(),
+                super::set_render_state(ctx, dev, &[super::rs::CULLMODE, 3]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                super::set_texture_stage_state(ctx, dev, &[0, super::tss::MAGFILTER, 2]).unwrap(),
                 S_OK
             );
             assert_eq!(super::apply_state_block(ctx, dev, &[sb]).unwrap(), S_OK);
-            assert_eq!(super::get_render_state(ctx, dev, &[22, out]).unwrap(), S_OK);
+            assert_eq!(
+                super::get_render_state(ctx, dev, &[super::rs::CULLMODE, out]).unwrap(),
+                S_OK
+            );
             assert_eq!(ctx.mem.read_u32(out).unwrap(), 2);
             assert_eq!(
-                super::get_texture_stage_state(ctx, dev, &[0, 16, out]).unwrap(),
+                super::get_texture_stage_state(ctx, dev, &[0, super::tss::MAGFILTER, out]).unwrap(),
                 S_OK
             );
             assert_eq!(ctx.mem.read_u32(out).unwrap(), 1);
-            assert_eq!(super::set_render_state(ctx, dev, &[22, 1]).unwrap(), S_OK);
+            assert_eq!(
+                super::set_render_state(ctx, dev, &[super::rs::CULLMODE, 1]).unwrap(),
+                S_OK
+            );
 
             // LLSNAP v2 Snap round-trip preserves captured pixel state blocks.
             let mut w = Writer::new();
@@ -4482,64 +4494,89 @@ mod tests {
             let px = ctx.mem.read_u32(pixels + (3 * 16 + 3) * 4).unwrap();
             assert_eq!(px & 0x00ff_ffff, 0x0000_ff00);
 
-            // IDirect3DDevice7::DrawIndexedPrimitive draws an indexed bottom-right red triangle.
-            let idx_verts = ctx.state.heap.alloc(60);
-            let br_tri: [[f32; 4]; 3] = [
-                [1.0, 1.0, 0.5, 1.0],
-                [1.0, -1.0, 0.5, 1.0],
-                [-1.0, -1.0, 0.5, 1.0],
+            // IDirect3DDevice7::DrawIndexedPrimitive draws a non-identity indexed
+            // bottom-right red triangle from a 4-vertex buffer (skipping decoy vertex 0).
+            let idx_verts = ctx.state.heap.alloc(80);
+            let br_verts: [([f32; 4], u32); 4] = [
+                ([-1.0, 1.0, 0.5, 1.0], 0xff00_00ff), // decoy vertex 0 (blue, unreferenced)
+                ([1.0, 1.0, 0.5, 1.0], 0xffff_0000),
+                ([1.0, -1.0, 0.5, 1.0], 0xffff_0000),
+                ([-1.0, -1.0, 0.5, 1.0], 0xffff_0000),
             ];
-            for (i, v) in br_tri.iter().enumerate() {
+            for (i, (v, col)) in br_verts.iter().enumerate() {
                 let base = idx_verts + (i as u32) * 20;
                 for (j, f) in v.iter().enumerate() {
                     ctx.mem
                         .write_u32(base + (j as u32) * 4, f.to_bits())
                         .unwrap();
                 }
-                ctx.mem.write_u32(base + 16, 0xffff_0000).unwrap(); // red
+                ctx.mem.write_u32(base + 16, *col).unwrap();
             }
             let indices = ctx.state.heap.alloc(6);
-            for (i, idx) in [0u16, 1, 2].iter().enumerate() {
+            for (i, idx) in [3u16, 1, 2].iter().enumerate() {
                 ctx.mem.write_u16(indices + (i as u32) * 2, *idx).unwrap();
             }
+            let br_px_addr = pixels + (12 * 16 + 12) * 4;
             assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
             assert_eq!(
-                super::draw_indexed_primitive7(ctx, dev, &[4, 0x046, idx_verts, 3, indices, 3, 0])
+                super::draw_indexed_primitive7(ctx, dev, &[4, 0x046, idx_verts, 4, indices, 3, 0])
                     .unwrap(),
                 S_OK
             );
             assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
-            let px_br = ctx.mem.read_u32(pixels + (12 * 16 + 12) * 4).unwrap();
-            assert_eq!(px_br & 0x00ff_ffff, 0x00ff_0000);
+            assert_eq!(
+                ctx.mem.read_u32(br_px_addr).unwrap() & 0x00ff_ffff,
+                0x00ff_0000
+            );
 
             // FOGENABLE=1 with D3DFOG_NONE table/vertex modes and no D3DFVF_SPECULAR
             // defaults missing specular alpha to 1.0 (unattenuated), while non-zero
-            // table/vertex fog modes still wall cleanly.
-            assert_eq!(super::set_render_state(ctx, dev, &[28, 1]).unwrap(), S_OK);
+            // table or vertex fog modes still wall cleanly with Stop::NotWritten.
+            ctx.mem.write_u32(br_px_addr, 0).unwrap();
             assert_eq!(
-                super::set_render_state(ctx, dev, &[34, 0x0000_00ff]).unwrap(),
+                super::set_render_state(ctx, dev, &[super::rs::FOGENABLE, 1]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                super::set_render_state(ctx, dev, &[super::rs::FOGCOLOR, 0x0000_00ff]).unwrap(),
                 S_OK
             );
             assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
             assert_eq!(
-                super::draw_indexed_primitive7(ctx, dev, &[4, 0x046, idx_verts, 3, indices, 3, 0])
+                super::draw_indexed_primitive7(ctx, dev, &[4, 0x046, idx_verts, 4, indices, 3, 0])
                     .unwrap(),
                 S_OK
             );
             assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
-            let px_fog = ctx.mem.read_u32(pixels + (12 * 16 + 12) * 4).unwrap();
-            assert_eq!(px_fog & 0x00ff_ffff, 0x00ff_0000);
-            assert_eq!(super::set_render_state(ctx, dev, &[35, 3]).unwrap(), S_OK);
-            assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
-            assert!(super::draw_indexed_primitive7(
-                ctx,
-                dev,
-                &[4, 0x046, idx_verts, 3, indices, 3, 0]
-            )
-            .is_err());
-            assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
-            assert_eq!(super::set_render_state(ctx, dev, &[35, 0]).unwrap(), S_OK);
-            assert_eq!(super::set_render_state(ctx, dev, &[28, 0]).unwrap(), S_OK);
+            assert_eq!(
+                ctx.mem.read_u32(br_px_addr).unwrap() & 0x00ff_ffff,
+                0x00ff_0000
+            );
+
+            for mode_rs in [super::rs::FOGTABLEMODE, super::rs::FOGVERTEXMODE] {
+                assert_eq!(
+                    super::set_render_state(ctx, dev, &[mode_rs, 3]).unwrap(),
+                    S_OK
+                );
+                assert_eq!(super::begin_scene(ctx, dev, &[]).unwrap(), S_OK);
+                assert!(matches!(
+                    super::draw_indexed_primitive7(
+                        ctx,
+                        dev,
+                        &[4, 0x046, idx_verts, 4, indices, 3, 0]
+                    ),
+                    Err(super::Stop::NotWritten { ref what, .. }) if what.contains("fog")
+                ));
+                assert_eq!(super::end_scene(ctx, dev, &[]).unwrap(), S_OK);
+                assert_eq!(
+                    super::set_render_state(ctx, dev, &[mode_rs, 0]).unwrap(),
+                    S_OK
+                );
+            }
+            assert_eq!(
+                super::set_render_state(ctx, dev, &[super::rs::FOGENABLE, 0]).unwrap(),
+                S_OK
+            );
 
             // ProcessVertices transforms XYZ | DIFFUSE | TEX1 (0x142, 24 B) into
             // XYZRHW | DIFFUSE | TEX1 (0x144, 28 B) through WVP + viewport7 and preserves diffuse/UV.
