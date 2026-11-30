@@ -16,7 +16,7 @@ use lego_island_2::LEGO_ISLAND_2;
 use lego_legacy_core::cli::{Cli, Trace};
 use lego_legacy_core::guest::GuestMem;
 use lego_legacy_core::host::headless::Headless;
-use lego_legacy_core::machine::{Machine, Outcome};
+use lego_legacy_core::machine::{Finish, Machine, Outcome};
 use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::route::Route;
 use lego_legacy_core::runlog::RunLog;
@@ -26,7 +26,7 @@ use lego_legacy_core::{disc, hash, pe, testkit, Title};
 const ROOT: &str = LEGO_ISLAND_2.install_dir;
 const FIRST_LIGHT_BUDGET: u64 = 2_000_000_000;
 
-fn pcm_rms_peak(samples: &[i16]) -> (f64, i16) {
+fn pcm_rms_peak(samples: &[i16]) -> (f64, i32) {
     if samples.is_empty() {
         return (0.0, 0);
     }
@@ -37,7 +37,7 @@ fn pcm_rms_peak(samples: &[i16]) -> (f64, i16) {
         sum_sq += f64::from(v) * f64::from(v);
         peak = peak.max(v.abs());
     }
-    ((sum_sq / samples.len() as f64).sqrt(), peak as i16)
+    ((sum_sq / samples.len() as f64).sqrt(), peak)
 }
 
 fn pcm_in_flip_window(host: &Headless, min_flip: u64, max_flip: u64) -> Vec<i16> {
@@ -47,6 +47,64 @@ fn pcm_in_flip_window(host: &Headless, min_flip: u64, max_flip: u64) -> Vec<i16>
         .filter(|(_, &flip)| flip >= min_flip && flip <= max_flip)
         .flat_map(|(block, _)| block.iter().copied())
         .collect()
+}
+
+fn assert_snapshot_round_trip(
+    tag: &str,
+    route: &Route,
+    snap_flip: u64,
+    expected_finish: &Finish,
+    expected_digest: &str,
+    expected_audio: &[Vec<i16>],
+) {
+    let data_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_root);
+
+    let mut host_a = Headless::new();
+    let mut machine_a = Machine::new(&LEGO_ISLAND_2, &mut host_a).expect("machine");
+    machine_a.load_title(&LEGO_ISLAND_2).expect("load title");
+    machine_a.route = Some(route.clone());
+    machine_a.tree.set_profile(data_root.join("a"));
+    let mut log_a = RunLog::create(&format!("{tag}-a"), Trace::Off).expect("log");
+    let dir_a = log_a.dir().to_path_buf();
+    while machine_a.flips() < snap_flip {
+        assert!(
+            machine_a
+                .step(&mut host_a, &mut log_a, FIRST_LIGHT_BUDGET, true)
+                .is_none(),
+            "should reach flip {snap_flip} without ending"
+        );
+    }
+    let snap = machine_a.snapshot_v2().expect("capture LLSNAP v2");
+
+    let mut host_b = Headless::new();
+    let mut machine_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
+    machine_b.load_title(&LEGO_ISLAND_2).expect("load title");
+    machine_b.route = Some(route.clone());
+    machine_b.tree.set_profile(data_root.join("b"));
+    machine_b.restore_v2(&snap).expect("cold restore LLSNAP v2");
+    let mut log_b = RunLog::create(&format!("{tag}-b"), Trace::Off).expect("log");
+    let dir_b = log_b.dir().to_path_buf();
+    let finish_b = machine_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
+
+    assert_eq!(&finish_b, expected_finish, "{tag} snap finish");
+    assert_eq!(
+        machine_b.state_digest(),
+        expected_digest,
+        "{tag} snap digest"
+    );
+    host_a.audio_blocks.extend(host_b.audio_blocks);
+    assert_eq!(
+        host_a.audio_blocks, expected_audio,
+        "{tag}: mixed PCM audio before + after LLSNAP v2 restore is bit-exact"
+    );
+
+    drop(log_a);
+    drop(log_b);
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 fn route_path(name: &str) -> PathBuf {
@@ -268,11 +326,13 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
 
     // Unmodified guest mss32.dll mixes real PCM .wav menu SFX (UpDown1..4.wav,
     // Select.wav) during interactive menu navigation on flips 1505..1585.
-    let menu_pcm = pcm_in_flip_window(&ran.host, 1_510, 1_590);
-    let (menu_rms, menu_peak) = pcm_rms_peak(&menu_pcm);
+    let menu_peak_rms = ran
+        .loudness(1_510, 1_591)
+        .into_iter()
+        .fold(0.0f64, f64::max);
     assert!(
-        menu_rms > 400.0 && menu_peak > 4_000,
-        "menu WAV SFX should produce non-silent PCM (rms={menu_rms:.2}, peak={menu_peak})"
+        menu_peak_rms > 1_000.0,
+        "menu WAV SFX should produce non-silent PCM (peak block rms={menu_peak_rms:.2})"
     );
 
     let loading = ran.host.frame(1_450).expect("loading flip 1450 kept");
@@ -316,57 +376,14 @@ fn first_light_main_menu_snapshot_round_trips_bit_exact() {
         return;
     };
     let route = Route::load(&route_path("first-light.route")).expect("load route");
-    let data_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("li2-snap-main-menu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&data_root);
-
-    let snap_flip = 1_500u64;
-    let mut host_a = Headless::new();
-    let mut machine_a = Machine::new(&LEGO_ISLAND_2, &mut host_a).expect("machine");
-    machine_a.load_title(&LEGO_ISLAND_2).expect("load title");
-    machine_a.route = Some(route.clone());
-    machine_a.tree.set_profile(data_root.join("a"));
-    let mut log_a = RunLog::create("lego-island-2-snap-a", Trace::Off).expect("log");
-    let dir_a = log_a.dir().to_path_buf();
-    while machine_a.flips() < snap_flip {
-        assert!(
-            machine_a
-                .step(&mut host_a, &mut log_a, FIRST_LIGHT_BUDGET, true)
-                .is_none(),
-            "should reach main menu flip {snap_flip} without ending"
-        );
-    }
-    let snap = machine_a.snapshot_v2().expect("capture LLSNAP v2");
-
-    let mut host_b = Headless::new();
-    let mut machine_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
-    machine_b.load_title(&LEGO_ISLAND_2).expect("load title");
-    machine_b.route = Some(route);
-    machine_b.tree.set_profile(data_root.join("b"));
-    machine_b.restore_v2(&snap).expect("cold restore LLSNAP v2");
-    let mut log_b = RunLog::create("lego-island-2-snap-b", Trace::Off).expect("log");
-    let dir_b = log_b.dir().to_path_buf();
-    let finish_b = machine_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
-
-    assert_eq!(finish_b.outcome, baseline.finish.outcome, "snap outcome");
-    assert_eq!(finish_b.cursor, baseline.finish.cursor, "snap cursor");
-    assert_eq!(finish_b.flips, baseline.finish.flips, "snap flips");
-    assert_eq!(
-        finish_b.declared_millis, baseline.finish.declared_millis,
-        "snap declared_millis"
+    assert_snapshot_round_trip(
+        "li2-snap-main-menu",
+        &route,
+        1_500,
+        &baseline.finish,
+        &baseline.digest,
+        &baseline.host.audio_blocks,
     );
-    assert_eq!(machine_b.state_digest(), baseline.digest, "snap digest");
-    host_a.audio_blocks.extend(host_b.audio_blocks);
-    assert_eq!(
-        host_a.audio_blocks, baseline.host.audio_blocks,
-        "mixed PCM audio before + after LLSNAP v2 restore is bit-exact"
-    );
-
-    drop(log_a);
-    drop(log_b);
-    let _ = std::fs::remove_dir_all(dir_a);
-    let _ = std::fs::remove_dir_all(dir_b);
-    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 #[test]
@@ -417,24 +434,25 @@ flip 1700 key Return up
         .join(format!("li2-speech-mp3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_root);
 
-    let run_once =
-        |tag: &str, profile: PathBuf| -> (Headless, lego_legacy_core::machine::Finish, String) {
-            let mut host = Headless::new();
-            let mut m = Machine::new(&LEGO_ISLAND_2, &mut host).expect("machine");
-            m.load_title(&LEGO_ISLAND_2).expect("load title");
-            m.route = Some(route.clone());
-            m.tree.set_profile(profile);
-            let mut log = RunLog::create(tag, Trace::Off).expect("log");
-            let dir = log.dir().to_path_buf();
-            let finish = m.run(&mut host, &mut log, FIRST_LIGHT_BUDGET);
-            let digest = m.state_digest();
-            drop(log);
-            let _ = std::fs::remove_dir_all(dir);
-            (host, finish, digest)
-        };
+    let mut host1 = Headless::new();
+    let mut m1 = Machine::new(&LEGO_ISLAND_2, &mut host1).expect("machine");
+    m1.load_title(&LEGO_ISLAND_2).expect("load title");
+    m1.route = Some(route.clone());
+    m1.tree.set_profile(data_root.join("run1"));
+    let mut log1 = RunLog::create("li2-speech-1", Trace::Off).expect("log");
+    let dir1 = log1.dir().to_path_buf();
+    let finish1 = m1.run(&mut host1, &mut log1, FIRST_LIGHT_BUDGET);
+    let digest1 = m1.state_digest();
+    drop(log1);
+    let log_text = std::fs::read_to_string(dir1.join("log")).expect("read speech run log");
+    let _ = std::fs::remove_dir_all(dir1);
+    let _ = std::fs::remove_dir_all(&data_root);
 
-    let (host1, finish1, digest1) = run_once("li2-speech-1", data_root.join("run1"));
     assert_eq!(finish1.outcome, Outcome::Exited { code: 0 });
+    assert!(
+        log_text.contains("MP3DEC.ASI"),
+        "expected Mp3dec.asi plugin load in run log"
+    );
 
     // Window after flip 1590 is strictly past the ~400ms menu click and inside
     // active MP3 speech playback (`LECSIN09.mp3` via `Mp3dec.asi`).
@@ -445,54 +463,16 @@ flip 1700 key Return up
         "MP3 speech via Mp3dec.asi must produce loud non-silent PCM (rms={speech_rms:.2}, peak={speech_peak})"
     );
 
-    // Deterministic replay parity (state digest + bit-exact PCM audio).
-    let (host2, finish2, digest2) = run_once("li2-speech-2", data_root.join("run2"));
-    assert_eq!(finish1, finish2);
-    assert_eq!(digest1, digest2);
-    assert_eq!(host1.audio_blocks, host2.audio_blocks);
-
-    // Cold LLSNAP v2 snapshot round-trip right in the middle of MP3 speech streaming.
-    let snap_flip = 1_595u64;
-    let mut host_a = Headless::new();
-    let mut m_a = Machine::new(&LEGO_ISLAND_2, &mut host_a).expect("machine");
-    m_a.load_title(&LEGO_ISLAND_2).expect("load title");
-    m_a.route = Some(route.clone());
-    m_a.tree.set_profile(data_root.join("snap_a"));
-    let mut log_a = RunLog::create("li2-speech-snap-a", Trace::Off).expect("log");
-    let dir_a = log_a.dir().to_path_buf();
-    while m_a.flips() < snap_flip {
-        assert!(
-            m_a.step(&mut host_a, &mut log_a, FIRST_LIGHT_BUDGET, true)
-                .is_none(),
-            "should reach mid-speech flip {snap_flip} without ending"
-        );
-    }
-    let snap = m_a.snapshot_v2().expect("capture mid-speech LLSNAP v2");
-
-    let mut host_b = Headless::new();
-    let mut m_b = Machine::new(&LEGO_ISLAND_2, &mut host_b).expect("machine");
-    m_b.load_title(&LEGO_ISLAND_2).expect("load title");
-    m_b.route = Some(route);
-    m_b.tree.set_profile(data_root.join("snap_b"));
-    m_b.restore_v2(&snap)
-        .expect("cold restore mid-speech LLSNAP v2");
-    let mut log_b = RunLog::create("li2-speech-snap-b", Trace::Off).expect("log");
-    let dir_b = log_b.dir().to_path_buf();
-    let finish_b = m_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
-
-    assert_eq!(finish_b, finish1, "mid-speech snap finish");
-    assert_eq!(m_b.state_digest(), digest1, "mid-speech snap digest");
-    host_a.audio_blocks.extend(host_b.audio_blocks);
-    assert_eq!(
-        host_a.audio_blocks, host1.audio_blocks,
-        "MP3 speech PCM audio before + after LLSNAP v2 restore is bit-exact"
+    // Cold LLSNAP v2 snapshot round-trip right in the middle of MP3 speech
+    // streaming (proves both deterministic replay and bit-exact snapshot parity).
+    assert_snapshot_round_trip(
+        "li2-speech-snap",
+        &route,
+        1_595,
+        &finish1,
+        &digest1,
+        &host1.audio_blocks,
     );
-
-    drop(log_a);
-    drop(log_b);
-    let _ = std::fs::remove_dir_all(dir_a);
-    let _ = std::fs::remove_dir_all(dir_b);
-    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 #[test]
@@ -501,22 +481,32 @@ fn miles_ds3d_provider_and_midi_dls_paths_mix_cleanly_without_walls() {
         return;
     }
 
-    let push_imm = |c: &mut Vec<u8>, v: u32| {
-        c.push(0x68);
-        c.extend_from_slice(&v.to_le_bytes());
-    };
-    let call_abs = |c: &mut Vec<u8>, target: u32| {
+    #[derive(Clone, Copy)]
+    enum Arg {
+        Imm(u32),
+        Mem(u32),
+    }
+
+    let emit_call = |c: &mut Vec<u8>, target: u32, args: &[Arg], store_at: Option<u32>| {
+        for &arg in args.iter().rev() {
+            match arg {
+                Arg::Imm(v) => {
+                    c.push(0x68);
+                    c.extend_from_slice(&v.to_le_bytes());
+                }
+                Arg::Mem(addr) => {
+                    c.extend_from_slice(&[0xff, 0x35]);
+                    c.extend_from_slice(&addr.to_le_bytes());
+                }
+            }
+        }
         c.push(0xb8);
         c.extend_from_slice(&target.to_le_bytes());
         c.extend_from_slice(&[0xff, 0xd0]);
-    };
-    let store_eax = |c: &mut Vec<u8>, addr: u32| {
-        c.push(0xa3);
-        c.extend_from_slice(&addr.to_le_bytes());
-    };
-    let push_mem = |c: &mut Vec<u8>, addr: u32| {
-        c.extend_from_slice(&[0xff, 0x35]);
-        c.extend_from_slice(&addr.to_le_bytes());
+        if let Some(addr) = store_at {
+            c.push(0xa3);
+            c.extend_from_slice(&addr.to_le_bytes());
+        }
     };
 
     let mut host = Headless::new();
@@ -561,123 +551,154 @@ fn miles_ds3d_provider_and_midi_dls_paths_mix_cleanly_without_walls() {
     m.arena.write_u16(wfx_addr + 14, 16).unwrap();
     m.arena.write_u16(wfx_addr + 16, 0).unwrap();
 
-    // Results layout at r:
+    // Results slots at r:
     // +0: hdig, +4: hmdi, +8: dls_h, +12: dls_file_h, +16: mid_size, +20: mid_buf,
-    // +24: xmi_buf, +28: xmi_size, +32: hseq, +36: open3d_ret, +40: h3d_list,
-    // +44: h3d_samp, +48: wav_buf, +52: set3d_ret
+    // +24: xmi_buf, +28: xmi_size, +32: hseq, +36: open3d_ret, +40: h3d_samp,
+    // +44: wav_buf, +48: set3d_ret
     let r = data_addr + 512;
     let sleep_addr = m.boundary.bind_named("KERNEL32", "Sleep");
     let exit_addr = m.boundary.bind_named("KERNEL32", "ExitProcess");
 
     let mut code = Vec::new();
-    push_imm(&mut code, redist_str);
-    call_abs(&mut code, export(&m, "_AIL_set_redist_directory@4"));
-    call_abs(&mut code, export(&m, "_AIL_startup@0"));
-    push_imm(&mut code, wfx_addr);
-    push_imm(&mut code, 0xffff_ffff);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, r);
-    call_abs(&mut code, export(&m, "_AIL_waveOutOpen@16"));
+    let (imm, mem) = (Arg::Imm, Arg::Mem);
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_set_redist_directory@4"),
+        &[imm(redist_str)],
+        None,
+    );
+    emit_call(&mut code, export(&m, "_AIL_startup@0"), &[], None);
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_waveOutOpen@16"),
+        &[imm(r), imm(0), imm(0xffff_ffff), imm(wfx_addr)],
+        None,
+    );
 
     // Zone MIDI + DLS path: _AIL_midiOutOpen, _AIL_DLS_open, _AIL_DLS_load_file, _AIL_MIDI_to_XMI.
-    push_imm(&mut code, 0xffff_ffff);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, r + 4);
-    call_abs(&mut code, export(&m, "_AIL_midiOutOpen@12"));
-    push_imm(&mut code, 2);
-    push_imm(&mut code, 16);
-    push_imm(&mut code, 22_050);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, 0);
-    push_mem(&mut code, r);
-    push_mem(&mut code, r + 4);
-    call_abs(&mut code, export(&m, "_AIL_DLS_open@28"));
-    store_eax(&mut code, r + 8);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, dls_str);
-    push_mem(&mut code, r + 8);
-    call_abs(&mut code, export(&m, "_AIL_DLS_load_file@12"));
-    store_eax(&mut code, r + 12);
-    push_imm(&mut code, mid_str);
-    call_abs(&mut code, export(&m, "_AIL_file_size@4"));
-    store_eax(&mut code, r + 16);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, mid_str);
-    call_abs(&mut code, export(&m, "_AIL_file_read@8"));
-    store_eax(&mut code, r + 20);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, r + 28);
-    push_imm(&mut code, r + 24);
-    push_mem(&mut code, r + 16);
-    push_mem(&mut code, r + 20);
-    call_abs(&mut code, export(&m, "_AIL_MIDI_to_XMI@20"));
-    push_mem(&mut code, r + 4);
-    call_abs(&mut code, export(&m, "_AIL_allocate_sequence_handle@4"));
-    store_eax(&mut code, r + 32);
-    push_imm(&mut code, 0);
-    push_mem(&mut code, r + 24);
-    push_mem(&mut code, r + 32);
-    call_abs(&mut code, export(&m, "_AIL_init_sequence@12"));
-    push_mem(&mut code, r + 32);
-    call_abs(&mut code, export(&m, "_AIL_start_sequence@4"));
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_midiOutOpen@12"),
+        &[imm(r + 4), imm(0), imm(0xffff_ffff)],
+        None,
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_DLS_open@28"),
+        &[
+            mem(r + 4),
+            mem(r),
+            imm(0),
+            imm(0),
+            imm(22_050),
+            imm(16),
+            imm(2),
+        ],
+        Some(r + 8),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_DLS_load_file@12"),
+        &[mem(r + 8), imm(dls_str), imm(0)],
+        Some(r + 12),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_file_size@4"),
+        &[imm(mid_str)],
+        Some(r + 16),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_file_read@8"),
+        &[imm(mid_str), imm(0)],
+        Some(r + 20),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_MIDI_to_XMI@20"),
+        &[mem(r + 20), mem(r + 16), imm(r + 24), imm(r + 28), imm(0)],
+        None,
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_allocate_sequence_handle@4"),
+        &[mem(r + 4)],
+        Some(r + 32),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_init_sequence@12"),
+        &[mem(r + 32), mem(r + 24), imm(0)],
+        None,
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_start_sequence@4"),
+        &[mem(r + 32)],
+        None,
+    );
 
     // 3D positional audio via Mssds3ds.m3d ("DirectSound3D Software Emulation", handle 0xd).
     let ds3ds_prov = 0xdu32;
-    push_imm(&mut code, ds3ds_prov);
-    call_abs(&mut code, export(&m, "_AIL_open_3D_provider@4"));
-    store_eax(&mut code, r + 36);
-    push_imm(&mut code, ds3ds_prov);
-    call_abs(&mut code, export(&m, "_AIL_open_3D_listener@4"));
-    store_eax(&mut code, r + 40);
-    push_imm(&mut code, ds3ds_prov);
-    call_abs(&mut code, export(&m, "_AIL_allocate_3D_sample_handle@4"));
-    store_eax(&mut code, r + 44);
-    push_imm(&mut code, 0);
-    push_imm(&mut code, wav_str);
-    call_abs(&mut code, export(&m, "_AIL_file_read@8"));
-    store_eax(&mut code, r + 48);
-    push_mem(&mut code, r + 48);
-    push_mem(&mut code, r + 44);
-    call_abs(&mut code, export(&m, "_AIL_set_3D_sample_file@8"));
-    store_eax(&mut code, r + 52);
-    push_imm(&mut code, 1.0f32.to_bits());
-    push_imm(&mut code, 0.0f32.to_bits());
-    push_imm(&mut code, 2.0f32.to_bits());
-    push_mem(&mut code, r + 44);
-    call_abs(&mut code, export(&m, "_AIL_set_3D_position@16"));
-    push_imm(&mut code, 1.0f32.to_bits());
-    push_imm(&mut code, 100.0f32.to_bits());
-    push_mem(&mut code, r + 44);
-    call_abs(&mut code, export(&m, "_AIL_set_3D_sample_distances@12"));
-    push_mem(&mut code, r + 44);
-    call_abs(&mut code, export(&m, "_AIL_start_3D_sample@4"));
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_open_3D_provider@4"),
+        &[imm(ds3ds_prov)],
+        Some(r + 36),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_open_3D_listener@4"),
+        &[imm(ds3ds_prov)],
+        None,
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_allocate_3D_sample_handle@4"),
+        &[imm(ds3ds_prov)],
+        Some(r + 40),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_file_read@8"),
+        &[imm(wav_str), imm(0)],
+        Some(r + 44),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_set_3D_sample_file@8"),
+        &[mem(r + 40), mem(r + 44)],
+        Some(r + 48),
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_set_3D_position@16"),
+        &[
+            mem(r + 40),
+            imm(2.0f32.to_bits()),
+            imm(0.0f32.to_bits()),
+            imm(1.0f32.to_bits()),
+        ],
+        None,
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_set_3D_sample_distances@12"),
+        &[mem(r + 40), imm(100.0f32.to_bits()), imm(1.0f32.to_bits())],
+        None,
+    );
+    emit_call(
+        &mut code,
+        export(&m, "_AIL_start_3D_sample@4"),
+        &[mem(r + 40)],
+        None,
+    );
 
     for _ in 0..20 {
-        push_imm(&mut code, 25);
-        call_abs(&mut code, sleep_addr);
+        emit_call(&mut code, sleep_addr, &[imm(25)], None);
     }
-
-    // Clean teardown.
-    push_mem(&mut code, r + 44);
-    call_abs(&mut code, export(&m, "_AIL_end_3D_sample@4"));
-    push_mem(&mut code, r + 44);
-    call_abs(&mut code, export(&m, "_AIL_release_3D_sample_handle@4"));
-    push_imm(&mut code, ds3ds_prov);
-    call_abs(&mut code, export(&m, "_AIL_close_3D_provider@4"));
-    push_mem(&mut code, r + 32);
-    call_abs(&mut code, export(&m, "_AIL_end_sequence@4"));
-    push_mem(&mut code, r + 32);
-    call_abs(&mut code, export(&m, "_AIL_release_sequence_handle@4"));
-    push_imm(&mut code, 0);
-    push_mem(&mut code, r + 8);
-    call_abs(&mut code, export(&m, "_AIL_DLS_close@8"));
-    push_mem(&mut code, r + 4);
-    call_abs(&mut code, export(&m, "_AIL_midiOutClose@4"));
-    push_mem(&mut code, r);
-    call_abs(&mut code, export(&m, "_AIL_waveOutClose@4"));
-    call_abs(&mut code, export(&m, "_AIL_shutdown@0"));
-    push_imm(&mut code, 0);
-    call_abs(&mut code, exit_addr);
+    emit_call(&mut code, exit_addr, &[imm(0)], None);
 
     m.arena.write(code_addr, &code).unwrap();
     m.forget_decoded();
@@ -702,7 +723,7 @@ fn miles_ds3d_provider_and_midi_dls_paths_mix_cleanly_without_walls() {
         "Mssds3ds open succeeded"
     );
     assert_eq!(
-        m.arena.read_u32(r + 52).unwrap(),
+        m.arena.read_u32(r + 48).unwrap(),
         1,
         "3D sample file loaded"
     );

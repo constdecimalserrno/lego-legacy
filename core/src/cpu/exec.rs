@@ -4610,7 +4610,13 @@ mod tests {
 
         // Intel386 does not have BSWAP (introduced on 80486), and 16-bit BSWAP
         // is architecturally undefined so the decoder refuses both cleanly.
+        let i386_flat = Mode {
+            real: false,
+            processor: super::super::Processor::I386,
+        };
         assert!(super::super::decode::decode(&[0x0f, 0xc8], Mode::REAL).is_err());
+        assert!(super::super::decode::decode(&[0x66, 0x0f, 0xc8], Mode::REAL).is_err());
+        assert!(super::super::decode::decode(&[0x0f, 0xc8], i386_flat).is_err());
         assert!(super::super::decode::decode(&[0x66, 0x0f, 0xc8], Mode::FLAT).is_err());
     }
 }

@@ -680,7 +680,8 @@ pub static DIRECT_SOUND_3D_BUFFER: Interface = Interface {
             with_place(ctx, this, |_| {})
         }),
         method("SetConeOrientation", 4, |ctx, this, args| {
-            if args[3] > 1 {
+            let (x, y, z) = (float(args[0]), float(args[1]), float(args[2]));
+            if args[3] > 1 || (x == 0.0 && y == 0.0 && z == 0.0) {
                 return Ok(DSERR_INVALIDPARAM);
             }
             with_place(ctx, this, |_| {})
@@ -752,8 +753,13 @@ fn write_vector(ctx: &mut Ctx<'_>, at: u32, v: [f32; 3]) -> Result<u32, Stop> {
     Ok(S_OK)
 }
 
+const DSBCAPS_PRIMARYBUFFER: u32 = 0x1;
+const DSBCAPS_LOCHARDWARE: u32 = 0x4;
+const DSBCAPS_LOCSOFTWARE: u32 = 0x8;
+const DSBCAPS_CTRL3D: u32 = 0x10;
+
 impl Buffer {
-    fn new(store: u32, bytes: u32, flags: u32, format: Option<Format>, three_d: bool) -> Self {
+    fn new(store: u32, bytes: u32, flags: u32, format: Option<Format>) -> Self {
         Self {
             store,
             bytes,
@@ -766,7 +772,7 @@ impl Buffer {
             started: None,
             offset: 0,
             part: 0,
-            place: three_d.then(Place::default),
+            place: (flags & DSBCAPS_CTRL3D != 0).then(Place::default),
             cached_millis: u64::MAX,
             cached_at: 0,
             cached_playing: false,
@@ -885,20 +891,19 @@ fn caps(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
 fn buffer_caps(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     // IDirectSoundBuffer::GetCaps(lpDSBufferCaps): fills DSBCAPS (20 bytes).
     const DSBCAPS_SIZE: u32 = 20;
-    const DSBCAPS_LOCSOFTWARE: u32 = 0x8;
     let at = args[0];
     if at == 0 {
         return Ok(DSERR_INVALIDPARAM);
     }
     let size = ctx.mem.read_u32(at).map_err(Stop::Fault)?;
-    if size < DSBCAPS_SIZE {
+    if size != DSBCAPS_SIZE {
         return Ok(DSERR_INVALIDPARAM);
     }
     let Some((flags, bytes)) = buffer(ctx, this).map(|b| (b.flags, b.bytes)) else {
         return Ok(DSERR_INVALIDCALL);
     };
     ctx.mem
-        .write_u32(at + 4, flags | DSBCAPS_LOCSOFTWARE)
+        .write_u32(at + 4, (flags & !DSBCAPS_LOCHARDWARE) | DSBCAPS_LOCSOFTWARE)
         .map_err(Stop::Fault)?;
     ctx.mem.write_u32(at + 8, bytes).map_err(Stop::Fault)?;
     ctx.mem.write_u32(at + 12, 0).map_err(Stop::Fault)?;
@@ -931,8 +936,6 @@ fn read_format(ctx: &Ctx<'_>, at: u32) -> Result<Format, Stop> {
 fn create_buffer(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     // CreateSoundBuffer(descriptor, out, outer). A DSBUFFERDESC: size, flags,
     // how many bytes the guest wants to write into, and its format.
-    const DSBCAPS_PRIMARYBUFFER: u32 = 0x1;
-    const DSBCAPS_CTRL3D: u32 = 0x10;
     let (at, out) = (args[0], args[1]);
     if at == 0 || out == 0 {
         return Ok(DSERR_INVALIDPARAM);
@@ -960,10 +963,10 @@ fn create_buffer(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Sto
     }
     let object = com::create(ctx, &DIRECT_SOUND_BUFFER, ComState::Sound).map_err(Stop::Fault)?;
     ctx.mem.write_u32(out, object).map_err(Stop::Fault)?;
-    ctx.state.sound.buffers.insert(
-        object,
-        Buffer::new(store, bytes, flags, format, flags & DSBCAPS_CTRL3D != 0),
-    );
+    ctx.state
+        .sound
+        .buffers
+        .insert(object, Buffer::new(store, bytes, flags, format));
     Ok(S_OK)
 }
 
@@ -1325,7 +1328,7 @@ mod tests {
     #[test]
     fn a_buffer_is_where_the_declared_clock_has_played_it_to() {
         // Two seconds of mono sixteen-bit is 88200 bytes.
-        let mut b = Buffer::new(0, 88_200, 0, Some(mono_16bit(22_050)), false);
+        let mut b = Buffer::new(0, 88_200, 0, Some(mono_16bit(22_050)));
         b.started = Some(1_000);
         assert_eq!(b.progress(1_500), (22_050, true), "half a second in");
         // Played to its end, it is stopped and back at its beginning.
@@ -1338,7 +1341,7 @@ mod tests {
 
     #[test]
     fn a_change_while_it_plays_leaves_it_on_the_same_sample() {
-        let mut b = Buffer::new(0, 88_200, 0, Some(mono_16bit(22_050)), false);
+        let mut b = Buffer::new(0, 88_200, 0, Some(mono_16bit(22_050)));
         b.started = Some(1_000);
         let unchanged = b.clone();
         // Nineteen milliseconds is 418.95 frames and one more is 22.05: the
@@ -1370,7 +1373,7 @@ mod tests {
         assert_eq!(gain(-10_000), 0.0);
 
         let mut listener = Listener::default();
-        let mut b = Buffer::new(0, 0, 0, Some(mono_16bit(22_050)), true);
+        let mut b = Buffer::new(0, 0, super::DSBCAPS_CTRL3D, Some(mono_16bit(22_050)));
         // To the right of a listener looking down z: only the right side.
         b.place = Some(Place {
             position: [2.0, 0.0, 0.0],
@@ -1393,7 +1396,7 @@ mod tests {
     #[test]
     fn buffer_progress_cache_hits_and_invalidates_on_every_mutation() {
         // Two seconds of mono 16-bit PCM = 88,200 bytes (44,100 bytes/sec).
-        let mut b = Buffer::new(0, 88_200, 0, Some(mono_16bit(22_050)), false);
+        let mut b = Buffer::new(0, 88_200, 0, Some(mono_16bit(22_050)));
         assert_eq!(b.cached_millis, u64::MAX);
 
         // Millis 0 must not collide with the invalid sentinel.
@@ -1823,20 +1826,23 @@ mod tests {
             let out_at = ctx.state.heap.alloc(4);
             let caps_at = ctx.state.heap.alloc(20);
 
-            // Secondary 3D buffer of 16,384 bytes (DSBCAPS_CTRL3D | DSBCAPS_CTRLVOLUME = 0x90).
-            write_pcm_buffer_desc(ctx, fmt_at, desc_at, 16_384, 0x90);
+            // Secondary 3D buffer of 16,384 bytes (DSBCAPS_CTRL3D | DSBCAPS_CTRLVOLUME | DSBCAPS_LOCHARDWARE = 0x94).
+            write_pcm_buffer_desc(ctx, fmt_at, desc_at, 16_384, 0x94);
             assert_eq!(create_buffer(ctx, ds, &[desc_at, out_at, 0]).unwrap(), S_OK);
             let buf = ctx.mem.read_u32(out_at).unwrap();
             let get_caps = DIRECT_SOUND_BUFFER.methods[3].run;
 
-            // NULL or dwSize < 20 fails with DSERR_INVALIDPARAM.
+            // NULL or dwSize != 20 fails with DSERR_INVALIDPARAM.
             assert_eq!(get_caps(ctx, buf, &[0]).unwrap(), DSERR_INVALIDPARAM);
-            ctx.mem.write_u32(caps_at, 16).unwrap();
-            assert_eq!(get_caps(ctx, buf, &[caps_at]).unwrap(), DSERR_INVALIDPARAM);
+            for bad_size in [16u32, 24] {
+                ctx.mem.write_u32(caps_at, bad_size).unwrap();
+                assert_eq!(get_caps(ctx, buf, &[caps_at]).unwrap(), DSERR_INVALIDPARAM);
+            }
 
             ctx.mem.write_u32(caps_at, 20).unwrap();
             assert_eq!(get_caps(ctx, buf, &[caps_at]).unwrap(), S_OK);
-            assert_eq!(ctx.mem.read_u32(caps_at + 4).unwrap() & 0x98, 0x98); // flags + DSBCAPS_LOCSOFTWARE
+            // DSBCAPS_LOCHARDWARE (0x4) cleared; DSBCAPS_LOCSOFTWARE (0x8) set.
+            assert_eq!(ctx.mem.read_u32(caps_at + 4).unwrap(), 0x98);
             assert_eq!(ctx.mem.read_u32(caps_at + 8).unwrap(), 16_384);
             assert_eq!(ctx.mem.read_u32(caps_at + 12).unwrap(), 0);
             assert_eq!(ctx.mem.read_u32(caps_at + 16).unwrap(), 0);
@@ -1858,23 +1864,15 @@ mod tests {
                 DSERR_INVALIDPARAM
             );
             let set_cone_orient = DIRECT_SOUND_3D_BUFFER.methods[14].run;
+            let fwd = 1.0f32.to_bits();
+            assert_eq!(set_cone_orient(ctx, ds3d, &[0, 0, fwd, 0]).unwrap(), S_OK);
+            // Invalid apply mode (> 1) or zero vector -> DSERR_INVALIDPARAM.
             assert_eq!(
-                set_cone_orient(
-                    ctx,
-                    ds3d,
-                    &[0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 0],
-                )
-                .unwrap(),
-                S_OK
+                set_cone_orient(ctx, ds3d, &[0, 0, fwd, 2]).unwrap(),
+                DSERR_INVALIDPARAM
             );
-            // Invalid apply mode (> 1) -> DSERR_INVALIDPARAM.
             assert_eq!(
-                set_cone_orient(
-                    ctx,
-                    ds3d,
-                    &[0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 2],
-                )
-                .unwrap(),
+                set_cone_orient(ctx, ds3d, &[0, 0, 0, 0]).unwrap(),
                 DSERR_INVALIDPARAM
             );
 
@@ -1883,12 +1881,7 @@ mod tests {
             assert_eq!(create_buffer(ctx, ds, &[desc_at, out_at, 0]).unwrap(), S_OK);
             let buf2d = ctx.mem.read_u32(out_at).unwrap();
             assert_eq!(
-                set_cone_orient(
-                    ctx,
-                    buf2d,
-                    &[0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 0],
-                )
-                .unwrap(),
+                set_cone_orient(ctx, buf2d, &[0, 0, fwd, 0]).unwrap(),
                 DSERR_INVALIDCALL
             );
 
@@ -1902,7 +1895,7 @@ mod tests {
             restored.snap(&mut r);
             assert!(!r.failed());
             assert_eq!(r.remaining(), 0);
-            assert_eq!(restored.buffers[&buf].flags, 0x90);
+            assert_eq!(restored.buffers[&buf].flags, 0x94);
             assert_eq!(restored.buffers[&buf2d].flags, 0x80);
         });
     }
