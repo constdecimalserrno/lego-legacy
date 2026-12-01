@@ -1343,7 +1343,8 @@ pub fn render_measure<'a, F>(
                 .any(|next| {
                     next.pchannel == curve.pchannel
                         && next.event_type == curve.event_type
-                        && next.cc_data == curve.cc_data
+                        && (curve.event_type == DMUS_CURVET_PBCURVE
+                            || (next.cc_data & 0x7f) == (curve.cc_data & 0x7f))
                         && next.time > curve.time
                 });
         emit_seq_curve(curve, superseded_reset, out);
@@ -1365,7 +1366,7 @@ pub fn render_measure<'a, F>(
         }
     }
 
-    // 3. Active style reference for this measure.
+    // 4. Active style reference for this measure.
     let Some(sref) = seg.styles.iter().rfind(|s| s.time <= measure_tick) else {
         return;
     };
@@ -2126,7 +2127,8 @@ mod tests {
             0,
             DMUS_CURVE_RESET,
         );
-        // 4. Pitch bend at tick 250 with reset at 250+1+200=451 (not superseded).
+        // 4. Pitch bend at tick 250 with reset at 250+1+200=451 (not superseded);
+        //    non-zero cc_data verifies pitch-bend superseding ignores cc_data.
         push_curve(
             &mut curl,
             250,
@@ -2139,7 +2141,7 @@ mod tests {
             8192,
             DMUS_CURVET_PBCURVE,
             DMUS_CURVES_INSTANT,
-            0,
+            1,
             DMUS_CURVE_RESET,
         );
 
