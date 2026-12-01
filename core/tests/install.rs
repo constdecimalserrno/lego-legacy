@@ -2,6 +2,7 @@
 //! from a rip: a member that will not come out stops the run at a wall naming
 //! the archive, the member and why, rather than reading as missing (#169).
 
+use lego_legacy_core::cabinet::Cabinet;
 use lego_legacy_core::disc::Iso;
 use lego_legacy_core::install::Tree;
 use lego_legacy_core::title::{Declared, EntryImage, Installed, Kept};
@@ -22,11 +23,15 @@ fn record(name: &[u8], at: usize, len: usize, dir: bool) -> Vec<u8> {
     r
 }
 
-/// A primary-tree disc whose root holds each named file, a sector apart from
-/// sector 20 (ECMA-119: the volume descriptor at 16, its terminator, and the
-/// root directory at 18).
+/// A primary-tree disc whose root holds each named file starting at sector 20
+/// (ECMA-119: the volume descriptor at 16, its terminator, and the root
+/// directory at 18).
 fn rip(name: &str, files: &[(&str, &[u8])]) -> Iso {
-    let mut image = vec![0u8; (20 + files.len()) * SECTOR];
+    let total_file_sectors: usize = files
+        .iter()
+        .map(|(_, bytes)| bytes.len().div_ceil(SECTOR).max(1))
+        .sum();
+    let mut image = vec![0u8; (20 + total_file_sectors) * SECTOR];
     image[16 * SECTOR] = 1;
     image[17 * SECTOR] = 255;
     for d in [16, 17] {
@@ -36,8 +41,10 @@ fn rip(name: &str, files: &[(&str, &[u8])]) -> Iso {
     image[16 * SECTOR + 156..16 * SECTOR + 156 + root.len()].copy_from_slice(&root);
     let mut dir = root.clone();
     dir.extend(record(&[1], 18, SECTOR, true));
-    for (n, (file, bytes)) in files.iter().enumerate() {
-        let at = 20 + n;
+    let mut next_sector = 20;
+    for (file, bytes) in files {
+        let at = next_sector;
+        next_sector += bytes.len().div_ceil(SECTOR).max(1);
         dir.extend(record(
             format!("{file};1").as_bytes(),
             at,
@@ -332,20 +339,17 @@ fn subdirectory_and_root_cabinets_read_entry_images_and_install_trees() {
     }
 }
 
-/// Build a single-file IS5.0 (`0x0100_0004`, embedded header, no `DATA1.HDR`)
-/// cabinet holding `good.txt` ("hello"), `res\item.dat` ("data"), and two
-/// `FILE_INVALID` (`0x0008`) empty-name directory placeholders (#446).
-fn single_is50_cabinet() -> Vec<u8> {
+/// Build a synthetic single-file IS5 cabinet (`header` + compressed payload)
+/// with the given version word, directory names, and file entries
+/// `(name, dir_idx, flags, payload)` (#446).
+fn build_is5_single_cabinet(
+    version: u32,
+    dirs: &[&str],
+    files: &[(&str, u32, u16, Option<&[u8]>)],
+) -> Vec<u8> {
     let desc_off: usize = 0x200;
     let ft_off_rel: usize = 0x40;
     let table = desc_off + ft_off_rel;
-    let dirs = ["", "res", "empty"];
-    let files: &[(&str, u32, u16, Option<&[u8]>)] = &[
-        ("good.txt", 0, 0x0004, Some(b"hello")),
-        ("", 0, 0x0008, None),
-        ("", 2, 0x0008, None),
-        ("item.dat", 1, 0x0004, Some(b"data")),
-    ];
     let offsets_len = (dirs.len() + files.len()) * 4;
     let descs_rel = offsets_len;
     let strings_rel = descs_rel + files.len() * 0x30;
@@ -375,7 +379,7 @@ fn single_is50_cabinet() -> Vec<u8> {
     };
 
     cab[..4].copy_from_slice(b"ISc(");
-    put_u32(&mut cab, 0x04, 0x0100_0004);
+    put_u32(&mut cab, 0x04, version);
     put_u32(&mut cab, 0x0c, desc_off as u32);
     put_u32(&mut cab, 0x10, (ft_off_rel + 0x10) as u32);
     put_u32(&mut cab, 0x14, data_start as u32);
@@ -415,12 +419,116 @@ fn single_is50_cabinet() -> Vec<u8> {
     cab
 }
 
+#[test]
+fn read_embedded_header_reads_only_prefix_and_unpacks_entry() {
+    let mut cab_bytes = build_is5_single_cabinet(
+        0x0100_0004,
+        &["", "sub"],
+        &[
+            ("", 0, 0x0008, None),
+            ("payload.bin", 1, 0x0004, Some(b"single-cab-payload")),
+        ],
+    );
+    // Pad with 64 KiB of trailing bulk data to prove only the header prefix is read.
+    let header_end = u32::from_le_bytes([
+        cab_bytes[0x14],
+        cab_bytes[0x15],
+        cab_bytes[0x16],
+        cab_bytes[0x17],
+    ]) as usize;
+    cab_bytes.resize(cab_bytes.len() + 65_536, 0xaa);
+
+    let mut iso = rip("embedded-ok.iso", &[("DATA1.CAB", &cab_bytes)]);
+    let header =
+        Cabinet::read_embedded_header(&mut iso, "DATA1.CAB").expect("embedded header reads");
+    assert!(
+        header.len() <= header_end,
+        "must read only the embedded header prefix ({} <= {header_end}), not full {}",
+        header.len(),
+        cab_bytes.len()
+    );
+
+    let cab = Cabinet::open(&header).expect("embedded header parses");
+    assert_eq!(cab.entries().len(), 1);
+    let entry = cab.find("payload.bin").expect("entry present");
+    let span = iso
+        .read_range("DATA1.CAB", entry.offset, entry.compressed as usize)
+        .expect("entry span reads");
+    assert_eq!(
+        cab.unpack(entry, &span).expect("entry unpacks"),
+        b"single-cab-payload"
+    );
+}
+
+#[test]
+fn read_embedded_header_refuses_damaged_and_malformed_cabinets() {
+    // 1. Not a cabinet
+    let mut iso = rip(
+        "embedded-not-cab.iso",
+        &[("DATA1.CAB", b"NOT_A_CABINET_AT_ALL_0123456789")],
+    );
+    let err =
+        Cabinet::read_embedded_header(&mut iso, "DATA1.CAB").expect_err("non-cabinet refused");
+    assert!(
+        err.to_string().contains("not an InstallShield cabinet"),
+        "{err}"
+    );
+
+    // 2. Truncated common header
+    let mut iso = rip(
+        "embedded-trunc-common.iso",
+        &[("DATA1.CAB", b"ISc(\x04\x00\x00\x01")],
+    );
+    let err = Cabinet::read_embedded_header(&mut iso, "DATA1.CAB")
+        .expect_err("truncated common header refused");
+    assert!(err.to_string().contains("common header"), "{err}");
+
+    // 3. Unknown version
+    let bad_ver = build_is5_single_cabinet(0x0100_700c, &[""], &[]);
+    let mut iso = rip("embedded-bad-ver.iso", &[("DATA1.CAB", &bad_ver)]);
+    let err = Cabinet::read_embedded_header(&mut iso, "DATA1.CAB").expect_err("version 7 refused");
+    assert!(err.to_string().contains("InstallShield 7"), "{err}");
+
+    // 4. Descriptor offset runs past file end
+    let mut bad_desc = build_is5_single_cabinet(0x0100_0004, &[""], &[]);
+    bad_desc[0x0c..0x10].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    let mut iso = rip("embedded-trunc-desc.iso", &[("DATA1.CAB", &bad_desc)]);
+    let err = Cabinet::read_embedded_header(&mut iso, "DATA1.CAB")
+        .expect_err("out-of-bounds descriptor refused");
+    assert!(err.to_string().contains("descriptor"), "{err}");
+
+    // 5. File-table size runs past file end
+    let mut bad_ft = build_is5_single_cabinet(0x0100_0004, &[""], &[]);
+    bad_ft[0x200 + 0x14..0x200 + 0x18].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    let mut iso = rip("embedded-trunc-ft.iso", &[("DATA1.CAB", &bad_ft)]);
+    let err = Cabinet::read_embedded_header(&mut iso, "DATA1.CAB")
+        .expect_err("truncated embedded header refused");
+    assert!(err.to_string().contains("embedded header"), "{err}");
+
+    // 6. u32 overflow in desc_off + ft_off_rel + ft_size
+    let mut overflow_ft = build_is5_single_cabinet(0x0100_0004, &[""], &[]);
+    overflow_ft[0x200 + 0x14..0x200 + 0x18].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut iso = rip("embedded-overflow-ft.iso", &[("DATA1.CAB", &overflow_ft)]);
+    let err = Cabinet::read_embedded_header(&mut iso, "DATA1.CAB")
+        .expect_err("overflowing embedded header refused");
+    assert!(err.to_string().contains("four gigabytes"), "{err}");
+}
+
 /// Single-file IS5.0 cabinets (`Kept::SingleCabinet` / `Installed::SingleCabinet`,
 /// no `DATA1.HDR`) read entry images and install trees cleanly without letting
 /// `FILE_INVALID` empty-name placeholders pollute the declared tree (#446).
 #[test]
 fn single_file_is50_cabinets_read_entry_images_and_install_trees() {
-    let cab = single_is50_cabinet();
+    let cab = build_is5_single_cabinet(
+        0x0100_0004,
+        &["", "res", "empty"],
+        &[
+            ("good.txt", 0, 0x0004, Some(b"hello")),
+            ("", 0, 0x0008, None),
+            ("", 2, 0x0008, None),
+            ("item.dat", 1, 0x0004, Some(b"data")),
+        ],
+    );
     let files: &[(&str, &[u8])] = &[("DATA1.CAB", &cab)];
     let cases = [
         ("", false, rip("single-root-cab.iso", files)),
