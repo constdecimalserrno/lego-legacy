@@ -18,9 +18,9 @@ use crate::cpu::Stop;
 use crate::dls;
 use crate::dmusic::{
     active_millibpm, active_time_sig, nanos_to_ticks, parse_band, parse_segment, parse_style,
-    render_measure, ticks_to_nanos, Segment, Style, StyleRef, DMUS_NOTIFICATION_SEGABORT,
-    DMUS_NOTIFICATION_SEGALMOSTEND, DMUS_NOTIFICATION_SEGEND, DMUS_NOTIFICATION_SEGLOOP,
-    DMUS_NOTIFICATION_SEGSTART,
+    render_measure, ticks_to_nanos, Segment, Style, StyleRef, DEFAULT_MILLIBPM,
+    DMUS_NOTIFICATION_SEGABORT, DMUS_NOTIFICATION_SEGALMOSTEND, DMUS_NOTIFICATION_SEGEND,
+    DMUS_NOTIFICATION_SEGLOOP, DMUS_NOTIFICATION_SEGSTART,
 };
 use crate::guest::GuestMem;
 use crate::snap::{snap_btree_map, snap_option, snap_vec, snap_vec_deque, Snap, Visitor};
@@ -407,7 +407,13 @@ impl DirectMusic {
             if tick >= seg_len {
                 break;
             }
-            let bpm = active_millibpm(&seg, tick, self.active_style(&seg, tick));
+            let bpm = if seg.tempo_disabled {
+                self.playing
+                    .as_ref()
+                    .map_or(DEFAULT_MILLIBPM, |p| p.millibpm)
+            } else {
+                active_millibpm(&seg, tick, self.active_style(&seg, tick))
+            };
             let mut raw = Vec::new();
             render_measure(
                 &seg,
@@ -464,7 +470,13 @@ impl DirectMusic {
             return;
         };
         let start_tick = seg.play_start;
-        let millibpm = active_millibpm(seg, start_tick, self.active_style(seg, start_tick));
+        let millibpm = if seg.tempo_disabled {
+            self.playing
+                .as_ref()
+                .map_or(DEFAULT_MILLIBPM, |p| p.millibpm)
+        } else {
+            active_millibpm(seg, start_tick, self.active_style(seg, start_tick))
+        };
         let repeats = seg.repeats;
         self.channel_transpose = [0; 16];
         self.playing = Some(PlayingSegment {
@@ -553,11 +565,15 @@ impl DirectMusic {
                             cur.repeats_left - 1
                         };
                         let restart_tick = if has_explicit_loop { seg.loop_start } else { 0 };
-                        let next_bpm = active_millibpm(
-                            &seg,
-                            restart_tick,
-                            self.active_style(&seg, restart_tick),
-                        );
+                        let next_bpm = if seg.tempo_disabled {
+                            cur.millibpm
+                        } else {
+                            active_millibpm(
+                                &seg,
+                                restart_tick,
+                                self.active_style(&seg, restart_tick),
+                            )
+                        };
                         self.push_segment_notif(
                             DMUS_NOTIFICATION_SEGLOOP,
                             restart_tick,
@@ -599,11 +615,15 @@ impl DirectMusic {
                     }
                 }
 
-                let measure_bpm = active_millibpm(
-                    &seg,
-                    cur.next_measure_tick,
-                    self.active_style(&seg, cur.next_measure_tick),
-                );
+                let measure_bpm = if seg.tempo_disabled {
+                    cur.millibpm
+                } else {
+                    active_millibpm(
+                        &seg,
+                        cur.next_measure_tick,
+                        self.active_style(&seg, cur.next_measure_tick),
+                    )
+                };
                 let mut transpose = self.channel_transpose;
                 let mut raw_events = Vec::new();
                 render_measure(
@@ -2052,7 +2072,13 @@ fn seg_set_param(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop
         }
         return Ok(S_OK);
     }
-    if guid == GUID_UNLOAD || guid == GUID_DISABLE_TEMPO {
+    if guid == GUID_UNLOAD {
+        return Ok(S_OK);
+    }
+    if guid == GUID_DISABLE_TEMPO {
+        if let Some(seg) = ctx.state.dmusic.segments.get_mut(&seg_id) {
+            seg.tempo_disabled = true;
+        }
         return Ok(S_OK);
     }
     Err(Stop::NotWritten {
@@ -3058,6 +3084,79 @@ mod tests {
             // Stop with the live pSegmentState stops the matching segment.
             assert_eq!(perf_stop(ctx, perf, &[0, seg_state, 0, 0]).unwrap(), S_OK);
             assert!(ctx.state.dmusic.playing.is_none());
+        });
+    }
+
+    #[test]
+    fn disable_tempo_keeps_send_pmsg_tempo_across_measures_and_loops_and_snaps() {
+        use crate::dmusic::TempoEvent;
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+
+        const G_DISABLE_TEMPO: [u8; 16] = [
+            0x7d, 0x70, 0xfc, 0x45, 0xb4, 0x1d, 0xd2, 0x11, 0xbc, 0xac, 0x00, 0xa0, 0xc9, 0x22,
+            0xe6, 0xeb,
+        ];
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let perf =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_PERFORMANCE, ComState::None).unwrap();
+            let seg =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_SEGMENT, ComState::None).unwrap();
+            ctx.state.dmusic.segments.insert(
+                seg,
+                Segment {
+                    name: "SpeedScaled".to_owned(),
+                    length: 3072, // 1 measure
+                    repeats: u32::MAX,
+                    tempos: vec![TempoEvent {
+                        time: 0,
+                        millibpm: 160_000,
+                    }],
+                    ..Segment::default()
+                },
+            );
+
+            assert_eq!(
+                perf_play_segment(ctx, perf, &[seg, 0, 0, 0, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.state.dmusic.playing.as_ref().unwrap().millibpm, 160_000);
+
+            // Disable the segment's tempo track, then modulate tempo to 210 BPM via SendPMsg.
+            let g_disable = ctx.state.heap.alloc(16);
+            ctx.mem.write(g_disable, &G_DISABLE_TEMPO).unwrap();
+            assert_eq!(
+                seg_set_param(ctx, seg, &[g_disable, 0xffff, 0, 0, 0]).unwrap(),
+                S_OK
+            );
+            let pmsg_out = ctx.state.heap.alloc(4);
+            assert_eq!(perf_alloc_pmsg(ctx, perf, &[0x40, pmsg_out]).unwrap(), S_OK);
+            let pmsg = ctx.mem.read_u32(pmsg_out).unwrap();
+            ctx.mem.write_u32(pmsg + 0x28, 4).unwrap(); // DMUS_PMSGT_TEMPO
+            ctx.mem.write(pmsg + 0x38, &210.0f64.to_le_bytes()).unwrap();
+            assert_eq!(perf_send_pmsg(ctx, perf, &[pmsg]).unwrap(), S_OK);
+            assert_eq!(ctx.state.dmusic.playing.as_ref().unwrap().millibpm, 210_000);
+
+            // Advance 2.0 s (past the 1-measure loop boundary at 210 BPM = 1.14 s):
+            // tempo must stay at 210_000 millibpm rather than snapping back to 160_000.
+            ctx.state
+                .dmusic
+                .advance(2_000_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            assert_eq!(
+                ctx.state.dmusic.playing.as_ref().unwrap().millibpm,
+                210_000,
+                "GUID_DisableTempo must prevent tempo track from overwriting SendPMsg tempo"
+            );
+
+            // LLSNAP v2 round-trip preserves disabled tempo state across subsequent loops.
+            let mut w = Writer::new();
+            ctx.state.dmusic.snap(&mut w);
+            let mut restored = DirectMusic::default();
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            restored.advance(4_000_000_000, &mut ctx.state.mixer, &*ctx.mem);
+            assert_eq!(restored.playing.as_ref().unwrap().millibpm, 210_000);
         });
     }
 }

@@ -772,6 +772,12 @@ const DSBCAPS_LOCHARDWARE: u32 = 0x4;
 const DSBCAPS_LOCSOFTWARE: u32 = 0x8;
 const DSBCAPS_CTRL3D: u32 = 0x10;
 
+/// Synthetic frame-aligned ring size reported for `DSBCAPS_PRIMARYBUFFER`
+/// buffers (`dwBufferBytes == 0` at creation per the DirectSound spec): 32 KiB
+/// (~372 ms at 22,050 Hz stereo 16-bit), matching Windows 98 SE primary mix
+/// buffers so guest latency probes succeed without perturbing heap allocations.
+const PRIMARY_RING_BYTES: u32 = 32_768;
+
 impl Buffer {
     fn new(store: u32, bytes: u32, flags: u32, format: Option<Format>) -> Self {
         Self {
@@ -916,10 +922,17 @@ fn buffer_caps(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> 
     let Some((flags, bytes)) = buffer(ctx, this).map(|b| (b.flags, b.bytes)) else {
         return Ok(DSERR_INVALIDCALL);
     };
+    let reported_bytes = if flags & DSBCAPS_PRIMARYBUFFER != 0 && bytes == 0 {
+        PRIMARY_RING_BYTES
+    } else {
+        bytes
+    };
     ctx.mem
         .write_u32(at + 4, (flags & !DSBCAPS_LOCHARDWARE) | DSBCAPS_LOCSOFTWARE)
         .map_err(Stop::Fault)?;
-    ctx.mem.write_u32(at + 8, bytes).map_err(Stop::Fault)?;
+    ctx.mem
+        .write_u32(at + 8, reported_bytes)
+        .map_err(Stop::Fault)?;
     ctx.mem.write_u32(at + 12, 0).map_err(Stop::Fault)?;
     ctx.mem.write_u32(at + 16, 0).map_err(Stop::Fault)?;
     Ok(S_OK)
@@ -1045,7 +1058,12 @@ fn position(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let at = if b.format.is_some() {
         b.progress_cached(millis).0
     } else {
-        (frame_at(millis * 1_000_000) * 4) as u32
+        let ring = if b.bytes == 0 {
+            PRIMARY_RING_BYTES
+        } else {
+            b.bytes
+        };
+        ((frame_at(millis * 1_000_000) * 4) % u64::from(ring)) as u32
     };
     for out in [args[0], args[1]] {
         if out != 0 {
@@ -1911,6 +1929,87 @@ mod tests {
             assert_eq!(r.remaining(), 0);
             assert_eq!(restored.buffers[&buf].flags, 0x94);
             assert_eq!(restored.buffers[&buf2d].flags, 0x80);
+        });
+    }
+
+    #[test]
+    fn primary_buffer_reports_synthetic_ring_size_and_advances_wrapped_position_deterministically()
+    {
+        use super::{
+            create_buffer, make, position, Sounds, DIRECT_SOUND_BUFFER, DSBCAPS_LOCSOFTWARE,
+            DSBCAPS_PRIMARYBUFFER,
+        };
+        use crate::com::S_OK;
+        use crate::guest::heap::HEAP_BASE;
+        use crate::guest::GuestMem;
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+        use crate::win32::tests::with_test_ctx;
+
+        with_test_ctx(HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let ds = make(ctx).unwrap();
+            let desc_at = ctx.state.heap.alloc(20);
+            let out_at = ctx.state.heap.alloc(4);
+            let caps_at = ctx.state.heap.alloc(20);
+            let play_at = ctx.state.heap.alloc(4);
+            let write_at = ctx.state.heap.alloc(4);
+
+            // DSBCAPS_PRIMARYBUFFER with dwBufferBytes == 0 (DirectSound spec).
+            ctx.mem.write_u32(desc_at, 20).unwrap();
+            ctx.mem
+                .write_u32(desc_at + 4, DSBCAPS_PRIMARYBUFFER | 0x10)
+                .unwrap();
+            ctx.mem.write_u32(desc_at + 8, 0).unwrap();
+            ctx.mem.write_u32(desc_at + 12, 0).unwrap();
+            ctx.mem.write_u32(desc_at + 16, 0).unwrap();
+            assert_eq!(create_buffer(ctx, ds, &[desc_at, out_at, 0]).unwrap(), S_OK);
+            let primary = ctx.mem.read_u32(out_at).unwrap();
+
+            let get_caps = DIRECT_SOUND_BUFFER.methods[3].run;
+            ctx.mem.write_u32(caps_at, 20).unwrap();
+            assert_eq!(get_caps(ctx, primary, &[caps_at]).unwrap(), S_OK);
+            let reported_flags = ctx.mem.read_u32(caps_at + 4).unwrap();
+            let reported_bytes = ctx.mem.read_u32(caps_at + 8).unwrap();
+            assert_eq!(
+                reported_flags,
+                DSBCAPS_PRIMARYBUFFER | 0x10 | DSBCAPS_LOCSOFTWARE
+            );
+            assert!(
+                reported_bytes >= 32_768 && reported_bytes.is_multiple_of(4),
+                "primary buffer GetCaps must report a non-zero frame-aligned ring size (got {reported_bytes})"
+            );
+
+            // GetCurrentPosition advances on the declared clock and wraps cleanly within reported_bytes.
+            ctx.clock_millis = 0;
+            assert_eq!(position(ctx, primary, &[play_at, write_at]).unwrap(), S_OK);
+            let p0 = ctx.mem.read_u32(play_at).unwrap();
+            assert_eq!(p0, 0);
+
+            ctx.clock_millis = 100;
+            assert_eq!(position(ctx, primary, &[play_at, write_at]).unwrap(), S_OK);
+            let p100 = ctx.mem.read_u32(play_at).unwrap();
+            assert!(p100 > p0 && p100 < reported_bytes, "p100={p100}");
+            assert_eq!(p100 % 4, 0);
+
+            ctx.clock_millis = 2_000;
+            assert_eq!(position(ctx, primary, &[play_at, write_at]).unwrap(), S_OK);
+            let p2000 = ctx.mem.read_u32(play_at).unwrap();
+            assert!(
+                p2000 < reported_bytes && p2000 % 4 == 0,
+                "primary position must wrap within reported_bytes ({reported_bytes}), got {p2000}"
+            );
+
+            // LLSNAP v2 round-trip preserves primary buffer flags and caps cleanly.
+            let mut w = Writer::new();
+            ctx.state.sound.snap(&mut w);
+            let mut restored = Sounds::default();
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            assert_eq!(r.remaining(), 0);
+            assert_eq!(
+                restored.buffers[&primary].flags,
+                DSBCAPS_PRIMARYBUFFER | 0x10
+            );
         });
     }
 }

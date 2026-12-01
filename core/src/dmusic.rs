@@ -46,6 +46,13 @@ pub const DMUS_CURVET_PBCURVE: u8 = 0x03;
 pub const DMUS_CURVET_CCCURVE: u8 = 0x04;
 pub const DMUS_CURVE_RESET: u8 = 0x01;
 
+/// `DMUS_CURVES_*` curve interpolation shapes from `dmusici.h`.
+pub const DMUS_CURVES_LINEAR: u8 = 0x00;
+pub const DMUS_CURVES_INSTANT: u8 = 0x01;
+pub const DMUS_CURVES_EXP: u8 = 0x02;
+pub const DMUS_CURVES_LOG: u8 = 0x03;
+pub const DMUS_CURVES_SINE: u8 = 0x04;
+
 /// Track class GUIDs (`CLSID_DirectMusic*Track`) in little-endian binary layout.
 const CLSID_CHORD_TRACK: [u8; 16] = [
     0x8b, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd,
@@ -302,7 +309,7 @@ pub struct TimeSigEvent {
     pub time_sig: TimeSig,
 }
 
-/// One direct MIDI sequence note in a sequence track (`seqt`).
+/// One direct MIDI sequence note in a sequence track (`seqt.evtl`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeqItem {
     pub time: u32,
@@ -311,6 +318,22 @@ pub struct SeqItem {
     pub status: u8,
     pub byte1: u8,
     pub byte2: u8,
+}
+
+/// One controller or pitch-bend curve in a sequence track (`seqt.curl`, `DMUS_IO_CURVE_ITEM`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeqCurve {
+    pub time: u32,
+    pub duration: u32,
+    pub reset_duration: u32,
+    pub pchannel: u32,
+    pub start_value: i16,
+    pub end_value: i16,
+    pub reset_value: i16,
+    pub event_type: u8,
+    pub curve_shape: u8,
+    pub cc_data: u8,
+    pub flags: u8,
 }
 
 /// A DirectMusic segment (`RIFF:DMSG`).
@@ -325,6 +348,9 @@ pub struct Segment {
     pub loop_end: u32,
     pub default_scale_root: u8,
     pub default_scale_mask: u32,
+    /// Set by `IDirectMusicSegment::SetParam(GUID_DisableTempo)` to prevent
+    /// this segment's tempo track from overriding performance tempo messages.
+    pub tempo_disabled: bool,
     pub chords: Vec<ChordEvent>,
     pub commands: Vec<CommandEvent>,
     pub tempos: Vec<TempoEvent>,
@@ -332,6 +358,7 @@ pub struct Segment {
     pub styles: Vec<StyleRef>,
     pub bands: Vec<BandEvent>,
     pub seq_items: Vec<SeqItem>,
+    pub seq_curves: Vec<SeqCurve>,
 }
 
 /// Convert a DirectMusic `wMusicValue` and effective playmode into a MIDI note
@@ -798,6 +825,7 @@ pub fn parse_segment(bytes: &[u8]) -> Result<Segment, &'static str> {
     seg.styles.sort_by_key(|s| s.time);
     seg.bands.sort_by_key(|b| b.time);
     seg.seq_items.sort_by_key(|s| s.time);
+    seg.seq_curves.sort_by_key(|c| c.time);
 
     Ok(seg)
 }
@@ -853,7 +881,7 @@ fn parse_track(inner: &[u8], seg: &mut Segment) {
                 }
             }
         } else if track_class == CLSID_SEQ_TRACK && &id == b"seqt" {
-            parse_seq_track(payload, &mut seg.seq_items);
+            parse_seq_track(payload, &mut seg.seq_items, &mut seg.seq_curves);
         } else if track_class == CLSID_TIMESIG_TRACK {
             if &id == b"tims" {
                 parse_timesig_records(payload, &mut seg.time_sigs);
@@ -998,25 +1026,54 @@ fn parse_band_track(body: &[u8], out: &mut Vec<BandEvent>) {
     }
 }
 
-fn parse_seq_track(body: &[u8], out: &mut Vec<SeqItem>) {
+fn parse_seq_track(body: &[u8], items: &mut Vec<SeqItem>, curves: &mut Vec<SeqCurve>) {
     for (id, payload) in Chunks::new(body) {
-        if &id == b"evtl" {
-            for rec in records(payload, 18) {
-                // DMUS_IO_SEQ_ITEM (pack(2)): mtTime(4), mtDuration(4), dwPChannel(4),
-                // nOffset(2), bStatus(1), bByte1(1), bByte2(1).
-                let base = music_time_at(rec, 0);
-                let n_offset = u16_at(rec, 12).unwrap_or(0) as i16;
-                let time =
-                    (i64::from(base) + i64::from(n_offset)).clamp(0, i64::from(u32::MAX)) as u32;
-                out.push(SeqItem {
-                    time,
-                    duration: music_time_at(rec, 4),
-                    pchannel: u32_at(rec, 8).unwrap_or(0),
-                    status: rec[14],
-                    byte1: rec[15],
-                    byte2: rec[16],
-                });
+        match &id {
+            b"evtl" => {
+                for rec in records(payload, 18) {
+                    // DMUS_IO_SEQ_ITEM (pack(2)): mtTime(4), mtDuration(4), dwPChannel(4),
+                    // nOffset(2), bStatus(1), bByte1(1), bByte2(1).
+                    let base = music_time_at(rec, 0);
+                    let n_offset = u16_at(rec, 12).unwrap_or(0) as i16;
+                    let time = (i64::from(base) + i64::from(n_offset)).clamp(0, i64::from(u32::MAX))
+                        as u32;
+                    items.push(SeqItem {
+                        time,
+                        duration: music_time_at(rec, 4),
+                        pchannel: u32_at(rec, 8).unwrap_or(0),
+                        status: rec[14],
+                        byte1: rec[15],
+                        byte2: rec[16],
+                    });
+                }
             }
+            b"curl" => {
+                for rec in records(payload, 28) {
+                    // DMUS_IO_CURVE_ITEM (dmusicf.h, 28 B in DX6/7, 32 B in DX8):
+                    // +0 mtStart(4), +4 mtDuration(4), +8 mtResetDuration(4),
+                    // +12 dwPChannel(4), +16 nOffset(2), +18 nStartValue(2),
+                    // +20 nEndValue(2), +22 nResetValue(2), +24 bType(1),
+                    // +25 bCurveShape(1), +26 bCCData(1), +27 bFlags(1).
+                    let base = music_time_at(rec, 0);
+                    let n_offset = u16_at(rec, 16).unwrap_or(0) as i16;
+                    let time = (i64::from(base) + i64::from(n_offset)).clamp(0, i64::from(u32::MAX))
+                        as u32;
+                    curves.push(SeqCurve {
+                        time,
+                        duration: music_time_at(rec, 4),
+                        reset_duration: music_time_at(rec, 8),
+                        pchannel: u32_at(rec, 12).unwrap_or(0),
+                        start_value: u16_at(rec, 18).unwrap_or(0) as i16,
+                        end_value: u16_at(rec, 20).unwrap_or(0) as i16,
+                        reset_value: u16_at(rec, 22).unwrap_or(0) as i16,
+                        event_type: rec[24],
+                        curve_shape: rec[25],
+                        cc_data: rec[26],
+                        flags: rec[27],
+                    });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1093,13 +1150,20 @@ pub fn select_pattern(style: &Style, groove: u8) -> Option<&Pattern> {
         .or_else(|| style.patterns.first())
 }
 
-fn emit_curve_value(ch: u32, curve: &StyleCurve, value: i16, tick: u32, out: &mut Vec<(u32, u32)>) {
-    match curve.event_type {
+fn emit_curve_midi(
+    ch: u32,
+    event_type: u8,
+    cc_data: u8,
+    value: i16,
+    tick: u32,
+    out: &mut Vec<(u32, u32)>,
+) {
+    match event_type {
         DMUS_CURVET_CCCURVE => {
             let val = (value.clamp(0, 127) as u32) & 0x7f;
             out.push((
                 tick,
-                0xb0 | ch | (u32::from(curve.cc_data & 0x7f) << 8) | (val << 16),
+                0xb0 | ch | (u32::from(cc_data & 0x7f) << 8) | (val << 16),
             ));
         }
         DMUS_CURVET_PBCURVE => {
@@ -1110,6 +1174,126 @@ fn emit_curve_value(ch: u32, curve: &StyleCurve, value: i16, tick: u32, out: &mu
             ));
         }
         _ => {}
+    }
+}
+
+fn emit_curve_value(ch: u32, curve: &StyleCurve, value: i16, tick: u32, out: &mut Vec<(u32, u32)>) {
+    emit_curve_midi(ch, curve.event_type, curve.cc_data, value, tick, out);
+}
+
+/// Evaluate a DirectMusic curve shape deterministically in Q16 fixed-point
+/// integer arithmetic for `0 <= elapsed <= duration`.
+#[must_use]
+pub fn eval_curve_shape(shape: u8, start: i16, end: i16, elapsed: u32, duration: u32) -> i16 {
+    if shape == DMUS_CURVES_INSTANT || duration == 0 || elapsed >= duration {
+        return end;
+    }
+    if elapsed == 0 || start == end {
+        return start;
+    }
+    const Q16: u64 = 1 << 16;
+    let t = (u64::from(elapsed) * Q16) / u64::from(duration);
+    let u = match shape {
+        DMUS_CURVES_EXP => (t * t) >> 16,
+        DMUS_CURVES_LOG => {
+            let inv = Q16 - t;
+            Q16 - ((inv * inv) >> 16)
+        }
+        DMUS_CURVES_SINE => {
+            let t2 = (t * t) >> 16;
+            let t3 = (t2 * t) >> 16;
+            (3 * t2).saturating_sub(2 * t3)
+        }
+        _ => t,
+    };
+    let delta = i64::from(end) - i64::from(start);
+    let scaled = delta * (u as i64);
+    let offset = if scaled >= 0 {
+        (scaled + (Q16 as i64 / 2)) >> 16
+    } else {
+        -(((-scaled) + (Q16 as i64 / 2)) >> 16)
+    };
+    (i64::from(start) + offset).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+}
+
+fn emit_seq_curve(curve: &SeqCurve, superseded_reset: bool, out: &mut Vec<(u32, u32)>) {
+    if curve.pchannel >= 16 {
+        return;
+    }
+    if curve.event_type != DMUS_CURVET_CCCURVE && curve.event_type != DMUS_CURVET_PBCURVE {
+        return;
+    }
+    let ch = curve.pchannel & 0x0f;
+    if curve.curve_shape == DMUS_CURVES_INSTANT
+        || curve.duration == 0
+        || curve.start_value == curve.end_value
+    {
+        emit_curve_midi(
+            ch,
+            curve.event_type,
+            curve.cc_data,
+            curve.end_value,
+            curve.time,
+            out,
+        );
+    } else {
+        // Step every 48 ticks (1/16th beat at DMUS_PPQ=768), capped at 64 steps,
+        // skipping duplicate values so MIDI queues stay compact and deterministic.
+        let steps = curve.duration.div_ceil(48).clamp(1, 64);
+        emit_curve_midi(
+            ch,
+            curve.event_type,
+            curve.cc_data,
+            curve.start_value,
+            curve.time,
+            out,
+        );
+        let mut last_val = curve.start_value;
+        for step in 1..steps {
+            let elapsed = (u64::from(curve.duration) * u64::from(step) / u64::from(steps)) as u32;
+            let val = eval_curve_shape(
+                curve.curve_shape,
+                curve.start_value,
+                curve.end_value,
+                elapsed,
+                curve.duration,
+            );
+            if val != last_val {
+                emit_curve_midi(
+                    ch,
+                    curve.event_type,
+                    curve.cc_data,
+                    val,
+                    curve.time.saturating_add(elapsed),
+                    out,
+                );
+                last_val = val;
+            }
+        }
+        if curve.end_value != last_val {
+            emit_curve_midi(
+                ch,
+                curve.event_type,
+                curve.cc_data,
+                curve.end_value,
+                curve.time.saturating_add(curve.duration),
+                out,
+            );
+        }
+    }
+    if (curve.flags & DMUS_CURVE_RESET) != 0 && !superseded_reset {
+        let reset_tick = curve
+            .time
+            .saturating_add(curve.duration)
+            .saturating_add(curve.reset_duration);
+        emit_curve_midi(
+            ch,
+            curve.event_type,
+            curve.cc_data,
+            curve.reset_value,
+            reset_tick,
+            out,
+        );
     }
 }
 
@@ -1141,7 +1325,31 @@ pub fn render_measure<'a, F>(
         }
     }
 
-    // 2. Direct sequence track events in this measure.
+    // 2. Direct sequence track curves in this measure (before notes at the same tick).
+    let curve_start = seg.seq_curves.partition_point(|c| c.time < measure_tick);
+    for (offset, curve) in seg.seq_curves[curve_start..].iter().enumerate() {
+        if curve.time >= measure_end {
+            break;
+        }
+        let idx = curve_start + offset;
+        let reset_tick = curve
+            .time
+            .saturating_add(curve.duration)
+            .saturating_add(curve.reset_duration);
+        let superseded_reset = (curve.flags & DMUS_CURVE_RESET) != 0
+            && seg.seq_curves[idx + 1..]
+                .iter()
+                .take_while(|next| next.time <= reset_tick)
+                .any(|next| {
+                    next.pchannel == curve.pchannel
+                        && next.event_type == curve.event_type
+                        && next.cc_data == curve.cc_data
+                        && next.time > curve.time
+                });
+        emit_seq_curve(curve, superseded_reset, out);
+    }
+
+    // 3. Direct sequence track events in this measure.
     for item in &seg.seq_items {
         if item.time >= measure_tick && item.time < measure_end && item.pchannel < 16 {
             let status = (item.status & 0xf0) | (item.pchannel as u8 & 0x0f);
@@ -1414,6 +1622,35 @@ impl Snap for SeqItem {
     }
 }
 
+impl Snap for SeqCurve {
+    fn snap(&mut self, v: &mut dyn Visitor) {
+        let Self {
+            time,
+            duration,
+            reset_duration,
+            pchannel,
+            start_value,
+            end_value,
+            reset_value,
+            event_type,
+            curve_shape,
+            cc_data,
+            flags,
+        } = self;
+        v.u32(time);
+        v.u32(duration);
+        v.u32(reset_duration);
+        v.u32(pchannel);
+        v.i16(start_value);
+        v.i16(end_value);
+        v.i16(reset_value);
+        v.u8(event_type);
+        v.u8(curve_shape);
+        v.u8(cc_data);
+        v.u8(flags);
+    }
+}
+
 impl Snap for Segment {
     fn snap(&mut self, v: &mut dyn Visitor) {
         let Self {
@@ -1426,6 +1663,7 @@ impl Snap for Segment {
             loop_end,
             default_scale_root,
             default_scale_mask,
+            tempo_disabled,
             chords,
             commands,
             tempos,
@@ -1433,6 +1671,7 @@ impl Snap for Segment {
             styles,
             bands,
             seq_items,
+            seq_curves,
         } = self;
         v.bytes(guid);
         v.string(name);
@@ -1443,6 +1682,7 @@ impl Snap for Segment {
         v.u32(loop_end);
         v.u8(default_scale_root);
         v.u32(default_scale_mask);
+        v.bool(tempo_disabled);
         snap_vec(v, chords, |c, v| c.snap(v));
         snap_vec(v, commands, |c, v| c.snap(v));
         snap_vec(v, tempos, |t, v| t.snap(v));
@@ -1450,6 +1690,7 @@ impl Snap for Segment {
         snap_vec(v, styles, |s, v| s.snap(v));
         snap_vec(v, bands, |b, v| b.snap(v));
         snap_vec(v, seq_items, |s, v| s.snap(v));
+        snap_vec(v, seq_curves, |c, v| c.snap(v));
     }
 }
 
@@ -1795,6 +2036,169 @@ mod tests {
         let mut r = crate::snap::Reader::new(&w.out);
         restored.snap(&mut r);
         assert!(!r.failed());
+        assert_eq!(restored, seg);
+    }
+
+    #[test]
+    fn seq_track_curl_parses_evaluates_shapes_resets_and_snaps() {
+        let mut segh = Vec::new();
+        for w in [0u32, 3072, 0, 0, 3072, 0] {
+            segh.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut seq_trkh = vec![
+            0x86, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+        seq_trkh.extend_from_slice(&[0u8; 16]);
+
+        let push_curve = |buf: &mut Vec<u8>,
+                          start: i32,
+                          dur: i32,
+                          rdur: i32,
+                          pch: u32,
+                          off: i16,
+                          sv: i16,
+                          ev: i16,
+                          rv: i16,
+                          btype: u8,
+                          shape: u8,
+                          cc: u8,
+                          flags: u8| {
+            buf.extend_from_slice(&start.to_le_bytes());
+            buf.extend_from_slice(&dur.to_le_bytes());
+            buf.extend_from_slice(&rdur.to_le_bytes());
+            buf.extend_from_slice(&pch.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sv.to_le_bytes());
+            buf.extend_from_slice(&ev.to_le_bytes());
+            buf.extend_from_slice(&rv.to_le_bytes());
+            buf.extend_from_slice(&[btype, shape, cc, flags]);
+        };
+
+        let mut curl = Vec::new();
+        // sizeof(DMUS_IO_CURVE_ITEM)
+        curl.extend_from_slice(&28u32.to_le_bytes());
+        // 1. Instant CC 7 volume=127 at tick 0 on channel 2 (negative offset clamps to 0).
+        push_curve(
+            &mut curl,
+            2,
+            1,
+            0,
+            2,
+            -10,
+            0,
+            127,
+            0,
+            DMUS_CURVET_CCCURVE,
+            DMUS_CURVES_INSTANT,
+            7,
+            0,
+        );
+        // 2. Linear CC 10 pan sweep from 20 -> 100 over 192 ticks (4 steps of 48 ticks).
+        push_curve(
+            &mut curl,
+            100,
+            192,
+            0,
+            2,
+            0,
+            20,
+            100,
+            0,
+            DMUS_CURVET_CCCURVE,
+            DMUS_CURVES_LINEAR,
+            10,
+            0,
+        );
+        // 3. Pitch bend with reset at 200+1+100=301 that gets superseded by #4 at tick 250.
+        push_curve(
+            &mut curl,
+            200,
+            1,
+            100,
+            2,
+            0,
+            10_000,
+            10_000,
+            8192,
+            DMUS_CURVET_PBCURVE,
+            DMUS_CURVES_INSTANT,
+            0,
+            DMUS_CURVE_RESET,
+        );
+        // 4. Pitch bend at tick 250 with reset at 250+1+200=451 (not superseded).
+        push_curve(
+            &mut curl,
+            250,
+            1,
+            200,
+            2,
+            0,
+            12_288,
+            12_288,
+            8192,
+            DMUS_CURVET_PBCURVE,
+            DMUS_CURVES_INSTANT,
+            0,
+            DMUS_CURVE_RESET,
+        );
+
+        let seq_track = list(
+            b"RIFF",
+            b"DMTK",
+            &[
+                riff(b"trkh", &seq_trkh),
+                riff(b"seqt", &riff(b"curl", &curl)),
+            ],
+        );
+        let seg_bytes = list(
+            b"RIFF",
+            b"DMSG",
+            &[riff(b"segh", &segh), list(b"LIST", b"trkl", &[seq_track])],
+        );
+        let mut seg = parse_segment(&seg_bytes).expect("parse segment with seqt.curl");
+        assert_eq!(seg.seq_curves.len(), 4);
+        assert_eq!(seg.seq_curves[0].time, 0);
+        assert_eq!(seg.seq_curves[0].cc_data, 7);
+        assert_eq!(seg.seq_curves[0].end_value, 127);
+
+        let mut transpose = [0i16; 16];
+        let mut events = Vec::new();
+        render_measure(&seg, 0, 3072, 0, &mut transpose, |_| None, &mut events);
+
+        // Instant CC 7 volume=127 at tick 0 on channel 2.
+        assert!(events.contains(&(0, 0x7f_07_b2)));
+        // Linear CC 10 pan sweep starts at 20 (tick 100), hits midpoint 60 (tick 196), ends at 100 (tick 292).
+        assert!(events.contains(&(100, 0x14_0a_b2)));
+        assert!(events.contains(&(196, 0x3c_0a_b2)));
+        assert!(events.contains(&(292, 0x64_0a_b2)));
+        // Superseded pitch-bend reset at tick 301 must NOT be emitted; final reset at tick 451 MUST fire.
+        assert!(!events.iter().any(|&(t, _)| t == 301));
+        assert!(events.contains(&(451, 0x40_00_e2)));
+
+        // Fixed-point curve shape monotonicity and endpoints.
+        for shape in [
+            DMUS_CURVES_LINEAR,
+            DMUS_CURVES_EXP,
+            DMUS_CURVES_LOG,
+            DMUS_CURVES_SINE,
+        ] {
+            assert_eq!(eval_curve_shape(shape, 0, 100, 0, 100), 0);
+            assert_eq!(eval_curve_shape(shape, 0, 100, 100, 100), 100);
+        }
+        assert!(eval_curve_shape(DMUS_CURVES_EXP, 0, 100, 50, 100) < 50);
+        assert!(eval_curve_shape(DMUS_CURVES_LOG, 0, 100, 50, 100) > 50);
+        assert_eq!(eval_curve_shape(DMUS_CURVES_SINE, 0, 100, 50, 100), 50);
+
+        // LLSNAP v2 round-trip preserves seq_curves and tempo_disabled.
+        seg.tempo_disabled = true;
+        let mut w = crate::snap::Writer::new();
+        seg.snap(&mut w);
+        let mut restored = Segment::default();
+        let mut r = crate::snap::Reader::new(&w.out);
+        restored.snap(&mut r);
+        assert!(!r.failed());
+        assert_eq!(r.remaining(), 0);
         assert_eq!(restored, seg);
     }
 }
