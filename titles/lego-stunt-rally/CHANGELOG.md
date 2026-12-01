@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-12-01
 
+Unflagged `CLSID_AMMultiMediaStream` Indeo 5 + PCM intro FMV playback (`titles/lego-stunt-rally/{src/lib.rs,routes/first-light.route,tests/lego_stunt_rally.rs}`, #449):
+
+- Retires `--guest-args "/NOINTROVIDEO"`: `routes/first-light.route` now boots `_msr.exe /FROMLAUNCHER` completely unflagged through unskippable `legospin.avi` (`320x240` IV50 @ 15 fps, 280 frames, flips `20..299`), the LEGO Media copyright splash (`300..507`), and `intro.avi` (`320x240` IV50 @ 15 fps, 1110 frames, skipped natively via `Space` at flip `550`; `click_in_a_movie: None` confirmed truthful as `_msr.exe` handles left-click/Space/Escape/Return natively on skippable FMVs) to the animated Main Menu, Exit `(36, 36)` -> checkmark `(360, 335)` -> clean `ExitProcess(0)` (`cursor 1,165,267,724`, `flips 605`, `declared_millis 32,649`, `state_digest` `9d802c6539686c2c…`).
+- Updates real-disc `first-light.route` tests to verify zero `/NOINTROVIDEO`, distinct non-black frames across both intro FMVs, splash, Main Menu, and Exit dialog, non-silent intro FMV PCM audio (`legospin.avi` RMS `4366.4` / peak `29,952`; `intro.avi` RMS `1442.3` / peak `11,776`), bit-exact replay + audio determinism, and `LLSNAP v2` cold snapshot/restore parity both mid-FMV (`flip 57` `legospin.avi`, `flip 513` `intro.avi`) and on Main Menu (`flip 570`).
+- Adds real-disc AVI decode test verifying all 41/41 retail `_avi_/*.avi` movies on `stunt-rally.iso` (`27` landscape `320x240`, `14` portrait `240x320` `sz_idx=15`, `39` PCM-audio + `2` video-only, including trailing-space Joliet `out city .avi`, `5,020` total IV50 frames).
+
 First Light milestone (`titles/lego-stunt-rally/routes/first-light.route`, #447):
 
 - Declares `default_guest_args: "/FROMLAUNCHER"` on `LEGO_STUNT_RALLY` (matching `StuntRally.exe`'s invocation of `_msr.exe /FROMLAUNCHER`).

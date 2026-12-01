@@ -426,6 +426,23 @@ impl MoviePlayer {
         self.due_millis(self.frames())
     }
 
+    /// Frame period in 100-nanosecond stream-time units (`10_000_000 * scale / rate`),
+    /// clamped to at least `1` so guests computing `duration / tpf` never divide by zero.
+    #[must_use]
+    pub fn time_per_frame_100ns(&self) -> u64 {
+        let (num, den) = match &self.media {
+            Media::AviIv50 { avi, video, .. } => {
+                let stream = &avi.streams[*video];
+                (u128::from(stream.scale), u128::from(stream.rate.max(1)))
+            }
+            Media::Mpeg1 {
+                fps_num, fps_den, ..
+            } => (u128::from(*fps_den), u128::from((*fps_num).max(1))),
+        };
+        let tpf = num * 10_000_000 / den;
+        u64::try_from(tpf).unwrap_or(u64::MAX).max(1)
+    }
+
     /// Total stream duration in seconds (`IMediaPosition::get_Duration`).
     #[must_use]
     pub fn duration_secs(&self) -> f64 {
@@ -1496,5 +1513,71 @@ mod tests {
         let mut bad_store = MovieStore::default();
         assert!(bad.rehydrate(&mut bad_store, &mut bad_tree).is_err());
         assert!(bad_store.is_empty());
+    }
+
+    #[test]
+    fn time_per_frame_100ns_handles_standard_and_extreme_rates() -> Result<(), String> {
+        let mut tree = Tree::new();
+        let avi_15 = synthetic_avi(Some(b"IV50"), 2, false, 0);
+        let mut avi_25 = synthetic_avi(Some(b"IV50"), 2, false, 0);
+        // Patch rate from 15 to 25 inside strh (offset of rate = strh + 24).
+        let strh_pos = avi_25
+            .windows(4)
+            .position(|w| w == b"strh")
+            .ok_or_else(|| "missing strh".to_owned())?;
+        avi_25[strh_pos + 8 + 24..strh_pos + 8 + 28].copy_from_slice(&25u32.to_le_bytes());
+
+        // Overflow-safe large scale (u32::MAX) with rate = 1_000_000.
+        let mut avi_large = synthetic_avi(Some(b"IV50"), 2, false, 0);
+        let large_pos = avi_large
+            .windows(4)
+            .position(|w| w == b"strh")
+            .ok_or_else(|| "missing strh".to_owned())?;
+        avi_large[large_pos + 8 + 20..large_pos + 8 + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+        avi_large[large_pos + 8 + 24..large_pos + 8 + 28]
+            .copy_from_slice(&1_000_000u32.to_le_bytes());
+
+        // Zero scale clamps to at least 1 (never 0 so duration/tpf never divides by zero).
+        let mut avi_zero = synthetic_avi(Some(b"IV50"), 2, false, 0);
+        let zero_pos = avi_zero
+            .windows(4)
+            .position(|w| w == b"strh")
+            .ok_or_else(|| "missing strh".to_owned())?;
+        avi_zero[zero_pos + 8 + 20..zero_pos + 8 + 24].copy_from_slice(&0u32.to_le_bytes());
+
+        tree.declare("C:\\GAME\\F15.AVI", avi_15);
+        tree.declare("C:\\GAME\\F25.AVI", avi_25);
+        tree.declare("C:\\GAME\\FLARGE.AVI", avi_large);
+        tree.declare("C:\\GAME\\FZERO.AVI", avi_zero);
+        tree.declare("C:\\GAME\\F25.MPG", synthetic_mpeg1(2, 0));
+
+        let mut store = MovieStore::default();
+        let p15 = MoviePlayer::open("f15.avi".into(), "C:\\GAME\\F15.AVI", &mut store, &mut tree)
+            .map_err(|e| format!("open f15: {e:?}"))?;
+        let p25 = MoviePlayer::open("f25.avi".into(), "C:\\GAME\\F25.AVI", &mut store, &mut tree)
+            .map_err(|e| format!("open f25: {e:?}"))?;
+        let plarge = MoviePlayer::open(
+            "flarge.avi".into(),
+            "C:\\GAME\\FLARGE.AVI",
+            &mut store,
+            &mut tree,
+        )
+        .map_err(|e| format!("open flarge: {e:?}"))?;
+        let pzero = MoviePlayer::open(
+            "fzero.avi".into(),
+            "C:\\GAME\\FZERO.AVI",
+            &mut store,
+            &mut tree,
+        )
+        .map_err(|e| format!("open fzero: {e:?}"))?;
+        let pmpg = MoviePlayer::open("f25.mpg".into(), "C:\\GAME\\F25.MPG", &mut store, &mut tree)
+            .map_err(|e| format!("open f25.mpg: {e:?}"))?;
+
+        assert_eq!(p15.time_per_frame_100ns(), 666_666);
+        assert_eq!(p25.time_per_frame_100ns(), 400_000);
+        assert_eq!(plarge.time_per_frame_100ns(), u64::from(u32::MAX) * 10);
+        assert_eq!(pzero.time_per_frame_100ns(), 1);
+        assert_eq!(pmpg.time_per_frame_100ns(), 400_000);
+        Ok(())
     }
 }

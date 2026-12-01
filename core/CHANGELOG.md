@@ -5,6 +5,11 @@ One heading per version, newest first. What each part of core's version means is
 
 ## 2.0.0 — 2026-12-01
 
+DirectShow `AMMultiMediaStream` `GetState` and `IDirectDrawMediaStream::GetTimePerFrame` completion (`core/src/{movie.rs,win32/amstream.rs}`, `core/tests/snapshots.rs`, #449), strictly generic with zero title keys in `core/src/`, full `LLSNAP v2` `Snap` coverage, and zero drift on existing titles:
+
+- **`MoviePlayer::time_per_frame_100ns` (`core/src/movie.rs`):** Computes overflow-safe 100-nanosecond frame duration (`10_000_000 * scale / rate` via `u128`, clamped to `>= 1` so guests computing `duration / tpf` never divide by zero) for both AVI and MPEG-1 streams.
+- **`IAMMultiMediaStream::GetState` & `IDirectDrawMediaStream::GetTimePerFrame` (`core/src/win32/amstream.rs`):** Wires `GetState` (`STREAMSTATE_RUN = 1` while playing, `STREAMSTATE_STOP = 0` when stopped or after `MS_S_ENDOFSTREAM` marks completion) and `GetTimePerFrame` (100 ns frame period via `owner_of`), with `E_POINTER` / `MS_E_NOSTREAM` validation, verified `IDirectDrawSurface4`/`IDirectDrawSurface` QI surface-face resolution in `CreateSample` / `Update`, and unit + `LLSNAP v2` cold snapshot round-trip tests.
+
 Win32 boot shims, DirectX 7/DirectInput/DirectMusic/DirectSound fixes, `Title::default_guest_args`, and ADR-0005 cooperative threading fixes (`core/src/{title,machine,run,win32/{mod,dsetup,mpr,winspool,gdi32,user32,winmm,ole32,d3drm,kernel32,d3d,pipeline,ddraw,dinput,dmusic,dsound},control/inspect}.rs`, #447), strictly generic with zero title keys in `core/src/`, full `LLSNAP v2` `Snap` coverage, and zero drift on existing titles:
 
 - **Default guest arguments (`core/src/{title,machine,run}.rs`):** Adds declared `Title::default_guest_args: &'static str` (seeded on `Machine::new`, empty on all other titles, cleanly concatenated with CLI `--guest-args`).
