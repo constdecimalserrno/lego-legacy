@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of core's version means is
 
 ## 2.0.0 — 2026-12-01
 
+DirectMusic `seqt.curl` curves, `GUID_DisableTempo` enforcement, DLS `wsmp` `ulType == 255` sentinel tolerance, and DirectSound `DSBCAPS_PRIMARYBUFFER` synthetic ring size + wrapped position (`core/src/{dls,dmusic,win32/{dmusic,dsound}}.rs`, #448), strictly generic with zero title keys in `core/src/`, full `LLSNAP v2` `Snap` coverage, and zero drift across all existing titles:
+
+- **DirectMusic `seqt.curl` curves & `GUID_DisableTempo` (`core/src/dmusic.rs`, `core/src/win32/dmusic.rs`):** Adds `SeqCurve` (`DMUS_IO_CURVE_ITEM`, 28-byte records in `seqt.curl`) parsing, deterministic Q16 fixed-point curve evaluation (`DMUS_CURVES_{LINEAR,INSTANT,EXP,LOG,SINE}`) with `DMUS_CURVE_RESET` supersede detection emitted before same-tick sequence notes in `render_measure`, and `Segment::tempo_disabled` persisted by `IDirectMusicSegment::SetParam(GUID_DisableTempo)` so tempo tracks do not overwrite `SendPMsg(DMUS_PMSGT_TEMPO)` across measures and loops (both snapshotted in `Segment::snap`).
+- **DLS `wsmp` one-shot loop sentinel (`core/src/dls.rs`):** Accepts `WLOOP.ulType == 255` (`0xFF`, DirectMusic Producer one-shot/unlooped sentinel) as unlooped (`None`) while validating loop record bounds and keeping all other unknown loop types refused.
+- **DirectSound `DSBCAPS_PRIMARYBUFFER` ring size & wrapped cursor (`core/src/win32/dsound.rs`):** Reports a synthetic frame-aligned 32 KiB (`PRIMARY_RING_BYTES = 32_768`) ring size in `IDirectSoundBuffer::GetCaps` for primary buffers created with `dwBufferBytes == 0` and wraps `GetCurrentPosition` modulo the ring size on the declared clock, leaving guest heap allocations and `LLSNAP v2` buffer layout untouched.
+
 DirectShow `AMMultiMediaStream` `GetState` and `IDirectDrawMediaStream::GetTimePerFrame` completion (`core/src/{movie.rs,win32/amstream.rs}`, `core/tests/snapshots.rs`, #449), strictly generic with zero title keys in `core/src/`, full `LLSNAP v2` `Snap` coverage, and zero drift on existing titles:
 
 - **`MoviePlayer::time_per_frame_100ns` (`core/src/movie.rs`):** Computes overflow-safe 100-nanosecond frame duration (`10_000_000 * scale / rate` via `u128`, clamped to `>= 1` so guests computing `duration / tpf` never divide by zero) for both AVI and MPEG-1 streams.

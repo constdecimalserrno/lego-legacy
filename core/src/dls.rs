@@ -316,15 +316,23 @@ fn wsmp(b: &[u8]) -> Result<Sample, Error> {
     let size = word(b, 0)? as usize;
     let looped = match word(b, 16)? {
         0 => None,
-        1 if word(b, size + 4)? != 0 => {
-            return Err(Error(
-                "a loop of a type DLS Level 1 does not have".to_owned(),
-            ))
-        }
-        1 => match (word(b, size + 8)?, word(b, size + 12)?) {
-            // DirectMusic Producer writes a `(0, 0)` loop entry for unlooped waves.
-            (0, 0) => None,
-            (start, length) => Some((start, length)),
+        1 => match word(b, size + 4)? {
+            0 => match (word(b, size + 8)?, word(b, size + 12)?) {
+                // DirectMusic Producer writes a `(0, 0)` loop entry for unlooped waves.
+                (0, 0) => None,
+                (start, length) => Some((start, length)),
+            },
+            // DirectMusic Producer writes `ulType == 255` (`0xFF`) as a one-shot
+            // unlooped sentinel (e.g. `yello.dlp`).
+            255 => {
+                let _ = (word(b, size + 8)?, word(b, size + 12)?);
+                None
+            }
+            _ => {
+                return Err(Error(
+                    "a loop of a type DLS Level 1 does not have".to_owned(),
+                ))
+            }
         },
         loops => {
             return Err(Error(format!(
@@ -839,5 +847,43 @@ mod tests {
         let outer = [tiny::wave(22_050, 8, &inner, &[])];
         assert!(Bank::parse(&tiny::bank_at(&one, &outer, &[0, 0])).is_ok());
         assert!(Bank::parse(&tiny::bank_at(&one, &outer, &[0, 44])).is_err());
+    }
+
+    #[test]
+    fn wsmp_loop_type_255_parses_as_unlooped_while_zero_and_unknown_types_hold() {
+        let make_wsmp_with_type = |loop_type: u32, start: u32, length: u32| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&20u32.to_le_bytes()); // cbSize
+            b.extend_from_slice(&60u16.to_le_bytes()); // usUnityNote
+            b.extend_from_slice(&0i16.to_le_bytes()); // sFineTune
+            b.extend_from_slice(&0i32.to_le_bytes()); // lAttenuation
+            b.extend_from_slice(&1u32.to_le_bytes()); // fulOptions
+            b.extend_from_slice(&1u32.to_le_bytes()); // cSampleLoops
+            b.extend_from_slice(&16u32.to_le_bytes()); // WLOOP.cbSize
+            b.extend_from_slice(&loop_type.to_le_bytes()); // WLOOP.ulType
+            b.extend_from_slice(&start.to_le_bytes()); // WLOOP.ulStart
+            b.extend_from_slice(&length.to_le_bytes()); // WLOOP.ulLength
+            tiny::chunk(b"wsmp", &b)
+        };
+        let four = tiny::samples(&[100, 200, 300, 400]);
+        let bank_with = |loop_type: u32, start: u32, length: u32| {
+            let w = make_wsmp_with_type(loop_type, start, length);
+            let rgn = tiny::region((0, 127), 0, 0, 0, std::slice::from_ref(&w));
+            let inst = tiny::instrument(0, 0, &[rgn], &[]);
+            let wave = tiny::wave(44_100, 16, &four, &[w]);
+            Bank::parse(&tiny::bank(&[inst], &[wave], &[0]))
+        };
+
+        // ulType == 255 (DirectMusic Producer one-shot sentinel) parses as unlooped.
+        let unlooped = bank_with(255, 0, 4).expect("ulType 255 parses as unlooped");
+        assert_eq!(unlooped.instruments[0].regions[0].sample.looped, None);
+
+        // ulType == 0 keeps normal forward loop behavior unchanged.
+        let looped = bank_with(0, 1, 3).expect("ulType 0 parses as forward loop");
+        assert_eq!(looped.instruments[0].regions[0].sample.looped, Some((1, 3)));
+
+        // Other unknown loop types remain refused.
+        assert!(bank_with(1, 0, 4).is_err(), "ulType 1 must be refused");
+        assert!(bank_with(254, 0, 4).is_err(), "ulType 254 must be refused");
     }
 }

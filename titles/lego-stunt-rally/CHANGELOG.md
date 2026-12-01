@@ -5,6 +5,11 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-12-01
 
+Real-disc DirectMusic `.sgp`/`.dlp` corpus & live `QMDX.dll` DirectSound + DirectMusic audio verification (`titles/lego-stunt-rally/tests/audio.rs`, #448):
+
+- Adds `art0001_corpus_parses_all_eleven_sgp_segments_and_both_dlp_soundbanks` verifying `res\ART0001.RFH`/`ART0001.RFD` decompression and parsing of all 11 `.sgp` segments (`7,006` `seqt.curl` curves total, including `3,637` in `iceslow.sgp`, `793` in `mrx2.sgp`, and `35` in `frontend.sgp`) and both `.dlp` soundbanks (`moto.dlp`: 62 instruments / 62 waves; `yello.dlp`: 7 instruments / 7 waves with `wsmp` `ulType == 255`), deterministic measure rendering, and `LLSNAP v2` `Segment::snap` round-trip parity.
+- Adds `first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_snapshot_parity` verifying unmodified guest `QMDX.dll` DirectSound initialization on Main Menu (live primary + secondary buffers, zero `waveOut` fallback), audible stereo PCM mixing from both DirectMusic (`moto.dlp` + `frontend.sgp`) and `QMDX.dll` DirectSound UI SFX across unflagged `first-light.route`, bit-exact PCM audio determinism across replays, and bit-exact `LLSNAP v2` cold snapshot/restore parity including audio blocks.
+
 Unflagged `CLSID_AMMultiMediaStream` Indeo 5 + PCM intro FMV playback (`titles/lego-stunt-rally/{src/lib.rs,routes/first-light.route,tests/lego_stunt_rally.rs}`, #449):
 
 - Retires `--guest-args "/NOINTROVIDEO"`: `routes/first-light.route` now boots `_msr.exe /FROMLAUNCHER` completely unflagged through unskippable `legospin.avi` (`320x240` IV50 @ 15 fps, 280 frames, flips `20..299`), the LEGO Media copyright splash (`300..507`), and `intro.avi` (`320x240` IV50 @ 15 fps, 1110 frames, skipped natively via `Space` at flip `550`; `click_in_a_movie: None` confirmed truthful as `_msr.exe` handles left-click/Space/Escape/Return natively on skippable FMVs) to the animated Main Menu, Exit `(36, 36)` -> checkmark `(360, 335)` -> clean `ExitProcess(0)` (`cursor 1,165,267,724`, `flips 605`, `declared_millis 32,649`, `state_digest` `9d802c6539686c2c…`).
