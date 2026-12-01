@@ -260,6 +260,11 @@ pub struct Title {
     /// resolves its own files against it, so it has to be the same on every
     /// run and on every host.
     pub install_dir: &'static str,
+    /// Declared default command-line switches appended after the quoted entry
+    /// image path in `GetCommandLineA`/`W`, representing what a title's own
+    /// launcher passes when invoking the game binary (#447). Extra `--guest-args`
+    /// from the CLI are appended after these, separated by a space.
+    pub default_guest_args: &'static str,
     /// The key a click is also handed to this title as, while one of its own
     /// movies is playing.
     ///
@@ -338,6 +343,7 @@ impl Title {
         installed: Installed::Cabinet(""),
         registry: &[],
         install_dir: "C:\\STUB",
+        default_guest_args: "",
         click_in_a_movie: None,
         // The stub guest has no pointer of its own to draw.
         pointer_speed: (1.0, 1.0),

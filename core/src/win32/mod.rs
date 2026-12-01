@@ -14,10 +14,12 @@ pub mod d3drm;
 pub mod ddraw;
 pub mod dinput;
 pub mod dmusic;
+pub mod dsetup;
 pub mod dshow;
 pub mod dsound;
 pub mod gdi32;
 pub mod kernel32;
+pub mod mpr;
 pub mod msacm32;
 pub mod msvcrt;
 pub mod ole32;
@@ -26,6 +28,7 @@ pub mod scene;
 pub mod user32;
 pub mod version;
 pub mod winmm;
+pub mod winspool;
 
 pub use crate::com::ComState;
 use crate::com::ComTable;
@@ -199,8 +202,9 @@ pub struct GuestThread {
     pub handle: u32,
     /// What `GetCurrentThreadId` answers while it runs.
     pub id: u32,
-    /// Made suspended, or suspended since: it is not run until it is resumed.
-    pub suspended: bool,
+    /// Suspend count: zero means runnable, positive means suspended and
+    /// decremented by `ResumeThread` until zero (#447).
+    pub suspend_count: u32,
     /// It returned, or called `ExitThread`. Its registers are not run again.
     pub ended: bool,
     /// What it answered when it ended.
@@ -220,6 +224,10 @@ pub struct GuestThread {
     /// The handles it is parked on, while it waits for them. Signalling any
     /// of them is what wakes it before its timeout runs out (#60, #130).
     pub waiting_on: Vec<u32>,
+    /// One-shot wake grant from `PulseEvent` on this handle, consumed when
+    /// the parked waiter retries its wait call so the event itself stays
+    /// non-signalled (#447).
+    pub pulsed_wake: Option<u32>,
     /// It runs whenever it can run, ahead of every other thread, and keeps
     /// the processor until it waits: as Windows runs a thread of
     /// `THREAD_PRIORITY_TIME_CRITICAL` on a machine of one processor. Only
@@ -328,6 +336,9 @@ pub struct State {
     /// `SetWindowLongA` at non-negative offsets and read back via
     /// `GetWindowLongA` (#370).
     pub window_extra: Vec<u8>,
+    /// Per-window `GWL_USERDATA` (`-21`) word persisted across `SetWindowLongA`
+    /// and `GetWindowLongA` (#447).
+    pub window_userdata: u32,
     /// Where the pointer is, in the guest's own coordinates.
     pub pointer: (i32, i32),
     /// Where a person last put the pointer, which is what the mouse moved
@@ -446,6 +457,10 @@ pub struct State {
     pub timers: Vec<user32::Timer>,
     /// The modal dialog a title has up, while it has one.
     pub dialog: Option<user32::Dialog>,
+    /// Live modeless dialog handles created by `CreateDialogParamA` (#447).
+    pub modeless_dialogs: Vec<u32>,
+    /// Next handle to assign to a modeless dialog.
+    pub next_modeless_dialog: u32,
     /// What a title named its objects, by the object.
     pub names: BTreeMap<u32, String>,
     /// Values a title set on an object and may read back, by the object and
@@ -506,13 +521,14 @@ impl State {
                 cpu: crate::cpu::Cpu::default(),
                 handle: 0,
                 id: crate::machine::THREAD_ID,
-                suspended: false,
+                suspend_count: 0,
                 ended: false,
                 code: 0,
                 tls: Vec::new(),
                 wake_at: 0,
                 gives_up_at: 0,
                 waiting_on: Vec::new(),
+                pulsed_wake: None,
                 time_critical: false,
             }],
             thread: 0,
@@ -550,6 +566,7 @@ impl State {
             window_style: 0,
             window_instance: 0,
             window_extra: Vec::new(),
+            window_userdata: 0,
             // The middle of the screen: where Windows leaves the pointer when
             // a mode is set, and so where a title that draws its own starts
             // it. The first thing the mouse does is measured from here, and
@@ -592,6 +609,8 @@ impl State {
             messages: VecDeque::new(),
             timers: Vec::new(),
             dialog: None,
+            modeless_dialogs: Vec::new(),
+            next_modeless_dialog: user32::MODELESS_DIALOG_BASE,
             names: BTreeMap::new(),
             set_values: BTreeMap::new(),
             immediate: d3d::Immediate::default(),
@@ -615,6 +634,23 @@ impl State {
         let handle = HANDLE_BASE + (self.handles.len() as u32) * 4;
         self.handles.push(Some(object));
         handle
+    }
+
+    /// Find an open named kernel object (event, mutex, ...) by exact name,
+    /// returning its handle and kind (#447).
+    #[must_use]
+    pub fn find_named(&self, target: &str) -> Option<(u32, &'static str)> {
+        if target.is_empty() {
+            return None;
+        }
+        self.handles.iter().enumerate().find_map(|(i, slot)| {
+            if let Some(Object::Named { kind, name, .. }) = slot {
+                if name == target {
+                    return Some((HANDLE_BASE + (i as u32) * 4, *kind));
+                }
+            }
+            None
+        })
     }
 
     #[inline(always)]
@@ -1412,7 +1448,9 @@ fn written(dll: &str) -> impl Iterator<Item = &'static Shim> + '_ {
     // Windows compares library names whatever their case, the extension's too.
     let at = dll.len().saturating_sub(4);
     let bare = match dll.get(at..) {
-        Some(ext) if ext.eq_ignore_ascii_case(".dll") => &dll[..at],
+        Some(ext) if ext.eq_ignore_ascii_case(".dll") || ext.eq_ignore_ascii_case(".drv") => {
+            &dll[..at]
+        }
         _ => dll,
     };
     [
@@ -1424,13 +1462,16 @@ fn written(dll: &str) -> impl Iterator<Item = &'static Shim> + '_ {
         dinput::SHIMS,
         dsound::SHIMS,
         ddraw::SHIMS,
+        dsetup::SHIMS,
         gdi32::SHIMS,
         d3drm::SHIMS,
         avifile::SHIMS,
+        mpr::SHIMS,
         msacm32::SHIMS,
         ole32::SHIMS,
         version::SHIMS,
         winmm::SHIMS,
+        winspool::SHIMS,
     ]
     .into_iter()
     .flatten()
@@ -1697,25 +1738,27 @@ impl crate::snap::Snap for GuestThread {
             cpu,
             handle,
             id,
-            suspended,
+            suspend_count,
             ended,
             code,
             tls,
             wake_at,
             gives_up_at,
             waiting_on,
+            pulsed_wake,
             time_critical,
         } = self;
         cpu.snap(v);
         v.u32(handle);
         v.u32(id);
-        v.bool(suspended);
+        v.u32(suspend_count);
         v.bool(ended);
         v.u32(code);
         crate::snap::snap_u32_vec(v, tls);
         v.u64(wake_at);
         v.u64(gives_up_at);
         crate::snap::snap_u32_vec(v, waiting_on);
+        crate::snap::snap_option(v, pulsed_wake, |h, v| v.u32(h));
         v.bool(time_critical);
     }
 }
@@ -1794,6 +1837,7 @@ impl crate::snap::Snap for State {
             window_style,
             window_instance,
             window_extra,
+            window_userdata,
             pointer,
             last_move,
             display_mode,
@@ -1843,6 +1887,8 @@ impl crate::snap::Snap for State {
             messages,
             timers,
             dialog,
+            modeless_dialogs,
+            next_modeless_dialog,
             names,
             set_values,
             immediate,
@@ -1878,13 +1924,14 @@ impl crate::snap::Snap for State {
                 cpu: Cpu::default(),
                 handle: 0,
                 id: 0,
-                suspended: false,
+                suspend_count: 0,
                 ended: false,
                 code: 0,
                 tls: Vec::new(),
                 wake_at: 0,
                 gives_up_at: 0,
                 waiting_on: Vec::new(),
+                pulsed_wake: None,
                 time_critical: false,
             },
             |t, v| t.snap(v),
@@ -1934,6 +1981,7 @@ impl crate::snap::Snap for State {
         v.u32(window_style);
         v.u32(window_instance);
         v.byte_vec(window_extra);
+        v.u32(window_userdata);
         v.i32(&mut pointer.0);
         v.i32(&mut pointer.1);
         v.i32(&mut last_move.0);
@@ -2090,6 +2138,8 @@ impl crate::snap::Snap for State {
             |t, v| t.snap(v),
         );
         crate::snap::snap_option_with(v, dialog, user32::Dialog::empty_for_snap, |d, v| d.snap(v));
+        crate::snap::snap_u32_vec(v, modeless_dialogs);
+        v.u32(next_modeless_dialog);
         crate::snap::snap_btree_map(v, names, |k, v| v.u32(k), |s, v| v.string(s));
         crate::snap::snap_btree_map_with(
             v,

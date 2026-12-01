@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 pub const SHIMS: &[Shim] = &[
     stdcall("USER32", "RegisterClassA", 1, register_class),
     stdcall("USER32", "RegisterClassExA", 1, register_class_ex),
+    stdcall("USER32", "UnregisterClassA", 2, succeed),
     stdcall("USER32", "CreateWindowExA", 12, create_window),
     stdcall("USER32", "DestroyWindow", 1, destroy_window),
     stdcall("USER32", "ShowWindow", 2, succeed),
@@ -31,6 +32,8 @@ pub const SHIMS: &[Shim] = &[
     stdcall("USER32", "FindWindowA", 2, find_window),
     stdcall("USER32", "GetActiveWindow", 0, active_window),
     stdcall("USER32", "GetForegroundWindow", 0, active_window),
+    stdcall("USER32", "SetForegroundWindow", 1, succeed),
+    stdcall("USER32", "EnumWindows", 2, enum_windows),
     stdcall(
         "USER32",
         "GetWindowThreadProcessId",
@@ -83,6 +86,8 @@ pub const SHIMS: &[Shim] = &[
     stdcall("USER32", "GetAsyncKeyState", 1, async_key_state),
     stdcall("USER32", "GetKeyState", 1, key_state),
     stdcall("USER32", "OffsetRect", 3, offset_rect),
+    stdcall("USER32", "SetRect", 5, set_rect),
+    stdcall("USER32", "SetRectEmpty", 1, set_rect_empty),
     stdcall("USER32", "IntersectRect", 3, intersect_rect),
     stdcall("USER32", "PtInRect", 3, pt_in_rect),
     stdcall("USER32", "DrawTextA", 5, super::gdi32::draw_text),
@@ -90,6 +95,8 @@ pub const SHIMS: &[Shim] = &[
     stdcall("USER32", "ClipCursor", 1, clip_cursor),
     stdcall("USER32", "GetClipCursor", 1, get_clip_cursor),
     stdcall("USER32", "DialogBoxParamA", 5, dialog_box),
+    stdcall("USER32", "CreateDialogParamA", 5, create_dialog_param),
+    stdcall("USER32", "LoadStringA", 4, load_string),
     stdcall("USER32", "EndDialog", 2, end_dialog),
     stdcall("USER32", "GetDlgItem", 2, dialog_item),
     stdcall("USER32", "SendMessageA", 4, send_message),
@@ -315,6 +322,7 @@ fn create_window(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     ctx.state.window_style = args[3];
     ctx.state.window_instance = args[10];
     ctx.state.window_extra.fill(0);
+    ctx.state.window_userdata = 0;
     if first {
         let time = u32::try_from(ctx.clock_millis & 0xffff_ffff).unwrap_or(0);
         activate(ctx.state, time);
@@ -326,7 +334,13 @@ fn create_window(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 /// and return the previous word; kept accessible through `WM_DESTROY` /
 /// `WM_NCDESTROY` (#370).
 fn set_window_long(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    const GWL_USERDATA: i32 = -21;
     let (window, index, value) = (args[0], args[1] as i32, args[2]);
+    if window == WINDOW && index == GWL_USERDATA {
+        let prev = ctx.state.window_userdata;
+        ctx.state.window_userdata = value;
+        return Ok(prev);
+    }
     if window == WINDOW && index >= 0 {
         let off = index as usize;
         if let Some(slot) = off
@@ -345,18 +359,21 @@ fn set_window_long(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 ///
 /// Its style, which LEGO Island's engine reads to see whether a person could
 /// drag its window's edges before it takes the screen (#114), its instance,
-/// which the engine reads before it builds its first picture (#118), and any
-/// extra per-window bytes requested by `WNDCLASSA.cbWndExtra` (#370).
+/// which the engine reads before it builds its first picture (#118), its
+/// `GWL_USERDATA` word (#447), and any extra per-window bytes requested by
+/// `WNDCLASSA.cbWndExtra` (#370).
 // ponytail: style and instance stay as `CreateWindowExA` was given them (the
 // bits Windows adds itself, `WS_VISIBLE` / `WS_CLIPSIBLINGS`, are not added,
-// and `SetWindowLongA` only persists `cbWndExtra` at non-negative offsets).
+// and `SetWindowLongA` only persists `GWL_USERDATA` and non-negative offsets).
 fn window_long(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // GetWindowLongA(window, index).
     const GWL_STYLE: u32 = -16i32 as u32;
     const GWL_HINSTANCE: u32 = -6i32 as u32;
+    const GWL_USERDATA: u32 = -21i32 as u32;
     match (args[0], args[1]) {
         (WINDOW, GWL_STYLE) if ctx.state.window_made => Ok(ctx.state.window_style),
         (WINDOW, GWL_HINSTANCE) if ctx.state.window_made => Ok(ctx.state.window_instance),
+        (WINDOW, GWL_USERDATA) => Ok(ctx.state.window_userdata),
         (WINDOW, index)
             if (index as i32) >= 0
                 && (index as usize)
@@ -404,6 +421,12 @@ const WM_NCDESTROY: u32 = 0x0082;
 fn destroy_window(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
     let window = args[0];
+    if let Some(pos) = ctx.state.modeless_dialogs.iter().position(|&h| h == window) {
+        ctx.state.modeless_dialogs.remove(pos);
+        ctx.log
+            .line(&format!("modeless dialog {window:#x} destroyed"));
+        return Ok(1);
+    }
     if window != WINDOW || !ctx.state.window_made {
         ctx.state.last_error = ERROR_INVALID_WINDOW_HANDLE;
         return Ok(0);
@@ -899,6 +922,33 @@ pub(super) fn read_rect(ctx: &Ctx<'_>, at: u32) -> Result<[i32; 4], Stop> {
     ])
 }
 
+fn set_rect(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // SetRect(lprc, xLeft, yTop, xRight, yBottom).
+    if args[0] == 0 {
+        return Ok(0);
+    }
+    write_rect(
+        ctx,
+        args[0],
+        [
+            args[1] as i32,
+            args[2] as i32,
+            args[3] as i32,
+            args[4] as i32,
+        ],
+    )?;
+    Ok(1)
+}
+
+fn set_rect_empty(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // SetRectEmpty(lprc).
+    if args[0] == 0 {
+        return Ok(0);
+    }
+    write_rect(ctx, args[0], [0, 0, 0, 0])?;
+    Ok(1)
+}
+
 fn offset_rect(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // OffsetRect(lprc, dx, dy).
     let (at, dx, dy) = (args[0], args[1] as i32, args[2] as i32);
@@ -1104,6 +1154,14 @@ fn post_message(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     const WM_USER: u32 = 0x0400;
     const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
     let (window, message, wparam, lparam) = (args[0], args[1], args[2], args[3]);
+    if let Some(pos) = ctx.state.modeless_dialogs.iter().position(|&h| h == window) {
+        if message == WM_CLOSE {
+            ctx.state.modeless_dialogs.remove(pos);
+            ctx.log
+                .line(&format!("modeless dialog {window:#x} closed via WM_CLOSE"));
+            return Ok(1);
+        }
+    }
     if window != WINDOW || (message < WM_USER && !matches!(message, WM_CLOSE | WM_DESTROY)) {
         return Err(Stop::NotWritten {
             what: format!("USER32.dll!PostMessageA: message {message:#06x} to window {window:#x}"),
@@ -1709,6 +1767,12 @@ fn dispatch_message(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     if message == WM_TIMER && lparam != 0 {
         let tick = u32::try_from(ctx.clock_millis & 0xffff_ffff).unwrap_or(0);
         ctx.call_guest = Some((lparam, vec![window, message, wparam, tick]));
+        return Ok(0);
+    }
+    // Thread messages (hwnd == NULL, such as `WM_QUIT` from `PostQuitMessage`)
+    // have no window procedure; `DispatchMessageA` is a no-op returning 0 (#447).
+    const WM_QUIT: u32 = 0x0012;
+    if window == 0 && message == WM_QUIT {
         return Ok(0);
     }
     let procedure = ctx.state.window_procedure;
@@ -2377,6 +2441,108 @@ impl crate::snap::Snap for Dialog {
 
 /// The dialog's own window handle.
 pub const DIALOG: u32 = 0x0001_0020;
+
+/// First handle assigned to a modeless dialog (`CreateDialogParamA`, #447).
+pub const MODELESS_DIALOG_BASE: u32 = 0x0001_0030;
+
+/// `EnumWindows(lpEnumFunc, lParam)`: invoke the callback with the machine's
+/// top-level window when created (#447).
+fn enum_windows(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (callback, lparam) = (args[0], args[1]);
+    if callback == 0 {
+        ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    }
+    if ctx.state.window_made {
+        ctx.call_guest = Some((callback, vec![WINDOW, lparam]));
+    }
+    Ok(1)
+}
+
+/// `LoadStringA(hInstance, uID, lpBuffer, cchBufferMax)`: read a string table
+/// entry from a PE module's `RT_STRING` (`6`) resource directory (#447).
+fn load_string(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    const RT_STRING: u32 = 6;
+    let (hinstance, uid, buf, max_chars) = (args[0], args[1], args[2], args[3]);
+    if buf == 0 || max_chars == 0 {
+        return Ok(0);
+    }
+    // A shim-supplied module handle has base 0 and no PE resources.
+    if let Some(Object::Module { base: 0, .. }) = ctx.state.object(hinstance) {
+        ctx.mem.write(buf, &[0]).map_err(Stop::Fault)?;
+        return Ok(0);
+    }
+    let module = if hinstance == 0 {
+        ctx.mem
+            .read_u32(crate::machine::PEB + 0x08)
+            .ok()
+            .filter(|&b| b != 0)
+            .unwrap_or(crate::pe::IMAGE_BASE_DEFAULT)
+    } else {
+        hinstance
+    };
+    let block_id = (uid >> 4) + 1;
+    let index = (uid & 0xf) as usize;
+    let (at, size) = match resource(ctx, module, RT_STRING, block_id)? {
+        Ok(found) => found,
+        Err(error) => {
+            ctx.state.last_error = error;
+            ctx.mem.write(buf, &[0]).map_err(Stop::Fault)?;
+            return Ok(0);
+        }
+    };
+    let raw = ctx.mem.slice(at, size as usize).map_err(Stop::Fault)?;
+    let mut pos = 0usize;
+    let mut target_units: Option<&[u8]> = None;
+    for i in 0..=index {
+        let Some(len_bytes) = raw.get(pos..pos + 2) else {
+            break;
+        };
+        let len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
+        pos += 2;
+        let byte_len = len.saturating_mul(2);
+        let Some(slice) = raw.get(pos..pos + byte_len) else {
+            break;
+        };
+        if i == index {
+            target_units = Some(slice);
+            break;
+        }
+        pos += byte_len;
+    }
+    let Some(units) = target_units else {
+        ctx.mem.write(buf, &[0]).map_err(Stop::Fault)?;
+        return Ok(0);
+    };
+    let mut text = Vec::with_capacity(units.len() / 2);
+    for chunk in units.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*chunk);
+        text.push(if u <= 0xff { u as u8 } else { b'?' });
+    }
+    let copy_len = text.len().min((max_chars - 1) as usize);
+    let mut out = Vec::with_capacity(copy_len + 1);
+    out.extend_from_slice(&text[..copy_len]);
+    out.push(0);
+    ctx.mem.write(buf, &out).map_err(Stop::Fault)?;
+    Ok(u32::try_from(copy_len).unwrap_or(0))
+}
+
+/// `CreateDialogParamA(hInstance, lpTemplateName, hWndParent, lpDialogFunc, dwInitParam)`:
+/// create a modeless dialog handle distinct from `WINDOW` so `DestroyWindow`
+/// closes it without tearing down the main game window (#447).
+fn create_dialog_param(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (template, procedure, init_param) = (args[1], args[3], args[4]);
+    let handle = ctx.state.next_modeless_dialog;
+    ctx.state.next_modeless_dialog = handle.wrapping_add(4);
+    ctx.state.modeless_dialogs.push(handle);
+    ctx.log.line(&format!(
+        "modeless dialog {handle:#x} template {template:#x} procedure {procedure:#010x}"
+    ));
+    if procedure != 0 {
+        ctx.call_guest = Some((procedure, vec![handle, 0x0110, 0, init_param]));
+    }
+    Ok(handle)
+}
 
 /// The handle a dialog's control with this identifier has.
 #[must_use]
@@ -3356,6 +3522,44 @@ mod tests {
             ctx.state.window_made = true;
             assert_eq!(super::get_top_window(ctx, &[0]).unwrap(), super::WINDOW);
             assert_eq!(super::get_top_window(ctx, &[super::WINDOW]).unwrap(), 0);
+
+            // SetRect / SetRectEmpty.
+            let rc = ctx.state.heap.alloc(16);
+            assert_eq!(super::set_rect(ctx, &[rc, 10, 20, 300, 400]).unwrap(), 1);
+            assert_eq!(super::read_rect(ctx, rc).unwrap(), [10, 20, 300, 400]);
+            assert_eq!(super::set_rect_empty(ctx, &[rc]).unwrap(), 1);
+            assert_eq!(super::read_rect(ctx, rc).unwrap(), [0, 0, 0, 0]);
+
+            // CreateDialogParamA allocates a distinct handle that closes without touching WINDOW.
+            let dlg = super::create_dialog_param(ctx, &[0, 106, 0, 0, 0]).unwrap();
+            assert_ne!(dlg, super::WINDOW);
+            assert_eq!(
+                super::post_message(ctx, &[dlg, super::WM_CLOSE, 0, 0]).unwrap(),
+                1
+            );
+            assert!(ctx.state.window_made);
+
+            // GWL_USERDATA (-21) persists even after window_made = false (during WM_DESTROY).
+            const GWL_USERDATA: u32 = -21i32 as u32;
+            assert_eq!(
+                super::set_window_long(ctx, &[super::WINDOW, GWL_USERDATA, 0x1234_5678]).unwrap(),
+                0
+            );
+            assert_eq!(
+                super::window_long(ctx, &[super::WINDOW, GWL_USERDATA]).unwrap(),
+                0x1234_5678
+            );
+            ctx.state.window_made = false;
+            assert_eq!(
+                super::window_long(ctx, &[super::WINDOW, GWL_USERDATA]).unwrap(),
+                0x1234_5678
+            );
+
+            // DispatchMessageA on WM_QUIT (hwnd == 0) is a clean no-op returning 0.
+            let msg = ctx.state.heap.alloc(28);
+            ctx.mem.write(msg, &[0u8; 28]).unwrap();
+            ctx.mem.write_u32(msg + 4, 0x0012).unwrap();
+            assert_eq!(super::dispatch_message(ctx, &[msg]).unwrap(), 0);
         });
     }
 }

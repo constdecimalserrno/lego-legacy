@@ -20,6 +20,13 @@ pub const SHIMS: &[Shim] = &[
     stdcall("d3drm", "D3DRMVectorRotate", 4, vector_rotate),
     stdcall("d3drm", "D3DRMVectorRandom", 1, vector_random),
     stdcall("d3drm", "D3DRMCreateColorRGBA", 4, create_color_rgba),
+    stdcall("d3drm", "D3DRMQuaternionSlerp", 4, quaternion_slerp),
+    stdcall(
+        "d3drm",
+        "D3DRMMatrixFromQuaternion",
+        2,
+        matrix_from_quaternion,
+    ),
 ];
 
 /// D3DRMCreateColorRGBA(red, green, blue, alpha): the `D3DCOLOR` four
@@ -1333,6 +1340,109 @@ fn vector_rotate(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let turned = super::scene::direct(&super::scene::rotation(axis, value(args[3])), vector);
     write_vector(ctx, args[0], turned)?;
     Ok(args[0])
+}
+
+/// Read a `D3DRMQUATERNION { s: f32, v: [f32; 3] }` from guest memory.
+fn read_quaternion(ctx: &Ctx<'_>, at: u32) -> Result<[f64; 4], Stop> {
+    let mut q = [0.0f64; 4];
+    for (i, slot) in q.iter_mut().enumerate() {
+        let bits = ctx.mem.read_u32(at + (i as u32) * 4).map_err(Stop::Fault)?;
+        *slot = f64::from(f32::from_bits(bits));
+    }
+    Ok(q)
+}
+
+/// Write a `D3DRMQUATERNION { s: f32, v: [f32; 3] }` to guest memory.
+fn write_quaternion(ctx: &mut Ctx<'_>, at: u32, q: [f64; 4]) -> Result<(), Stop> {
+    for (i, component) in q.iter().enumerate() {
+        ctx.mem
+            .write_u32(at + (i as u32) * 4, (*component as f32).to_bits())
+            .map_err(Stop::Fault)?;
+    }
+    Ok(())
+}
+
+/// `D3DRMQuaternionSlerp(out, a, b, alpha) -> out`: spherical linear
+/// interpolation between two `D3DRMQUATERNION`s using `x87::maths` for
+/// cross-host determinism (#447).
+fn quaternion_slerp(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (out, ptr_a, ptr_b, alpha_bits) = (args[0], args[1], args[2], args[3]);
+    if out == 0 || ptr_a == 0 || ptr_b == 0 {
+        return Ok(0);
+    }
+    let a = read_quaternion(ctx, ptr_a)?;
+    let mut b = read_quaternion(ctx, ptr_b)?;
+    let alpha = f64::from(value(alpha_bits));
+
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        dot = -dot;
+        for c in &mut b {
+            *c = -*c;
+        }
+    }
+    let result = if dot > 1.0 - 1e-6 {
+        let raw = [
+            a[0] + alpha * (b[0] - a[0]),
+            a[1] + alpha * (b[1] - a[1]),
+            a[2] + alpha * (b[2] - a[2]),
+            a[3] + alpha * (b[3] - a[3]),
+        ];
+        let norm = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3]).sqrt();
+        if norm > 0.0 {
+            [raw[0] / norm, raw[1] / norm, raw[2] / norm, raw[3] / norm]
+        } else {
+            a
+        }
+    } else {
+        let sin_theta = (1.0 - dot * dot).max(0.0).sqrt();
+        let theta = crate::cpu::x87::maths::atan2(sin_theta, dot);
+        let w0 = crate::cpu::x87::maths::sin((1.0 - alpha) * theta) / sin_theta;
+        let w1 = crate::cpu::x87::maths::sin(alpha * theta) / sin_theta;
+        [
+            w0 * a[0] + w1 * b[0],
+            w0 * a[1] + w1 * b[1],
+            w0 * a[2] + w1 * b[2],
+            w0 * a[3] + w1 * b[3],
+        ]
+    };
+    write_quaternion(ctx, out, result)?;
+    Ok(out)
+}
+
+/// `D3DRMMatrixFromQuaternion(mat, q)`: build the 4x4 row-major D3DRM
+/// rotation matrix (`D3DRMMATRIX4D`) from `D3DRMQUATERNION { s, x, y, z }`
+/// per MSDN / Wine `dlls/d3drm/math.c` (#447).
+fn matrix_from_quaternion(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let (out, ptr_q) = (args[0], args[1]);
+    if out == 0 || ptr_q == 0 {
+        return Ok(0);
+    }
+    let [w, x, y, z] = read_quaternion(ctx, ptr_q)?;
+    let mat: [f32; 16] = [
+        (1.0 - 2.0 * (y * y + z * z)) as f32,
+        (2.0 * (x * y - z * w)) as f32,
+        (2.0 * (x * z + y * w)) as f32,
+        0.0,
+        (2.0 * (x * y + z * w)) as f32,
+        (1.0 - 2.0 * (x * x + z * z)) as f32,
+        (2.0 * (y * z - x * w)) as f32,
+        0.0,
+        (2.0 * (x * z - y * w)) as f32,
+        (2.0 * (y * z + x * w)) as f32,
+        (1.0 - 2.0 * (x * x + y * y)) as f32,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ];
+    for (i, v) in mat.iter().enumerate() {
+        ctx.mem
+            .write_u32(out + (i as u32) * 4, v.to_bits())
+            .map_err(Stop::Fault)?;
+    }
+    Ok(0)
 }
 
 fn device_from_surface(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
@@ -4415,5 +4525,55 @@ mod tests {
         let on_gouraud = run_draw(false, false, false).unwrap();
         assert!(on_gouraud.iter().any(|&b| b != 0));
         assert_ne!(on_flat, on_gouraud);
+    }
+
+    #[test]
+    fn quaternion_slerp_and_matrix_from_quaternion_match_d3drm_conventions() {
+        use crate::guest::GuestMem;
+        use crate::win32::tests::with_test_ctx;
+
+        with_test_ctx(crate::machine::ARENA_BYTES, |ctx| {
+            let qa = ctx.state.heap.alloc(16);
+            let qb = ctx.state.heap.alloc(16);
+            let qout = ctx.state.heap.alloc(16);
+            let mat = ctx.state.heap.alloc(64);
+
+            let write_q = |ctx: &mut crate::win32::Ctx<'_>, at: u32, q: [f32; 4]| {
+                for (i, c) in q.iter().enumerate() {
+                    ctx.mem.write_u32(at + (i as u32) * 4, c.to_bits()).unwrap();
+                }
+            };
+            let read_q = |ctx: &crate::win32::Ctx<'_>, at: u32| -> [f32; 4] {
+                std::array::from_fn(|i| {
+                    f32::from_bits(ctx.mem.read_u32(at + (i as u32) * 4).unwrap())
+                })
+            };
+
+            // Identity to 90 deg around Z: q = (cos(pi/4), 0, 0, sin(pi/4)).
+            let s45 = std::f32::consts::FRAC_1_SQRT_2;
+            write_q(ctx, qa, [1.0, 0.0, 0.0, 0.0]);
+            write_q(ctx, qb, [-s45, 0.0, 0.0, -s45]); // negated antipodal representation
+
+            let ret = super::quaternion_slerp(ctx, &[qout, qa, qb, 0.5f32.to_bits()]).unwrap();
+            assert_eq!(ret, qout);
+            let mid = read_q(ctx, qout);
+            // Shortest arc midpoint: 45 deg around Z -> (cos(22.5°), 0, 0, sin(22.5°)).
+            assert!((mid[0] - 0.9238795).abs() < 1e-4, "mid={mid:?}");
+            assert!(mid[1].abs() < 1e-5 && mid[2].abs() < 1e-5);
+            assert!((mid[3] - 0.3826834).abs() < 1e-4, "mid={mid:?}");
+
+            // Matrix from 90 deg Z quaternion: m[0][1] = -1, m[1][0] = +1 (D3DRM LH sign).
+            write_q(ctx, qb, [s45, 0.0, 0.0, s45]);
+            assert_eq!(super::matrix_from_quaternion(ctx, &[mat, qb]).unwrap(), 0);
+            let m: [f32; 16] = std::array::from_fn(|i| {
+                f32::from_bits(ctx.mem.read_u32(mat + (i as u32) * 4).unwrap())
+            });
+            assert!(m[0].abs() < 1e-5);
+            assert!((m[1] - (-1.0)).abs() < 1e-5, "m[0][1]={}", m[1]);
+            assert!((m[4] - 1.0).abs() < 1e-5, "m[1][0]={}", m[4]);
+            assert!(m[5].abs() < 1e-5);
+            assert!((m[10] - 1.0).abs() < 1e-5);
+            assert!((m[15] - 1.0).abs() < 1e-5);
+        });
     }
 }

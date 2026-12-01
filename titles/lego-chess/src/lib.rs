@@ -162,6 +162,7 @@ pub const LEGO_CHESS: Title = Title {
     // Where its setup puts it: `PROGRAMFILES` and `LEGO Media\Games\LEGO
     // Chess`, read out of its script, `SETUP.INS`.
     install_dir: "C:\\Program Files\\LEGO Media\\Games\\LEGO Chess",
+    default_guest_args: "",
     // Not yet measured: no movie of this title's own has played on this
     // machine.
     click_in_a_movie: None,

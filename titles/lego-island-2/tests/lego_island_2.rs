@@ -425,7 +425,7 @@ fn first_light_reaches_main_menu_and_exits_cleanly() {
     assert_eq!(ran.finish.declared_millis, 53_397);
     assert_eq!(
         ran.digest,
-        "0db155547804f940a1773d641cd9382bd65ad439e539a0f724c64b4e4637ebd8"
+        "6d61f9fe6fc2a014e5770b7ecd70e652163a3867ff1f370859e36dbac7be56cd"
     );
 
     // Live mixed MP2 PCM audio during intro FMV playback must be non-silent and non-clipping.

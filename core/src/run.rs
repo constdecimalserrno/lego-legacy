@@ -271,8 +271,18 @@ pub(crate) fn setup(
     machine.screenshots = cli.screenshots.clone();
     machine.snapshot_every = cli.snapshot_every;
     if let Some(args) = &cli.guest_args {
-        machine.state.guest_args = args.clone();
-        log.line(&format!("guest-args {args}"));
+        let trimmed = args.trim();
+        if !trimmed.is_empty() {
+            if machine.state.guest_args.is_empty() {
+                machine.state.guest_args = trimmed.to_owned();
+            } else {
+                machine.state.guest_args.push(' ');
+                machine.state.guest_args.push_str(trimmed);
+            }
+        }
+    }
+    if !machine.state.guest_args.is_empty() {
+        log.line(&format!("guest-args {}", machine.state.guest_args));
     }
     machine.tree.set_profile(profile_dir(title, cli));
     Ok((machine, log))

@@ -165,6 +165,8 @@ pub struct DirectMusic {
     pub scanned: BTreeMap<String, Vec<ScannedObject>>,
     /// Loaded segments keyed by their COM identity.
     pub segments: BTreeMap<u32, Segment>,
+    /// Live `IDirectMusicSegmentState` COM identities mapped to their segment COM identity (#447).
+    pub segment_states: BTreeMap<u32, u32>,
     /// Loaded styles keyed by their COM identity (or low auto-loaded IDs `1..`).
     pub styles: BTreeMap<u32, LoadedStyle>,
     /// Loaded custom DLS collections keyed by their COM identity.
@@ -850,12 +852,12 @@ pub static DIRECT_MUSIC_PERFORMANCE: Interface = Interface {
         wall("GetPrepareTime", 1),
         wall("SetBumperLength", 1),
         wall("GetBumperLength", 1),
-        wall("SendPMsg", 1),
+        method("SendPMsg", 1, perf_send_pmsg),
         wall("MusicToReferenceTime", 2),
         wall("ReferenceToMusicTime", 3),
         wall("IsPlaying", 2),
-        wall("GetTime", 2),
-        wall("AllocPMsg", 2),
+        method("GetTime", 2, perf_get_time),
+        method("AllocPMsg", 2, perf_alloc_pmsg),
         method("FreePMsg", 1, perf_free_pmsg),
         wall("GetGraph", 1),
         wall("SetGraph", 1),
@@ -874,7 +876,7 @@ pub static DIRECT_MUSIC_PERFORMANCE: Interface = Interface {
         wall("PChannelInfo", 4),
         wall("DownloadInstrument", 8),
         method("Invalidate", 2, ok),
-        wall("GetParam", 6),
+        method("GetParam", 6, perf_get_param),
         wall("SetParam", 5),
         method("GetGlobalParam", 3, perf_get_global_param),
         method("SetGlobalParam", 3, perf_set_global_param),
@@ -934,8 +936,8 @@ pub static DIRECT_MUSIC_SEGMENT: Interface = Interface {
         wall("Clone", 3),
         wall("SetStartPoint", 1),
         wall("GetStartPoint", 1),
-        wall("SetLoopPoints", 2),
-        wall("GetLoopPoints", 2),
+        method("SetLoopPoints", 2, seg_set_loop_points),
+        method("GetLoopPoints", 2, seg_get_loop_points),
         wall("SetPChannelsUsed", 2),
     ],
 };
@@ -998,12 +1000,27 @@ pub static DIRECT_MUSIC_COLLECTION: Interface = Interface {
     ],
 };
 
+pub static DIRECT_MUSIC_SEGMENT_STATE: Interface = Interface {
+    name: "IDirectMusicSegmentState",
+    methods: &[
+        QUERY_INTERFACE,
+        ADD_REF,
+        RELEASE,
+        wall("GetRepeats", 1),
+        wall("GetSegment", 1),
+        wall("GetStartTime", 1),
+        method("GetSeek", 1, seg_state_get_seek),
+        wall("GetStartPoint", 1),
+    ],
+};
+
 pub static INTERFACES: &[&Interface] = &[
     &DIRECT_MUSIC,
     &DIRECT_MUSIC_PORT,
     &DIRECT_MUSIC_PERFORMANCE,
     &DIRECT_MUSIC_LOADER,
     &DIRECT_MUSIC_SEGMENT,
+    &DIRECT_MUSIC_SEGMENT_STATE,
     &DIRECT_MUSIC_STYLE,
     &DIRECT_MUSIC_COMPOSER,
     &DIRECT_MUSIC_BAND,
@@ -1141,12 +1158,6 @@ fn perf_init(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
 
 fn perf_play_segment(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     let (seg_ptr, flags, out_state) = (args[0], args[1], args[4]);
-    if out_state != 0 {
-        return Err(Stop::NotWritten {
-            what: "IDirectMusicPerformance::PlaySegment: non-null ppSegmentState".to_owned(),
-            caller: 0,
-        });
-    }
     if seg_ptr == 0 {
         return Ok(E_POINTER);
     }
@@ -1166,6 +1177,15 @@ fn perf_play_segment(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32,
     if let Some(h) = event {
         let _ = super::kernel32::signal_event(ctx.state, h);
     }
+    if out_state != 0 {
+        let state_obj =
+            com::create(ctx, &DIRECT_MUSIC_SEGMENT_STATE, ComState::None).map_err(Stop::Fault)?;
+        let state_id = ctx.state.com.identity(state_obj);
+        ctx.state.dmusic.segment_states.insert(state_id, seg_id);
+        ctx.mem
+            .write_u32(out_state, state_obj)
+            .map_err(Stop::Fault)?;
+    }
     ctx.log.line(&format!(
         "dmusic: PlaySegment {seg_name:?} flags={flags:#x}"
     ));
@@ -1174,7 +1194,14 @@ fn perf_play_segment(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32,
 
 fn perf_stop(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     // Stop(pSegment, pSegmentState, mtTime, dwFlags)
-    let filter_seg = (args[0] != 0).then(|| ctx.state.com.identity(args[0]));
+    let filter_seg = if args[0] != 0 {
+        Some(ctx.state.com.identity(args[0]))
+    } else if args[1] != 0 {
+        let state_id = ctx.state.com.identity(args[1]);
+        ctx.state.dmusic.segment_states.get(&state_id).copied()
+    } else {
+        None
+    };
     let now_nanos = ctx.declared_millis().saturating_mul(1_000_000);
     let event = ctx
         .state
@@ -1191,6 +1218,103 @@ fn perf_free_pmsg(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, St
         ctx.state.heap.free(args[0]);
     }
     Ok(S_OK)
+}
+
+fn perf_get_time(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // GetTime(REFERENCE_TIME *prtNow, MUSIC_TIME *pmtNow).
+    let rt_now = ctx.declared_millis().saturating_mul(10_000);
+    let mt_now = ctx
+        .state
+        .dmusic
+        .playing
+        .as_ref()
+        .map_or(0, |p| p.anchor_tick);
+    if args[0] != 0 {
+        ctx.mem
+            .write(args[0], &rt_now.to_le_bytes())
+            .map_err(Stop::Fault)?;
+    }
+    if args[1] != 0 {
+        ctx.mem.write_u32(args[1], mt_now).map_err(Stop::Fault)?;
+    }
+    Ok(S_OK)
+}
+
+fn perf_alloc_pmsg(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // AllocPMsg(ULONG cb, DMUS_PMSG **ppPMSG).
+    let (cb, out) = (args[0], args[1]);
+    if out == 0 {
+        return Ok(E_POINTER);
+    }
+    let size = cb.max(4);
+    let ptr = ctx.state.heap.alloc(size);
+    if ptr == 0 {
+        return Ok(0x8007_000e); // E_OUTOFMEMORY
+    }
+    ctx.mem
+        .slice_mut(ptr, size as usize)
+        .map_err(Stop::Fault)?
+        .fill(0);
+    ctx.mem.write_u32(ptr, cb).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(out, ptr).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn perf_send_pmsg(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // SendPMsg(DMUS_PMSG *pPMSG).
+    const DMUS_PMSGT_TEMPO: u32 = 4;
+    let ptr = args[0];
+    if ptr == 0 {
+        return Ok(E_POINTER);
+    }
+    let msg_type = ctx.mem.read_u32(ptr + 0x24).map_err(Stop::Fault)?;
+    if msg_type == DMUS_PMSGT_TEMPO {
+        let raw = ctx.mem.slice(ptr + 0x38, 8).map_err(Stop::Fault)?;
+        let tempo = f64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        if tempo.is_finite() && tempo > 0.0 {
+            let millibpm = (tempo * 1000.0).clamp(1_000.0, 1_000_000.0) as u32;
+            if let Some(playing) = ctx.state.dmusic.playing.as_mut() {
+                playing.millibpm = millibpm;
+            }
+        }
+    }
+    ctx.state.heap.free(ptr);
+    Ok(S_OK)
+}
+
+const GUID_TEMPO_PARAM: &str = "d2ac28a5-b39b-11d1-8704-00600893b1bd";
+const GUID_DISABLE_TEMPO: &str = "45fc707d-1db4-11d2-bcac-00a0c922e6eb";
+
+fn perf_get_param(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // GetParam(rguidType, dwGroupBits, dwIndex, mtTime, pmtNext, pParam).
+    if args[0] == 0 || args[5] == 0 {
+        return Ok(E_POINTER);
+    }
+    let guid = iid_text(&read_iid(ctx, args[0])?);
+    if guid == GUID_TEMPO_PARAM {
+        let millibpm = ctx
+            .state
+            .dmusic
+            .playing
+            .as_ref()
+            .map_or(120_000, |p| p.millibpm);
+        let tempo = f64::from(millibpm) / 1000.0;
+        if args[4] != 0 {
+            ctx.mem.write_u32(args[4], 0).map_err(Stop::Fault)?;
+        }
+        ctx.mem.write_u32(args[5], 0).map_err(Stop::Fault)?;
+        ctx.mem.write_u32(args[5] + 4, 0).map_err(Stop::Fault)?;
+        ctx.mem
+            .write(args[5] + 8, &tempo.to_le_bytes())
+            .map_err(Stop::Fault)?;
+        return Ok(S_OK);
+    }
+    Err(Stop::NotWritten {
+        what: format!("IDirectMusicPerformance::GetParam: {guid}"),
+        caller: 0,
+    })
 }
 
 fn perf_set_notification_handle(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
@@ -1817,6 +1941,55 @@ fn seg_set_repeats(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
     Ok(S_OK)
 }
 
+fn seg_set_loop_points(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let id = ctx.state.com.identity(this);
+    if let Some(seg) = ctx.state.dmusic.segments.get_mut(&id) {
+        seg.loop_start = args[0];
+        seg.loop_end = args[1];
+    }
+    Ok(S_OK)
+}
+
+fn seg_get_loop_points(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let id = ctx.state.com.identity(this);
+    let (start, end) = ctx
+        .state
+        .dmusic
+        .segments
+        .get(&id)
+        .map_or((0, 0), |s| (s.loop_start, s.loop_end));
+    if args[0] != 0 {
+        ctx.mem.write_u32(args[0], start).map_err(Stop::Fault)?;
+    }
+    if args[1] != 0 {
+        ctx.mem.write_u32(args[1], end).map_err(Stop::Fault)?;
+    }
+    Ok(S_OK)
+}
+
+fn seg_state_get_seek(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    let state_id = ctx.state.com.identity(this);
+    let seg_id = ctx
+        .state
+        .dmusic
+        .segment_states
+        .get(&state_id)
+        .copied()
+        .unwrap_or(0);
+    let seek = ctx
+        .state
+        .dmusic
+        .playing
+        .as_ref()
+        .filter(|p| p.seg_id == seg_id)
+        .map_or(0, |p| p.anchor_tick);
+    ctx.mem.write_u32(args[0], seek).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
 fn seg_set_param(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     // SetParam(rguidType, dwGroupBits, dwIndex, mtTime, pParam)
     if args[0] == 0 {
@@ -1850,7 +2023,7 @@ fn seg_set_param(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop
         }
         return Ok(S_OK);
     }
-    if guid == GUID_UNLOAD {
+    if guid == GUID_UNLOAD || guid == GUID_DISABLE_TEMPO {
         return Ok(S_OK);
     }
     Err(Stop::NotWritten {
@@ -1968,6 +2141,7 @@ impl Snap for DirectMusic {
             search_dirs,
             scanned,
             segments,
+            segment_states,
             styles,
             collections,
             segment_collections,
@@ -1995,6 +2169,7 @@ impl Snap for DirectMusic {
             |list, v| snap_vec(v, list, |item, v| item.snap(v)),
         );
         snap_btree_map(v, segments, |k, v| v.u32(k), |s, v| s.snap(v));
+        snap_btree_map(v, segment_states, |k, v| v.u32(k), |s, v| v.u32(s));
         snap_btree_map(v, styles, |k, v| v.u32(k), |s, v| s.snap(v));
         snap_btree_map(v, collections, |k, v| v.u32(k), |c, v| c.snap(v));
         snap_btree_map(v, segment_collections, |k, v| v.u32(k), |c, v| v.u32(c));

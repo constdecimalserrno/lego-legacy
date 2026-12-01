@@ -216,6 +216,10 @@ impl Machine {
     /// # Errors
     /// When the host cannot map the arena.
     pub fn new(title: &'static Title, host: &mut dyn Host) -> Result<Self, crate::host::HostError> {
+        let mut state = State::new();
+        if !title.default_guest_args.is_empty() {
+            state.guest_args = title.default_guest_args.to_owned();
+        }
         Ok(Self {
             arena: Arena::new(host, ARENA_BYTES)?.with_floor(DOS_MEMORY),
             cpu: Cpu::default(),
@@ -233,7 +237,7 @@ impl Machine {
             image: None,
             modules: crate::loader::Modules::new(),
             bound_names: 0,
-            state: State::new(),
+            state,
             tree: crate::install::Tree::new(),
             title,
             present_buffer: Vec::new(),
@@ -1055,7 +1059,7 @@ pub(crate) const BURST: u64 = 1 << 16;
 
 /// Whether a thread can be given the processor at this moment (ADR-0005).
 pub(crate) fn runnable_at(thread: &crate::win32::GuestThread, now: u64) -> bool {
-    !thread.ended && !thread.suspended && thread.wake_at <= now
+    !thread.ended && thread.suspend_count == 0 && thread.wake_at <= now
 }
 
 /// Boundary slot flag: this call reads user input (#215).
@@ -2610,7 +2614,7 @@ impl Machine {
                 .state
                 .threads
                 .iter()
-                .filter(|t| !t.ended && !t.suspended)
+                .filter(|t| !t.ended && t.suspend_count == 0)
                 .map(|t| t.wake_at)
                 .min();
             // A wait with no timeout has no hour: only a signal lifts it, so
@@ -2674,7 +2678,7 @@ impl Machine {
             if t.ended {
                 continue;
             }
-            if !t.suspended && t.wake_at != u64::MAX {
+            if t.suspend_count == 0 && t.wake_at != u64::MAX {
                 return None;
             }
             live += 1;
@@ -2697,7 +2701,7 @@ impl Machine {
                 .map(|t| format!(
                     "thread {} {}",
                     t.id,
-                    if t.suspended {
+                    if t.suspend_count > 0 {
                         "suspended".to_owned()
                     } else {
                         format!(
@@ -3059,15 +3063,15 @@ impl Machine {
 mod tests {
     /// Every other call core has written in USER32 and DirectInput: none of
     /// them reads what a person did (#215).
-    const NOT_POLLS: &str = "RegisterClassA RegisterClassExA CreateWindowExA DestroyWindow ShowWindow \
+    const NOT_POLLS: &str = "RegisterClassA RegisterClassExA UnregisterClassA CreateWindowExA DestroyWindow ShowWindow \
         BringWindowToTop UpdateWindow InvalidateRect GetUpdateRect FillRect BeginPaint EndPaint \
         SetFocus TranslateAcceleratorA LoadAcceleratorsA FindWindowA GetActiveWindow \
-        GetForegroundWindow GetWindowThreadProcessId EnumDisplaySettingsA ChangeDisplaySettingsA \
+        GetForegroundWindow SetForegroundWindow EnumWindows GetWindowThreadProcessId EnumDisplaySettingsA ChangeDisplaySettingsA \
         TranslateMessage DispatchMessageA DefWindowProcA PostQuitMessage GetSystemMetrics \
         ShowCursor SetWindowsHookExA UnhookWindowsHookEx CallNextHookEx SetCursor LoadCursorA \
         LoadIconA GetClientRect GetWindowRect AdjustWindowRect AdjustWindowRectEx SetWindowPos \
         SetWindowLongA GetWindowLongA MessageBoxA GetDC ReleaseDC SetCursorPos ClipCursor \
-        GetClipCursor OffsetRect IntersectRect PtInRect DrawTextA DialogBoxParamA EndDialog GetDlgItem \
+        GetClipCursor OffsetRect SetRect SetRectEmpty IntersectRect PtInRect DrawTextA DialogBoxParamA CreateDialogParamA LoadStringA EndDialog GetDlgItem \
         SendMessageA GetDesktopWindow \
         PostMessageA SetActiveWindow SetTimer KillTimer ClientToScreen MoveWindow EnableWindow \
         SetWindowTextA IsWindow SetCapture ReleaseCapture wsprintfA SystemParametersInfoA \
@@ -3297,26 +3301,28 @@ mod tests {
                 },
                 handle: 1,
                 id: 1,
-                suspended: false,
+                suspend_count: 0,
                 ended: false,
                 code: 0,
                 tls: Vec::new(),
                 wake_at: 0,
                 gives_up_at: 0,
                 waiting_on: Vec::new(),
+                pulsed_wake: None,
                 time_critical: false,
             },
             GuestThread {
                 cpu: Cpu::default(),
                 handle: 2,
                 id: 2,
-                suspended: false,
+                suspend_count: 0,
                 ended: false,
                 code: 0,
                 tls: Vec::new(),
                 wake_at: u64::MAX,
                 gives_up_at: 0,
                 waiting_on: vec![0x10],
+                pulsed_wake: None,
                 time_critical: false,
             },
         ];
@@ -3348,13 +3354,14 @@ mod tests {
                 cpu: Cpu::default(),
                 handle: id,
                 id,
-                suspended,
+                suspend_count: u32::from(suspended),
                 ended,
                 code: 0,
                 tls: Vec::new(),
                 wake_at,
                 gives_up_at: 0,
                 waiting_on,
+                pulsed_wake: None,
                 time_critical: false,
             }
         };

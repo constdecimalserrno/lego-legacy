@@ -83,6 +83,9 @@ pub const LEGO_STUNT_RALLY: Title = Title {
         ),
     ],
     install_dir: r"C:\Program Files\LEGO Media\LEGO Stunt Rally",
+    // `StuntRally.exe` spawns `_msr.exe /FROMLAUNCHER`; without it `_msr.exe`
+    // posts quit on frame 1 (#447).
+    default_guest_args: "/FROMLAUNCHER",
     click_in_a_movie: None,
     pointer_speed: (1.0, 1.0),
     guide: TitleGuide {
@@ -120,7 +123,6 @@ pub const LEGO_STUNT_RALLY: Title = Title {
             },
         ],
         hazards: &[
-            "Title is in initial roster bringup (#446): cold boot stops at the first unimplemented Win32/DirectX wall until bringup lands.",
             "Avoid Print buttons in Construction Mode, Workshop, and Character screens (they invoke Windows printing and minimize fullscreen DirectDraw).",
             "Avoid the Floppy Drive button on Load/Save Track screens (`floppy: false`); always use Hard Drive.",
         ],

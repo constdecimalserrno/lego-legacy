@@ -189,6 +189,12 @@ struct Device {
     /// its own: where on the surface it draws, and the depth range it draws
     /// into (#57).
     viewport7: [u32; 6],
+    /// DirectX 7's active 68-byte `D3DMATERIAL7` (#447).
+    material7: [u8; 68],
+    material7_set: bool,
+    /// DirectX 7's per-index 104-byte `D3DLIGHT7` entries and enabled set (#447).
+    lights7: BTreeMap<u32, [u8; 104]>,
+    lights7_enabled: std::collections::BTreeSet<u32>,
     in_scene: bool,
     direct3d: u32,
     /// The depth buffer, a value a pixel, row by row across the surface. The
@@ -222,6 +228,10 @@ impl Default for Device {
             stages_extra: BTreeMap::new(),
             current_viewport: 0,
             viewport7: [0; 6],
+            material7: [0; 68],
+            material7_set: false,
+            lights7: BTreeMap::new(),
+            lights7_enabled: std::collections::BTreeSet::new(),
             in_scene: false,
             direct3d: 0,
             depth: Vec::new(),
@@ -250,6 +260,10 @@ impl crate::snap::Snap for Device {
             stages_extra,
             current_viewport,
             viewport7,
+            material7,
+            material7_set,
+            lights7,
+            lights7_enabled,
             in_scene,
             direct3d,
             depth,
@@ -311,6 +325,17 @@ impl crate::snap::Snap for Device {
         for w in viewport7 {
             v.u32(w);
         }
+        v.bytes(material7);
+        v.bool(material7_set);
+        crate::snap::snap_btree_map_with(
+            v,
+            lights7,
+            u32::default,
+            || [0u8; 104],
+            |k, v| v.u32(k),
+            |raw, v| v.bytes(raw),
+        );
+        crate::snap::snap_btree_set(v, lights7_enabled, |k, v| v.u32(k));
         v.bool(in_scene);
         v.u32(direct3d);
         crate::snap::snap_f32_vec(v, depth);
@@ -606,7 +631,7 @@ pub static D3D3: Interface = Interface {
         method("CreateDevice", 4, create_device3),
         method("CreateVertexBuffer", 3, create_vertex_buffer),
         method("EnumZBufferFormats", 3, enum_z_buffer_formats),
-        wall("EvictManagedTextures", 0),
+        method("EvictManagedTextures", 0, evict_managed_textures),
     ],
 };
 
@@ -716,7 +741,7 @@ pub static D3D7: Interface = Interface {
         method("CreateDevice", 3, create_device7),
         method("CreateVertexBuffer", 3, create_vertex_buffer),
         method("EnumZBufferFormats", 3, enum_z_buffer_formats),
-        wall("EvictManagedTextures", 0),
+        method("EvictManagedTextures", 0, evict_managed_textures),
     ],
 };
 
@@ -1027,23 +1052,23 @@ pub static DEVICE7: Interface = Interface {
         method("BeginScene", 0, begin_scene),
         method("EndScene", 0, end_scene),
         wall("GetDirect3D", 1),
-        wall("SetRenderTarget", 2),
-        wall("GetRenderTarget", 1),
+        method("SetRenderTarget", 2, set_render_target),
+        method("GetRenderTarget", 1, get_render_target),
         method("Clear", 6, clear7),
         method("SetTransform", 2, set_transform),
         method("GetTransform", 2, get_transform),
         method("SetViewport", 1, set_viewport7),
         wall("MultiplyTransform", 2),
         method("GetViewport", 1, get_viewport7),
-        wall("SetMaterial", 1),
-        wall("GetMaterial", 1),
-        wall("SetLight", 2),
-        wall("GetLight", 2),
+        method("SetMaterial", 1, set_material7),
+        method("GetMaterial", 1, get_material7),
+        method("SetLight", 2, set_light7),
+        method("GetLight", 2, get_light7),
         method("SetRenderState", 2, set_render_state),
         method("GetRenderState", 2, get_render_state),
         wall("BeginStateBlock", 0),
         wall("EndStateBlock", 1),
-        wall("PreLoad", 1),
+        method("PreLoad", 1, pre_load7),
         method("DrawPrimitive", 5, draw_primitive7),
         method("DrawIndexedPrimitive", 7, draw_indexed_primitive7),
         wall("SetClipStatus", 1),
@@ -1063,8 +1088,8 @@ pub static DEVICE7: Interface = Interface {
         method("DeleteStateBlock", 1, delete_state_block),
         method("CreateStateBlock", 2, create_state_block),
         wall("Load", 5),
-        wall("LightEnable", 2),
-        wall("GetLightEnable", 2),
+        method("LightEnable", 2, light_enable7),
+        method("GetLightEnable", 2, get_light_enable7),
         wall("SetClipPlane", 2),
         wall("GetClipPlane", 2),
         wall("GetInfo", 3),
@@ -1697,9 +1722,15 @@ fn render_state_at_start(state: u32) -> Option<u32> {
         58 | 59 => u32::MAX,
         // D3DRENDERSTATE_WRAP0 to WRAP7: off.
         128..=135 => 0,
+        // D3DRENDERSTATE_CLIPPING and LIGHTING: on in DirectX 7 (#447).
+        136 | 137 => 1,
+        // D3DRENDERSTATE_AMBIENT: black (#447).
+        139 => 0,
         // D3DRENDERSTATE_FOGVERTEXMODE: none, which leaves the factor to the
         // vertices themselves (#61).
         140 => 0,
+        // D3DRENDERSTATE_COLORVERTEX: on in DirectX 7.
+        141 => 1,
         _ => return None,
     })
 }
@@ -1958,6 +1989,97 @@ fn get_material(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop>
         .cloned()
         .unwrap_or_default();
     ctx.mem.write(args[0], &bytes).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn evict_managed_textures(_ctx: &mut Ctx<'_>, _this: u32, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(S_OK)
+}
+
+fn pre_load7(_ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    Ok(S_OK)
+}
+
+fn set_material7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let slice = ctx.mem.slice(args[0], 68).map_err(Stop::Fault)?;
+    let mut raw = [0u8; 68];
+    raw.copy_from_slice(slice);
+    let dev = device(ctx, this);
+    dev.material7 = raw;
+    dev.material7_set = true;
+    Ok(S_OK)
+}
+
+fn get_material7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let raw = device(ctx, this).material7;
+    ctx.mem.write(args[0], &raw).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn set_light7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let (index, ptr) = (args[0], args[1]);
+    if ptr == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let slice = ctx.mem.slice(ptr, 104).map_err(Stop::Fault)?;
+    let mut raw = [0u8; 104];
+    raw.copy_from_slice(slice);
+    device(ctx, this).lights7.insert(index, raw);
+    Ok(S_OK)
+}
+
+fn get_light7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let (index, ptr) = (args[0], args[1]);
+    if ptr == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let Some(raw) = device(ctx, this).lights7.get(&index).copied() else {
+        return Ok(DDERR_INVALIDPARAMS);
+    };
+    ctx.mem.write(ptr, &raw).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
+fn light_enable7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let (index, enable) = (args[0], args[1] != 0);
+    let dev = device(ctx, this);
+    if enable {
+        // DirectX 7 creates a default directional light if `LightEnable(i, TRUE)`
+        // is called before `SetLight(i, ...)`.
+        dev.lights7.entry(index).or_insert_with(|| {
+            let mut raw = [0u8; 104];
+            raw[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // D3DLIGHT_DIRECTIONAL
+            raw[0x04..0x08].copy_from_slice(&1.0f32.to_le_bytes()); // diffuse r
+            raw[0x08..0x0c].copy_from_slice(&1.0f32.to_le_bytes()); // diffuse g
+            raw[0x0c..0x10].copy_from_slice(&1.0f32.to_le_bytes()); // diffuse b
+            raw[0x48..0x4c].copy_from_slice(&1.0f32.to_le_bytes()); // direction z = 1
+            raw
+        });
+        dev.lights7_enabled.insert(index);
+    } else {
+        dev.lights7_enabled.remove(&index);
+    }
+    Ok(S_OK)
+}
+
+fn get_light_enable7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    let (index, ptr) = (args[0], args[1]);
+    if ptr == 0 {
+        return Ok(DDERR_INVALIDPARAMS);
+    }
+    let enabled = device(ctx, this).lights7_enabled.contains(&index);
+    ctx.mem
+        .write_u32(ptr, u32::from(enabled))
+        .map_err(Stop::Fault)?;
     Ok(S_OK)
 }
 
@@ -2666,6 +2788,8 @@ mod rs {
     pub const TEXTUREADDRESSU: u32 = 44;
     pub const TEXTUREADDRESSV: u32 = 45;
     pub const WRAP0: u32 = 128;
+    pub const LIGHTING: u32 = 137;
+    pub const AMBIENT: u32 = 139;
     pub const FOGVERTEXMODE: u32 = 140;
 }
 
@@ -2861,6 +2985,7 @@ fn draw(
     // is one state, `D3DRENDERSTATE_TEXTUREMAPBLEND` (#210). On a later
     // device either is a wall, as it was.
     let dx5 = ctx.state.com.interface_of(this) == Some(DEVICE2.name);
+    let dx7 = ctx.state.com.interface_of(this) == Some(DEVICE7.name);
     let dev_idx = device_index(ctx.state, this);
     let by_handle = ctx.state.immediate.devices[dev_idx]
         .1
@@ -2924,7 +3049,19 @@ fn draw(
     let viewport7 = device.viewport7;
     let texture = if dx5 { named } else { device.textures[0] };
     let material_handle = device.light[LIGHT_MATERIAL as usize];
-    let ambient = colour_lut(device.light[LIGHT_AMBIENT as usize].to_le_bytes());
+    let ambient = if dx7 {
+        colour_lut(state(rs::AMBIENT).to_le_bytes())
+    } else {
+        colour_lut(device.light[LIGHT_AMBIENT as usize].to_le_bytes())
+    };
+    let dx7_lighting_enabled = !dx7 || state(rs::LIGHTING) != 0;
+    let dx7_material = dx7.then(|| pipeline::Material::read_dx7(&device.material7));
+    let dx7_viewer = if dx7 && state(rs::SPECULARENABLE) != 0 {
+        let view = matrix_of(device, VIEW);
+        super::scene::invert(&view).map(|inv| [inv[3][0], inv[3][1], inv[3][2]])
+    } else {
+        None
+    };
     let compare = |value: u32| {
         Compare::from_d3d(value).ok_or_else(|| unwritten(format!("{method}: comparison {value}")))
     };
@@ -3084,25 +3221,32 @@ fn draw(
     };
 
     // The material and the lights, when the vertices are to be lit.
-    let lighting = untransformed && format & fvf::NORMAL != 0 && flags & D3DDP_DONOTLIGHT == 0;
-    if lighting && states.specular {
+    let lighting = untransformed
+        && format & fvf::NORMAL != 0
+        && flags & D3DDP_DONOTLIGHT == 0
+        && dx7_lighting_enabled;
+    if !dx7 && lighting && states.specular {
         return Err(unwritten(format!(
             "{method}: specular highlights on lit vertices"
         )));
     }
     let material = if lighting {
-        let bytes = ctx
-            .state
-            .immediate
-            .handles
-            .get(&material_handle)
-            .and_then(|m| ctx.state.immediate.materials.get(m));
-        match bytes.and_then(|b| pipeline::Material::read(b)) {
-            Some(m) => Some(m),
-            None => {
-                return Err(unwritten(format!(
-                    "{method}: lit vertices with material handle {material_handle}"
-                )))
+        if let Some(m) = dx7_material {
+            m
+        } else {
+            let bytes = ctx
+                .state
+                .immediate
+                .handles
+                .get(&material_handle)
+                .and_then(|m| ctx.state.immediate.materials.get(m));
+            match bytes.and_then(|b| pipeline::Material::read(b)) {
+                Some(m) => Some(m),
+                None => {
+                    return Err(unwritten(format!(
+                        "{method}: lit vertices with material handle {material_handle}"
+                    )))
+                }
             }
         }
     } else {
@@ -3115,7 +3259,16 @@ fn draw(
     let mut lights = std::mem::take(&mut ctx.state.immediate.scratch.lights);
     lights.clear();
     if lighting {
-        super::d3drm::fill_current_lights(ctx.state, &mut lights);
+        if dx7 {
+            let dev = &ctx.state.immediate.devices[dev_idx].1;
+            for &idx in &dev.lights7_enabled {
+                if let Some(raw) = dev.lights7.get(&idx) {
+                    pipeline::Light::push_dx7(raw, &mut lights);
+                }
+            }
+        } else {
+            super::d3drm::fill_current_lights(ctx.state, &mut lights);
+        }
     }
 
     // Every vertex into clip space, coloured; a vertex already on the screen
@@ -3135,23 +3288,32 @@ fn draw(
     } else {
         prepared.extend(bytes.chunks_exact(size).map(|raw| {
             let v = pipeline::read_vertex(format, raw);
-            let diffuse = match (&material, v.normal) {
+            let (diffuse, lit_specular) = match (&material, v.normal) {
                 (Some(material), Some(normal)) => {
                     let at = pipeline::project(&world, v.position);
                     let [r, g, b, _] = ambient;
-                    pipeline::light(
+                    pipeline::lit(
                         [at[0], at[1], at[2]],
                         super::scene::direct(&world, normal),
                         material,
                         [r, g, b],
                         &lights,
+                        if need_specular { dx7_viewer } else { None },
                     )
                 }
-                _ => v.diffuse.map_or([1.0; 4], |c| colour_lut(c.to_le_bytes())),
+                _ => (
+                    v.diffuse.map_or([1.0; 4], |c| colour_lut(c.to_le_bytes())),
+                    [0.0; 3],
+                ),
             };
             let (specular, vertex_fog) = if need_specular || has_fog {
                 let [sr, sg, sb, sa] = v.specular.map_or([0.0; 4], |c| colour_lut(c.to_le_bytes()));
-                ([sr, sg, sb], if has_fog { sa } else { 1.0 })
+                let spec = if material.is_some() && v.normal.is_some() {
+                    lit_specular
+                } else {
+                    [sr, sg, sb]
+                };
+                (spec, if has_fog { sa } else { 1.0 })
             } else {
                 ([0.0; 3], 1.0)
             };
@@ -4644,6 +4806,105 @@ mod tests {
                 f32::from_bits(ctx.mem.read_u32(dst_store + 24).unwrap()),
                 0.75
             );
+        });
+    }
+
+    #[test]
+    fn d3d7_material_light_render_target_preload_evict_and_snap_round_trip() {
+        use crate::com::{self, S_OK};
+        use crate::guest::GuestMem;
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+        use crate::win32::tests::with_test_ctx;
+
+        with_test_ctx(crate::machine::ARENA_BYTES, |ctx| {
+            let d3d7 = com::create(ctx, &super::D3D7, super::ComState::None).unwrap();
+            assert_eq!(super::evict_managed_textures(ctx, d3d7, &[]).unwrap(), S_OK);
+
+            let surf1 = com::create(
+                ctx,
+                &crate::win32::ddraw::DIRECT_DRAW_SURFACE4,
+                super::ComState::None,
+            )
+            .unwrap();
+            let surf2 = com::create(
+                ctx,
+                &crate::win32::ddraw::DIRECT_DRAW_SURFACE4,
+                super::ComState::None,
+            )
+            .unwrap();
+            let dev7 = com::create(
+                ctx,
+                &super::DEVICE7,
+                super::ComState::Device3D { surface: surf1 },
+            )
+            .unwrap();
+            assert_eq!(super::pre_load7(ctx, dev7, &[surf1]).unwrap(), S_OK);
+            assert_eq!(
+                super::pre_load7(ctx, dev7, &[0]).unwrap(),
+                super::DDERR_INVALIDPARAMS
+            );
+
+            // SetRenderTarget / GetRenderTarget.
+            let rt_out = ctx.state.heap.alloc(4);
+            assert_eq!(
+                super::set_render_target(ctx, dev7, &[surf2, 0]).unwrap(),
+                S_OK
+            );
+            assert_eq!(
+                super::get_render_target(ctx, dev7, &[rt_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(rt_out).unwrap(), surf2);
+
+            // SetMaterial / GetMaterial (68 bytes).
+            let mat_in = ctx.state.heap.alloc(68);
+            let mat_out = ctx.state.heap.alloc(68);
+            let mut mat_bytes = [0u8; 68];
+            mat_bytes[0..4].copy_from_slice(&0.8f32.to_le_bytes());
+            mat_bytes[64..68].copy_from_slice(&16.0f32.to_le_bytes());
+            ctx.mem.write(mat_in, &mat_bytes).unwrap();
+            assert_eq!(super::set_material7(ctx, dev7, &[mat_in]).unwrap(), S_OK);
+            assert_eq!(super::get_material7(ctx, dev7, &[mat_out]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.slice(mat_out, 68).unwrap(), &mat_bytes);
+
+            // SetLight / GetLight / LightEnable / GetLightEnable (104 bytes).
+            let light_in = ctx.state.heap.alloc(104);
+            let light_out = ctx.state.heap.alloc(104);
+            let en_out = ctx.state.heap.alloc(4);
+            let mut light_bytes = [0u8; 104];
+            light_bytes[0..4].copy_from_slice(&3u32.to_le_bytes()); // D3DLIGHT_DIRECTIONAL
+            light_bytes[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+            light_bytes[0x48..0x4c].copy_from_slice(&(-1.0f32).to_le_bytes());
+            ctx.mem.write(light_in, &light_bytes).unwrap();
+            assert_eq!(super::set_light7(ctx, dev7, &[2, light_in]).unwrap(), S_OK);
+            assert_eq!(super::get_light7(ctx, dev7, &[2, light_out]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.slice(light_out, 104).unwrap(), &light_bytes);
+            assert_eq!(super::light_enable7(ctx, dev7, &[2, 1]).unwrap(), S_OK);
+            assert_eq!(
+                super::get_light_enable7(ctx, dev7, &[2, en_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(en_out).unwrap(), 1);
+            assert_eq!(super::light_enable7(ctx, dev7, &[2, 0]).unwrap(), S_OK);
+            assert_eq!(
+                super::get_light_enable7(ctx, dev7, &[2, en_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(en_out).unwrap(), 0);
+            assert_eq!(super::light_enable7(ctx, dev7, &[2, 1]).unwrap(), S_OK);
+
+            // LLSNAP v2 Snap round-trip preserves material7, lights7, and lights7_enabled.
+            let mut w = Writer::new();
+            ctx.state.immediate.snap(&mut w);
+            let mut restored = super::Immediate::default();
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            let dev_restored = &restored.devices[0].1;
+            assert!(dev_restored.material7_set);
+            assert_eq!(dev_restored.material7, mat_bytes);
+            assert_eq!(dev_restored.lights7.get(&2), Some(&light_bytes));
+            assert!(dev_restored.lights7_enabled.contains(&2));
         });
     }
 }

@@ -123,6 +123,7 @@ pub const LEGOLAND: Title = Title {
     registry: &[],
     // Where `SETUP.INS` installs the game under Program Files.
     install_dir: "C:\\Program Files\\LEGO Media\\Games\\LEGOLAND",
+    default_guest_args: "",
     // `Intro.avi` accepts mouse buttons directly alongside `Space` (`0x4595e7`).
     click_in_a_movie: None,
     // One for one: `Legoland.exe` hides the OS pointer (`SetCursor(NULL)` +

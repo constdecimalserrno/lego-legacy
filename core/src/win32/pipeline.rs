@@ -141,6 +141,85 @@ impl Material {
             power: float(16)?,
         })
     }
+
+    /// From a 68-byte `D3DMATERIAL7` (four RGBA colours and power, with no
+    /// leading `dwSize`, #447).
+    #[must_use]
+    pub fn read_dx7(bytes: &[u8]) -> Option<Self> {
+        let float = |i: usize| {
+            let at = i * 4;
+            bytes
+                .get(at..at + 4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let four = |from: usize| {
+            Some([
+                float(from)?,
+                float(from + 1)?,
+                float(from + 2)?,
+                float(from + 3)?,
+            ])
+        };
+        Some(Self {
+            diffuse: four(0)?,
+            ambient: four(4)?,
+            specular: four(8)?,
+            emissive: four(12)?,
+            power: float(16)?,
+        })
+    }
+}
+
+impl Light {
+    /// Parse one 104-byte `D3DLIGHT7` into its active light(s), appending an
+    /// `Ambient` contribution when the light's own ambient colour is non-zero
+    /// (#447).
+    pub fn push_dx7(bytes: &[u8], out: &mut Vec<Self>) {
+        if bytes.len() < 104 {
+            return;
+        }
+        let u32_at = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let f32_at = |at: usize| f32::from_bits(u32_at(at));
+        let kind = u32_at(0x00);
+        let diffuse = [f32_at(0x04), f32_at(0x08), f32_at(0x0c)];
+        let ambient = [f32_at(0x24), f32_at(0x28), f32_at(0x2c)];
+        if ambient[0] != 0.0 || ambient[1] != 0.0 || ambient[2] != 0.0 {
+            out.push(Self::Ambient { colour: ambient });
+        }
+        let position = [f32_at(0x34), f32_at(0x38), f32_at(0x3c)];
+        let direction = [f32_at(0x40), f32_at(0x44), f32_at(0x48)];
+        let range = f32_at(0x4c);
+        let attenuation = [f32_at(0x54), f32_at(0x58), f32_at(0x5c)];
+        let theta = f32_at(0x60);
+        let phi = f32_at(0x64);
+        match kind {
+            // D3DLIGHT_POINT
+            1 => out.push(Self::Point {
+                colour: diffuse,
+                position,
+                range,
+                attenuation,
+            }),
+            // D3DLIGHT_SPOT
+            2 => out.push(Self::Spot {
+                colour: diffuse,
+                position,
+                direction,
+                range,
+                attenuation,
+                inner: crate::cpu::x87::maths::cos(f64::from(theta) * 0.5) as f32,
+                outer: crate::cpu::x87::maths::cos(f64::from(phi) * 0.5) as f32,
+            }),
+            // D3DLIGHT_DIRECTIONAL
+            3 => out.push(Self::Directional {
+                colour: diffuse,
+                direction,
+            }),
+            _ => {}
+        }
+    }
 }
 
 /// A light, where it is in the world.

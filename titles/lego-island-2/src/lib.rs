@@ -87,6 +87,7 @@ pub const LEGO_ISLAND_2: Title = Title {
     // contain `.`: post-`SdLogo.mpg` path handling splits on the first dot in
     // the install path.
     install_dir: r"C:\Program Files\LEGO Media\LEGO Island 2",
+    default_guest_args: "",
     // `MSFMV.cpp` skips skippable FMVs (`SDLogo.mpg`, `IntroFMV.mpg`) on
     // `Space`/`Return`/`Escape` (`WM_KEYDOWN`), not mouse clicks, while
     // refusing skips during `LegoSoftware.mpg`. Translating clicks to Space

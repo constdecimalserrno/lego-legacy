@@ -5,6 +5,12 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-12-01
 
+First Light milestone (`titles/lego-stunt-rally/routes/first-light.route`, #447):
+
+- Declares `default_guest_args: "/FROMLAUNCHER"` on `LEGO_STUNT_RALLY` (matching `StuntRally.exe`'s invocation of `_msr.exe /FROMLAUNCHER`).
+- Commits `routes/first-light.route` booting `_msr.exe /FROMLAUNCHER /NOINTROVIDEO` through `dsetup.dll`, `Balonxb.ttf` TrueType fonts, DirectInput, `QMDX.dll` cooperative mixer threads, DirectSound + DirectMusic (`moto.dlp` + `frontend.sgp`), and DirectDraw7/Direct3D7 HAL (`640x480x16`) to the rendered animated Main Menu, interactively clicking Exit `(36, 36)` -> green checkmark `(360, 335)` -> clean `ExitProcess(0)` (`cursor 1,007,210,736`, `flips 52`, `declared_millis 7,150`).
+- Replaces the T1 boot-wall test with real-disc First Light tests proving `ExitProcess(0)`, non-black distinct rendered Main Menu and Exit dialog frames, replay determinism (`assert_same_machine`), and bit-exact `LLSNAP v2` cold snapshot/restore parity on Main Menu (flip 20).
+
 Initial roster crate for LEGO Stunt Rally (`titles/lego-stunt-rally`, #446), running on `lego-legacy-core` `=2.0.0`:
 
 - Declares `LEGO_STUNT_RALLY` for the unwrapped original US pressing `stunt-rally` (v0.351, `_msr.exe`, SHA-256 `4a96c74bf72cac450ff826cb8394eac45314508a416d32160d29c13047fc6a6f`) packed inside the root single-file InstallShield 5.0 cabinet (`data1.cab`, version `0x0100_0004`, embedded header with no `DATA1.HDR`, `186` valid entries after skipping `54` `FILE_INVALID` empty-name directory placeholders; `184` case-insensitive declared tree files).
