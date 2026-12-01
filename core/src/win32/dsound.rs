@@ -545,7 +545,21 @@ pub static DIRECT_SOUND_3D_LISTENER: Interface = Interface {
         QUERY_INTERFACE,
         ADD_REF,
         RELEASE,
-        wall("GetAllParameters", 1),
+        method("GetAllParameters", 1, |ctx, _, args| {
+            let at = args[0];
+            if at == 0 || ctx.mem.read_u32(at).map_err(Stop::Fault)? != 64 {
+                return Ok(DSERR_INVALIDPARAM);
+            }
+            let listener = ctx.state.sound.listener;
+            write_vector(ctx, at + 4, listener.position)?;
+            write_vector(ctx, at + 16, [0.0, 0.0, 0.0])?;
+            write_vector(ctx, at + 28, listener.front)?;
+            write_vector(ctx, at + 40, listener.top)?;
+            write_float(ctx, at + 52, listener.distance_factor)?;
+            write_float(ctx, at + 56, listener.rolloff_factor)?;
+            write_float(ctx, at + 60, listener.doppler_factor)?;
+            Ok(S_OK)
+        }),
         method("GetDistanceFactor", 1, |ctx, _, args| {
             let value = ctx.state.sound.listener.distance_factor;
             write_float(ctx, args[0], value)

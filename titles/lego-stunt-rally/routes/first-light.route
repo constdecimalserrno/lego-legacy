@@ -1,0 +1,22 @@
+#lego-legacy-route 1
+# LEGO Stunt Rally: cold boot (`_msr.exe /FROMLAUNCHER /NOINTROVIDEO`) through
+# `dsetup.dll` DirectX 7 check, single-file IS5.0 cabinet (`data1.cab`),
+# `Balonxb.ttf` TrueType fonts, DirectInput Mouse/Keyboard enumeration,
+# `QMDX.dll` cooperative mixer threads, DirectSound + DirectMusic (`moto.dlp` +
+# `frontend.sgp`), and DirectDraw7/Direct3D7 HAL (`640x480x16`) to the rendered
+# animated Main Menu, interactive Exit -> Yes confirmation, and clean
+# `ExitProcess(0)` (#447).
+#
+# Sequence:
+# - Flips 0..20: animated Main Menu (`LEGO Stunt Rally` 3D logo, 4 cars, Mr. X
+#   `help.mvd`, `RACING` / `CONSTRUCTION` buttons, Balloon XBd BT text).
+# - Flips 22..27: move pointer to top-left Exit button `(36, 36)` and left-click
+#   to open the `EXIT LEGO STUNT RALLY / ARE YOU SURE YOU WANT TO EXIT?` dialog.
+# - Flips 44..49: move pointer to the green checkmark button `(360, 335)` and
+#   left-click to confirm exit -> DirectMusic/QMDX/CRT teardown -> `ExitProcess(0)`.
+flip 22 move 36 36
+flip 25 down left
+flip 27 up left
+flip 44 move 360 335
+flip 47 down left
+flip 49 up left

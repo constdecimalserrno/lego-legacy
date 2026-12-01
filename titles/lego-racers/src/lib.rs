@@ -80,6 +80,7 @@ pub const LEGO_RACERS: Title = Title {
     registry: &[],
     // Where the official README and installer place it under Program Files.
     install_dir: "C:\\Program Files\\LEGO Media\\Games\\LEGO Racers",
+    default_guest_args: "",
     // `LEGORacers.exe`'s ActiveMovie loop skips skippable movies on `WM_KEYUP`;
     // translating mouse clicks during movies to Space (`0x39`) lets clicks skip too (#372).
     click_in_a_movie: Some(0x39),

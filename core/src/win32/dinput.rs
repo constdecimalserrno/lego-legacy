@@ -370,9 +370,75 @@ fn create_device_for(
     Ok(DI_OK)
 }
 
-fn enum_devices(_ctx: &mut Ctx<'_>, _this: u32, _args: &[u32]) -> Result<u32, Stop> {
-    // The callback is not called: this machine has exactly the two devices a
-    // title asks for by name, and enumerating tells it nothing new.
+fn enum_devices(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    // IDirectInputA::EnumDevices(dwDevType, lpCallback, pvRef, dwFlags).
+    // Enumerate the declared machine's Mouse and Keyboard when requested
+    // (dwDevType == 0 all, 2 mouse/pointer, 3 keyboard); joystick/gamepad and
+    // force-feedback queries find zero devices, preserving zero-callback
+    // behaviour on titles that only probe for joysticks (#447).
+    const DIEDFL_FORCEFEEDBACK: u32 = 0x0000_0100;
+    let (dev_type_filter, callback, context, flags) = (args[0], args[1], args[2], args[3]);
+    if callback == 0 {
+        return Ok(DIERR_INVALIDPARAM);
+    }
+    if flags & DIEDFL_FORCEFEEDBACK != 0 {
+        return Ok(DI_OK);
+    }
+    let dx8 = ctx.state.com.interface_of(this) == Some(DIRECT_INPUT8.name);
+    let devices: &[bool] = match dev_type_filter & 0xff {
+        0 => &[false, true], // ALL: Mouse, Keyboard
+        2 => &[false],       // DIDEVTYPE_MOUSE / DI8DEVCLASS_POINTER
+        3 => &[true],        // DIDEVTYPE_KEYBOARD / DI8DEVCLASS_KEYBOARD
+        _ => &[],            // DIDEVTYPE_JOYSTICK / DI8DEVCLASS_GAMECTRL / etc.
+    };
+    if devices.is_empty() {
+        return Ok(DI_OK);
+    }
+    let mut calls = Vec::with_capacity(devices.len());
+    for &keyboard in devices {
+        let out = ctx.state.heap.alloc(DIDEVICEINSTANCEA_DX5);
+        if out == 0 {
+            return Ok(DIERR_INVALIDPARAM);
+        }
+        let dev_type = if dx8 {
+            if keyboard {
+                0x0413
+            } else {
+                0x0212
+            }
+        } else if keyboard {
+            DEVTYPE_KEYBOARD
+        } else {
+            DEVTYPE_MOUSE
+        };
+        ctx.mem
+            .write(out, &[0u8; DIDEVICEINSTANCEA_DX5 as usize])
+            .map_err(Stop::Fault)?;
+        ctx.mem
+            .write_u32(out, DIDEVICEINSTANCEA_DX5)
+            .map_err(Stop::Fault)?;
+        let guid = if keyboard {
+            &GUID_SYS_KEYBOARD
+        } else {
+            &GUID_SYS_MOUSE
+        };
+        ctx.mem.write(out + 0x04, guid).map_err(Stop::Fault)?;
+        ctx.mem.write(out + 0x14, guid).map_err(Stop::Fault)?;
+        ctx.mem
+            .write_u32(out + 0x24, dev_type)
+            .map_err(Stop::Fault)?;
+        let name = if keyboard { "Keyboard" } else { "Mouse" };
+        ctx.write_string(out + 0x28, 260, name)
+            .map_err(Stop::Fault)?;
+        ctx.write_string(out + 0x12c, 260, name)
+            .map_err(Stop::Fault)?;
+        ctx.mem.write_u16(out + 0x240, 1).map_err(Stop::Fault)?;
+        ctx.mem
+            .write_u16(out + 0x242, if keyboard { 6 } else { 2 })
+            .map_err(Stop::Fault)?;
+        calls.push(vec![out, context]);
+    }
+    super::call_each(ctx, callback, &calls, true)?;
     Ok(DI_OK)
 }
 
@@ -1115,6 +1181,25 @@ mod tests {
             assert_eq!(ctx.mem.read_u32(state2).unwrap() as i32, 3);
             assert_eq!(ctx.mem.read_u32(state2 + 4).unwrap() as i32, -4);
             assert_eq!(ctx.mem.slice(state2 + 16, 4).unwrap(), &[0, 0, 0, 0]);
+
+            // EnumDevices invokes callback for ALL/Mouse/Keyboard, never for Joystick or FF.
+            let di = com::create(ctx, &super::DIRECT_INPUT, ComState::None).unwrap();
+            ctx.call_guest = None;
+            assert_eq!(
+                super::enum_devices(ctx, di, &[4, 0x40_1000, 0, 1]).unwrap(),
+                DI_OK
+            );
+            assert!(ctx.call_guest.is_none());
+            assert_eq!(
+                super::enum_devices(ctx, di, &[0, 0x40_1000, 0, 0x101]).unwrap(),
+                DI_OK
+            );
+            assert!(ctx.call_guest.is_none());
+            assert_eq!(
+                super::enum_devices(ctx, di, &[0, 0x40_1000, 0, 1]).unwrap(),
+                DI_OK
+            );
+            assert!(ctx.call_guest.is_some());
         });
     }
 }

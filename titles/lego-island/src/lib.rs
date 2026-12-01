@@ -129,6 +129,7 @@ pub const LEGO_ISLAND: Title = Title {
         (KEY, "savepath", INSTALL_DIR),
     ],
     install_dir: INSTALL_DIR,
+    default_guest_args: "",
     // Not yet measured: no movie of this title's own has played on this
     // machine, so there is nothing a click could be translated inside of.
     click_in_a_movie: None,

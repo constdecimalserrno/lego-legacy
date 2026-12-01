@@ -191,6 +191,7 @@ pub const SHIMS: &[Shim] = &[
     stdcall("KERNEL32", "CreateEventA", 4, create_event),
     stdcall("KERNEL32", "SetEvent", 1, set_event),
     stdcall("KERNEL32", "ResetEvent", 1, reset_event),
+    stdcall("KERNEL32", "PulseEvent", 1, pulse_event),
     stdcall(
         "KERNEL32",
         "WaitForMultipleObjects",
@@ -249,6 +250,34 @@ pub const SHIMS: &[Shim] = &[
     stdcall("KERNEL32", "FindClose", 1, find_close),
     stdcall("KERNEL32", "DeleteFileA", 1, delete_file),
     stdcall("KERNEL32", "MoveFileA", 2, move_file),
+    stdcall("KERNEL32", "CopyFileA", 3, copy_file),
+    stdcall("KERNEL32", "SetFileTime", 4, set_file_time),
+    stdcall(
+        "KERNEL32",
+        "SystemTimeToFileTime",
+        2,
+        system_time_to_file_time,
+    ),
+    stdcall("KERNEL32", "FormatMessageA", 7, format_message_a),
+    stdcall("KERNEL32", "LocalFree", 1, global_free),
+    stdcall(
+        "KERNEL32",
+        "GetPrivateProfileStringA",
+        6,
+        get_private_profile_string,
+    ),
+    stdcall(
+        "KERNEL32",
+        "GetPrivateProfileIntA",
+        4,
+        get_private_profile_int,
+    ),
+    stdcall(
+        "KERNEL32",
+        "IsProcessorFeaturePresent",
+        1,
+        is_processor_feature_present,
+    ),
     stdcall("KERNEL32", "CreateDirectoryA", 2, create_directory),
     stdcall("KERNEL32", "GetFullPathNameA", 4, get_full_path_name),
     stdcall("KERNEL32", "SetFileAttributesA", 2, set_file_attributes),
@@ -1564,12 +1593,18 @@ fn lc_map_string(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 }
 
 fn create_mutex(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
-    // CreateMutexA(security, take it now, name). A single-instance check makes
-    // a named one and asks whether it already existed; on this machine it
-    // never has, because one run is one machine. What it is *for* here is two
-    // of this machine's own threads keeping each other out of one thing at a
-    // time — A3D's sound threads and the title's own (#60).
+    // CreateMutexA(security, take it now, name). If a named kernel object with
+    // the same name already exists, return the existing handle with
+    // `ERROR_ALREADY_EXISTS` (or `ERROR_INVALID_HANDLE` on kind mismatch, #447).
     let name = ctx.string(args[2]).map_err(Stop::Fault)?;
+    if let Some((existing, kind)) = ctx.state.find_named(&name) {
+        if kind == "mutex" {
+            ctx.state.last_error = ERROR_ALREADY_EXISTS;
+            return Ok(existing);
+        }
+        ctx.state.last_error = 6; // ERROR_INVALID_HANDLE
+        return Ok(0);
+    }
     let me = running_thread(ctx);
     ctx.state.last_error = 0;
     let mine = args[1] != 0;
@@ -1614,8 +1649,17 @@ fn release_mutex(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 fn create_event(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // CreateEventA(security, manual reset, initial state, name). A manual one
     // stays up until it is reset; an automatic one wakes one waiter and goes
-    // back down as that waiter takes it.
+    // back down as that waiter takes it. Deduplicates existing named events
+    // with `ERROR_ALREADY_EXISTS` (#447).
     let name = ctx.string(args[3]).map_err(Stop::Fault)?;
+    if let Some((existing, kind)) = ctx.state.find_named(&name) {
+        if kind == "event" {
+            ctx.state.last_error = ERROR_ALREADY_EXISTS;
+            return Ok(existing);
+        }
+        ctx.state.last_error = 6; // ERROR_INVALID_HANDLE
+        return Ok(0);
+    }
     ctx.state.last_error = 0;
     Ok(ctx.state.give(Object::Named {
         kind: "event",
@@ -1655,6 +1699,36 @@ fn reset_event(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
         return Ok(0);
     };
     *signalled = false;
+    Ok(1)
+}
+
+/// `PulseEvent(hEvent)`: atomically wake threads currently parked on `hEvent`
+/// (all matching waiters for manual-reset; the first matching waiter for
+/// auto-reset) via per-thread `pulsed_wake` grants while leaving the event
+/// non-signalled for future callers (ADR-0005, #447).
+fn pulse_event(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    let handle = args[0];
+    let Some(Object::Named {
+        kind: "event",
+        signalled,
+        manual,
+        ..
+    }) = ctx.state.object_mut(handle)
+    else {
+        ctx.state.last_error = 6; // ERROR_INVALID_HANDLE
+        return Ok(0);
+    };
+    let manual = *manual;
+    *signalled = false;
+    for thread in &mut ctx.state.threads {
+        if !thread.ended && thread.suspend_count == 0 && thread.waiting_on.contains(&handle) {
+            thread.pulsed_wake = Some(handle);
+            thread.wake_at = 0;
+            if !manual {
+                break;
+            }
+        }
+    }
     Ok(1)
 }
 
@@ -1778,6 +1852,15 @@ const INFINITE: u32 = 0xffff_ffff;
 fn wait_for_single_object(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let (handle, timeout) = (args[0], args[1]);
     let me = running_thread(ctx);
+    if ctx
+        .state
+        .threads
+        .get(ctx.state.thread)
+        .is_some_and(|t| t.pulsed_wake == Some(handle))
+    {
+        unpark(ctx);
+        return Ok(0);
+    }
     match ctx.state.object_mut(handle) {
         None => {
             // ERROR_INVALID_HANDLE.
@@ -1858,14 +1941,24 @@ fn wait_for(ctx: &mut Ctx<'_>, handles: &[u32], all: bool, timeout: u32) -> Resu
         unpark(ctx);
         return Ok(WAIT_FAILED);
     }
+    let pulsed = ctx
+        .state
+        .threads
+        .get(ctx.state.thread)
+        .and_then(|t| t.pulsed_wake);
     if all {
-        if handles.iter().all(|h| ready(ctx, *h)) {
+        if handles.iter().all(|h| pulsed == Some(*h) || ready(ctx, *h)) {
             for handle in handles {
-                claim(ctx, *handle);
+                if pulsed != Some(*handle) {
+                    claim(ctx, *handle);
+                }
             }
             unpark(ctx);
             return Ok(0);
         }
+    } else if let Some(i) = pulsed.and_then(|p| handles.iter().position(|h| *h == p)) {
+        unpark(ctx);
+        return Ok(u32::try_from(i).unwrap_or(0));
     } else if let Some(i) = handles.iter().position(|h| claim(ctx, *h)) {
         unpark(ctx);
         return Ok(u32::try_from(i).unwrap_or(0));
@@ -1883,6 +1976,13 @@ pub(super) fn wait_blocked(ctx: &mut Ctx<'_>, handles: &[u32], timeout: u32) -> 
         // could be holding; on this machine the device is the machine, so the
         // wait is over as soon as it is asked for. Hot Wheels' race is paced
         // by one of these and stops dead if it is told the wait ran out.
+        return Ok(0);
+    }
+    // Parity with `Machine::deadlocked()` (`live < 2`, #447): once every other
+    // guest thread has exited, an INFINITE wait can never be signalled and
+    // would otherwise spin forever in `Stop::Blocked`.
+    if timeout == INFINITE && ctx.state.threads.iter().filter(|t| !t.ended).count() < 2 {
+        unpark(ctx);
         return Ok(0);
     }
     let now = ctx.clock_millis;
@@ -1930,10 +2030,15 @@ pub(super) fn unpark(ctx: &mut Ctx<'_>) {
         return;
     }
     if let Some(thread) = ctx.state.threads.get_mut(ctx.state.thread) {
-        if !thread.waiting_on.is_empty() || thread.wake_at != 0 || thread.gives_up_at != 0 {
+        if !thread.waiting_on.is_empty()
+            || thread.wake_at != 0
+            || thread.gives_up_at != 0
+            || thread.pulsed_wake.is_some()
+        {
             thread.waiting_on.clear();
             thread.wake_at = 0;
             thread.gives_up_at = 0;
+            thread.pulsed_wake = None;
         }
     }
 }
@@ -2739,6 +2844,72 @@ fn file_time_to_system_time(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop
     Ok(1)
 }
 
+/// Convert a `SYSTEMTIME` (eight little-endian `u16` fields) to a Win32
+/// `FILETIME` (100-nanosecond intervals since 1601-01-01 00:00:00, #447).
+fn system_time_ticks(fields: [u16; 8]) -> Option<u64> {
+    let year = i64::from(fields[0]);
+    let month = i64::from(fields[1]);
+    let day = i64::from(fields[3]);
+    let hour = u64::from(fields[4]);
+    let minute = u64::from(fields[5]);
+    let second = u64::from(fields[6]);
+    let millis = u64::from(fields[7]);
+    if year < 1601
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || millis > 999
+    {
+        return None;
+    }
+    // Hinnant's `days_from_civil`, inverse of `file_time_fields`.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_0000_03_01 = era * 146_097 + doe;
+    let days_since_1601 = u64::try_from(days_since_0000_03_01 - 584_694).ok()?;
+    let day_ms = ((hour * 60 + minute) * 60 + second) * 1000 + millis;
+    let total_ms = days_since_1601
+        .checked_mul(86_400_000)?
+        .checked_add(day_ms)?;
+    let ticks = total_ms.checked_mul(10_000)?;
+    (ticks < 0x8000_0000_0000_0000).then_some(ticks)
+}
+
+fn system_time_to_file_time(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 || args[1] == 0 {
+        ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    }
+    let raw = ctx.mem.slice(args[0], 16).map_err(Stop::Fault)?;
+    let mut fields = [0u16; 8];
+    for (i, slot) in fields.iter_mut().enumerate() {
+        *slot = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+    }
+    let Some(ticks) = system_time_ticks(fields) else {
+        ctx.state.last_error = 87; // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    };
+    ctx.mem
+        .write(args[1], &ticks.to_le_bytes())
+        .map_err(Stop::Fault)?;
+    Ok(1)
+}
+
+fn set_file_time(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // SetFileTime(hFile, lpCreationTime, lpLastAccessTime, lpLastWriteTime).
+    if !matches!(ctx.state.object(args[0]), Some(Object::File { .. })) {
+        ctx.state.last_error = 6; // ERROR_INVALID_HANDLE
+        return Ok(0);
+    }
+    Ok(1)
+}
+
 /// The handler this machine puts on the chain while it is running one of the
 /// guest's: `mov eax, 1` — ExceptionContinueSearch — and back.
 ///
@@ -3363,6 +3534,15 @@ fn load_library(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     if let Some(module) = ctx.modules.base_of_name(&file) {
         return Ok(module);
     }
+    // Microsoft system & redistributable DLLs implemented in core take
+    // precedence over bundled redistributable copies inside a title's install
+    // tree (e.g. `dsetup.dll`, ADR-0002, #447).
+    if !name.contains(['\\', '/']) && super::supplies(&file) {
+        return Ok(ctx.state.give(Object::Module {
+            name: file,
+            base: 0,
+        }));
+    }
     let loaded = if name.contains(['\\', '/']) {
         let probe = if has_ext {
             name.clone()
@@ -3545,7 +3725,10 @@ fn find_first_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
             caller: 0,
         });
     }
-    let matches = ctx.tree.matching(&dir, &glob);
+    let mut matches = ctx.tree.matching(&dir, &glob);
+    if matches.is_empty() && !glob.contains(['*', '?']) && ctx.tree.has_directory(&full) {
+        matches.push((glob, FIND_DIRECTORY_SENTINEL));
+    }
     ctx.log
         .line(&format!("find first {pattern}: {} match", matches.len()));
     let Some(first) = matches.first().cloned() else {
@@ -3555,6 +3738,10 @@ fn find_first_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     write_find_data(ctx, args[1], &first)?;
     Ok(ctx.state.give(Object::Find { matches, at: 1 }))
 }
+
+/// Size sentinel inside `Object::Find::matches` marking a directory entry so
+/// `write_find_data` emits `FILE_ATTRIBUTE_DIRECTORY` (`0x10`) (#447).
+const FIND_DIRECTORY_SENTINEL: u32 = u32::MAX;
 
 fn find_next_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let found = match ctx.state.object_mut(args[0]) {
@@ -3577,9 +3764,13 @@ fn find_next_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 /// `WIN32_FIND_DATAA`: what one match looks like to the guest.
 fn write_find_data(ctx: &mut Ctx<'_>, at: u32, found: &(String, u32)) -> Result<(), Stop> {
     ctx.mem.write(at, &[0u8; 0x140]).map_err(Stop::Fault)?;
-    // FILE_ATTRIBUTE_READONLY: everything the pressing holds is.
-    ctx.mem.write_u32(at, 1).map_err(Stop::Fault)?;
-    ctx.mem.write_u32(at + 0x20, found.1).map_err(Stop::Fault)?;
+    let (attrs, size) = if found.1 == FIND_DIRECTORY_SENTINEL {
+        (0x10, 0) // FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        (1, found.1) // FILE_ATTRIBUTE_READONLY: everything the pressing holds is.
+    };
+    ctx.mem.write_u32(at, attrs).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(at + 0x20, size).map_err(Stop::Fault)?;
     let mut name = found.0.clone().into_bytes();
     name.truncate(259);
     name.push(0);
@@ -3757,6 +3948,193 @@ fn get_profile_string(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
         .map_err(Stop::Fault)
 }
 
+/// Look up `[section]` / `key=value` case-insensitively inside an INI file's
+/// bytes (#447).
+fn lookup_ini_value(bytes: &[u8], section: &str, key: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut in_section = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                in_section = rest[..end].trim().eq_ignore_ascii_case(section);
+            }
+            continue;
+        }
+        if in_section {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let trimmed = v.trim();
+                    let unquoted = trimmed
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(trimmed);
+                    return Some(unquoted.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_ini_entry(
+    ctx: &mut Ctx<'_>,
+    file_ptr: u32,
+    section: &str,
+    key: &str,
+) -> Result<Option<String>, Stop> {
+    if file_ptr == 0 {
+        return Ok(None);
+    }
+    let file = ctx.string(file_ptr).map_err(Stop::Fault)?;
+    if file.is_empty() || ctx.refuse_on_empty_floppy(&file)? {
+        return Ok(None);
+    }
+    let abs = ctx.absolute(&file);
+    let bytes = ctx
+        .tree
+        .read(&abs)
+        .or_else(|| ctx.open_guest_file_or_install(&file).map(|(_, b)| b));
+    Ok(bytes.and_then(|b| lookup_ini_value(&b, section, key)))
+}
+
+fn get_private_profile_string(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // GetPrivateProfileStringA(lpAppName, lpKeyName, lpDefault, lpReturnedString, nSize, lpFileName).
+    let (section_ptr, key_ptr, default_ptr, out, room, file_ptr) =
+        (args[0], args[1], args[2], args[3], args[4], args[5]);
+    if out == 0 || room == 0 {
+        return Ok(0);
+    }
+    if section_ptr == 0 || key_ptr == 0 {
+        return Err(Stop::NotWritten {
+            what: "KERNEL32.dll!GetPrivateProfileStringA: enumerating INI sections or keys"
+                .to_owned(),
+            caller: 0,
+        });
+    }
+    let section = ctx.string(section_ptr).map_err(Stop::Fault)?;
+    let key = ctx.string(key_ptr).map_err(Stop::Fault)?;
+    let value = match read_ini_entry(ctx, file_ptr, &section, &key)? {
+        Some(found) => found,
+        None => {
+            let default = ctx.string(default_ptr).map_err(Stop::Fault)?;
+            default.trim_end_matches(' ').to_owned()
+        }
+    };
+    ctx.write_string(out, room, &value).map_err(Stop::Fault)
+}
+
+fn get_private_profile_int(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // GetPrivateProfileIntA(lpAppName, lpKeyName, nDefault, lpFileName).
+    let (section_ptr, key_ptr, default, file_ptr) = (args[0], args[1], args[2], args[3]);
+    if section_ptr == 0 || key_ptr == 0 {
+        return Ok(default);
+    }
+    let section = ctx.string(section_ptr).map_err(Stop::Fault)?;
+    let key = ctx.string(key_ptr).map_err(Stop::Fault)?;
+    let Some(raw) = read_ini_entry(ctx, file_ptr, &section, &key)? else {
+        return Ok(default);
+    };
+    let s = raw.trim_start();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let digits: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
+        return Ok(u32::from_str_radix(&digits, 16).unwrap_or(0));
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    let mag = digits.parse::<u32>().unwrap_or(0);
+    Ok(if neg { mag.wrapping_neg() } else { mag })
+}
+
+fn copy_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // CopyFileA(lpExistingFileName, lpNewFileName, bFailIfExists).
+    let from = ctx.string(args[0]).map_err(Stop::Fault)?;
+    let to = ctx.string(args[1]).map_err(Stop::Fault)?;
+    let fail_if_exists = args[2] != 0;
+    let (from_abs, to_abs) = (ctx.absolute(&from), ctx.absolute(&to));
+    if ctx.refuse_on_empty_floppy(&from_abs)? || ctx.refuse_on_empty_floppy(&to_abs)? {
+        return Ok(0);
+    }
+    let Some(bytes) = ctx.tree.read(&from_abs) else {
+        ctx.state.last_error = ERROR_FILE_NOT_FOUND;
+        return Ok(0);
+    };
+    if fail_if_exists && ctx.tree.holds(&to_abs) {
+        ctx.state.last_error = 80; // ERROR_FILE_EXISTS
+        return Ok(0);
+    }
+    match ctx.tree.write(&to_abs, &bytes) {
+        Ok(at) => {
+            ctx.log.line(&format!(
+                "file copied {from_abs} -> {to_abs}, {} bytes, to {}",
+                bytes.len(),
+                at.display()
+            ));
+            Ok(1)
+        }
+        Err(e) => {
+            ctx.log
+                .line(&format!("file copy refused {from_abs} -> {to_abs}: {e}"));
+            ctx.state.saves_refused += 1;
+            ctx.state.last_error = 5; // ERROR_ACCESS_DENIED
+            Ok(0)
+        }
+    }
+}
+
+fn format_message_a(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // FormatMessageA(dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer, nSize, Arguments).
+    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0100;
+    const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0400;
+    let (flags, source, msg_id, buf, size) = (args[0], args[1], args[2], args[4], args[5]);
+    if buf == 0 {
+        ctx.state.last_error = 87;
+        return Ok(0);
+    }
+    let text = if flags & FORMAT_MESSAGE_FROM_STRING != 0 && source != 0 {
+        ctx.string(source).map_err(Stop::Fault)?
+    } else {
+        format!("Win32 error {msg_id}\r\n")
+    };
+    if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
+        let len = text.len().max(size as usize);
+        let alloc_bytes = u32::try_from(len + 1).unwrap_or(1);
+        let ptr = ctx.state.heap.alloc(alloc_bytes);
+        if ptr == 0 {
+            ctx.state.last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+            return Ok(0);
+        }
+        let mut raw = text.as_bytes().to_vec();
+        raw.push(0);
+        ctx.mem.write(ptr, &raw).map_err(Stop::Fault)?;
+        ctx.mem.write_u32(buf, ptr).map_err(Stop::Fault)?;
+        Ok(u32::try_from(text.len()).unwrap_or(0))
+    } else if size == 0 {
+        ctx.state.last_error = 122; // ERROR_INSUFFICIENT_BUFFER
+        Ok(0)
+    } else {
+        ctx.write_string(buf, size, &text).map_err(Stop::Fault)
+    }
+}
+
+fn is_processor_feature_present(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    // Report no optional processor features (no FDIV erratum, no MMX/SSE),
+    // matching `cpuid` leaf 1 (#447).
+    Ok(0)
+}
+
 /// A second thread, which the machine runs cooperatively (ADR-0005).
 ///
 /// One host thread runs them all, switching at a declared quantum of retired
@@ -3804,9 +4182,9 @@ pub(super) fn spawn(
         }
         return Ok(None);
     }
+    let id = ctx.state.next_thread_id + 1;
     let top = stack + bytes;
-    crate::machine::write_tib(ctx.mem, block, top, stack, ctx.state.next_thread_id)
-        .map_err(Stop::Fault)?;
+    crate::machine::write_tib(ctx.mem, block, top, stack, id).map_err(Stop::Fault)?;
 
     // Its first frame: the argument it was made with, and a return address
     // that ends the thread rather than returning into nothing.
@@ -3822,7 +4200,6 @@ pub(super) fn spawn(
     cpu.r[crate::cpu::ESP] = esp;
     cpu.seg_base[crate::cpu::FS] = block;
 
-    let id = ctx.state.next_thread_id + 1;
     ctx.state.next_thread_id = id;
     let handle = ctx.state.give(Object::Named {
         kind: "thread",
@@ -3835,13 +4212,14 @@ pub(super) fn spawn(
         cpu,
         handle,
         id,
-        suspended,
+        suspend_count: u32::from(suspended),
         ended: false,
         code: 0,
         tls: Vec::new(),
         wake_at: 0,
         gives_up_at: 0,
         waiting_on: Vec::new(),
+        pulsed_wake: None,
         time_critical: false,
     });
     ctx.log.line(&format!(
@@ -3875,9 +4253,8 @@ fn resume_thread(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let Some(idx) = find_thread(ctx, args[0]) else {
         return Ok(0xffff_ffff);
     };
-    // What the count was before this call, which is one when it was suspended.
-    let was = u32::from(ctx.state.threads[idx].suspended);
-    ctx.state.threads[idx].suspended = false;
+    let was = ctx.state.threads[idx].suspend_count;
+    ctx.state.threads[idx].suspend_count = was.saturating_sub(1);
     Ok(was)
 }
 
@@ -3885,8 +4262,8 @@ fn suspend_thread(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let Some(idx) = find_thread(ctx, args[0]) else {
         return Ok(0xffff_ffff);
     };
-    let was = u32::from(ctx.state.threads[idx].suspended);
-    ctx.state.threads[idx].suspended = true;
+    let was = ctx.state.threads[idx].suspend_count;
+    ctx.state.threads[idx].suspend_count = was.saturating_add(1);
     if idx == ctx.state.thread {
         ctx.state.yielded = true;
     }
@@ -4129,13 +4506,14 @@ mod tests {
                 cpu: Cpu::default(),
                 handle: 0,
                 id: crate::machine::THREAD_ID + 1,
-                suspended: false,
+                suspend_count: 0,
                 ended: false,
                 code: 0,
                 tls: Vec::new(),
                 wake_at: 0,
                 gives_up_at: 0,
                 waiting_on: Vec::new(),
+                pulsed_wake: None,
                 time_critical: false,
             });
 
@@ -4311,7 +4689,9 @@ mod tests {
             assert_ne!(h, 0);
             assert_eq!(super::suspend_thread(ctx, &[h]).unwrap(), 0);
             assert_eq!(super::suspend_thread(ctx, &[h]).unwrap(), 1);
+            assert_eq!(super::resume_thread(ctx, &[h]).unwrap(), 2);
             assert_eq!(super::resume_thread(ctx, &[h]).unwrap(), 1);
+            assert_eq!(super::resume_thread(ctx, &[h]).unwrap(), 0);
             assert_eq!(super::terminate_thread(ctx, &[h, 42]).unwrap(), 1);
             let code_out = ctx.state.heap.alloc(4);
             assert_eq!(super::get_exit_code_thread(ctx, &[h, code_out]).unwrap(), 1);
@@ -4371,6 +4751,175 @@ mod tests {
             assert!(ctx.state.object(ctx.mem.read_u32(out_h).unwrap()).is_some());
 
             assert_eq!(super::heap_validate(ctx, &[0x110, 0, 0]).unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn stunt_rally_kernel32_boot_and_threading_shims_match_win32() {
+        use crate::guest::GuestMem;
+        use crate::snap::{Reader, Snap, Visitor, Writer};
+        use crate::win32::tests::with_test_ctx;
+        use crate::win32::{GuestThread, Object};
+
+        with_test_ctx(crate::machine::ARENA_BYTES, |ctx| {
+            // SystemTimeToFileTime is the exact inverse of FileTimeToSystemTime.
+            let st_in = ctx.state.heap.alloc(16);
+            let ft = ctx.state.heap.alloc(8);
+            let st_out = ctx.state.heap.alloc(16);
+            let fields: [u16; 8] = [2000, 10, 5, 6, 13, 12, 30, 500];
+            for (i, v) in fields.iter().enumerate() {
+                ctx.mem
+                    .write(st_in + (i as u32) * 2, &v.to_le_bytes())
+                    .unwrap();
+            }
+            assert_eq!(
+                super::system_time_to_file_time(ctx, &[st_in, ft]).unwrap(),
+                1
+            );
+            assert_eq!(
+                super::file_time_to_system_time(ctx, &[ft, st_out]).unwrap(),
+                1
+            );
+            assert_eq!(
+                ctx.mem.slice(st_out, 16).unwrap(),
+                ctx.mem.slice(st_in, 16).unwrap()
+            );
+
+            // FormatMessageA with FORMAT_MESSAGE_ALLOCATE_BUFFER + LocalFree.
+            let ptr_out = ctx.state.heap.alloc(4);
+            let len = super::format_message_a(ctx, &[0x0100, 0, 42, 0, ptr_out, 0, 0]).unwrap();
+            assert!(len > 0);
+            let allocated = ctx.mem.read_u32(ptr_out).unwrap();
+            assert_ne!(allocated, 0);
+            assert!(ctx.string(allocated).unwrap().contains("42"));
+            assert_eq!(super::global_free(ctx, &[allocated]).unwrap(), 0);
+
+            // GetPrivateProfileStringA / GetPrivateProfileIntA read INI and fall back to default.
+            ctx.tree.declare(
+                "C:\\STUB\\test.ini",
+                b"[Audio]\r\nRate=22050\r\nDriver=\"DirectSound\"\r\n".to_vec(),
+            );
+            let sec = ctx.intern("AUDIO").unwrap();
+            let k_rate = ctx.intern("rate").unwrap();
+            let k_drv = ctx.intern("driver").unwrap();
+            let k_missing = ctx.intern("missing").unwrap();
+            let def = ctx.intern("fallback").unwrap();
+            let ini = ctx.intern("C:\\STUB\\test.ini").unwrap();
+            let out = ctx.state.heap.alloc(64);
+            assert_eq!(
+                super::get_private_profile_int(ctx, &[sec, k_rate, 99, ini]).unwrap(),
+                22050
+            );
+            assert_eq!(
+                super::get_private_profile_int(ctx, &[sec, k_missing, 99, ini]).unwrap(),
+                99
+            );
+            let n =
+                super::get_private_profile_string(ctx, &[sec, k_drv, def, out, 64, ini]).unwrap();
+            assert_eq!(n, 11);
+            assert_eq!(ctx.string(out).unwrap(), "DirectSound");
+            let n2 = super::get_private_profile_string(ctx, &[sec, k_missing, def, out, 64, ini])
+                .unwrap();
+            assert_eq!(n2, 8);
+            assert_eq!(ctx.string(out).unwrap(), "fallback");
+
+            assert_eq!(super::is_processor_feature_present(ctx, &[3]).unwrap(), 0);
+
+            // Named CreateEventA / CreateMutexA deduplication + ERROR_ALREADY_EXISTS (183).
+            let ev_name = ctx.intern("Test_Shared_Event").unwrap();
+            let ev1 = super::create_event(ctx, &[0, 0, 0, ev_name]).unwrap();
+            assert_eq!(ctx.state.last_error, 0);
+            let ev2 = super::create_event(ctx, &[0, 0, 0, ev_name]).unwrap();
+            assert_eq!(ev1, ev2);
+            assert_eq!(ctx.state.last_error, super::ERROR_ALREADY_EXISTS);
+            // Cross-kind collision fails with ERROR_INVALID_HANDLE (6).
+            assert_eq!(super::create_mutex(ctx, &[0, 0, ev_name]).unwrap(), 0);
+            assert_eq!(ctx.state.last_error, 6);
+
+            let mtx_name = ctx.intern("Mutex_StuntRally_Mutex").unwrap();
+            let m1 = super::create_mutex(ctx, &[0, 1, mtx_name]).unwrap();
+            assert_eq!(ctx.state.last_error, 0);
+            let m2 = super::create_mutex(ctx, &[0, 1, mtx_name]).unwrap();
+            assert_eq!(m1, m2);
+            assert_eq!(ctx.state.last_error, super::ERROR_ALREADY_EXISTS);
+
+            // spawn() writes matching thread ID into TIB fs:[0x24] (no off-by-one).
+            let tid_out = ctx.state.heap.alloc(4);
+            let th = super::create_thread(ctx, &[0, 0x4000, 0x0040_1000, 0, 4, tid_out]).unwrap();
+            assert_ne!(th, 0);
+            let tid = ctx.mem.read_u32(tid_out).unwrap();
+            let worker = ctx.state.threads.last().unwrap();
+            assert_eq!(worker.id, tid);
+            assert_eq!(worker.suspend_count, 1);
+            let tib_base = worker.cpu.seg_base[crate::cpu::FS];
+            assert_eq!(ctx.mem.read_u32(tib_base + 0x24).unwrap(), tid);
+
+            // PulseEvent grants pulsed_wake to parked waiter while leaving event unsignalled,
+            // and LLSNAP v2 preserves both suspend_count and pulsed_wake.
+            let worker_idx = ctx.state.threads.len() - 1;
+            ctx.state.threads[worker_idx].suspend_count = 0;
+            ctx.state.threads[worker_idx].waiting_on = vec![ev1];
+            ctx.state.threads[worker_idx].wake_at = u64::MAX;
+            assert_eq!(super::pulse_event(ctx, &[ev1]).unwrap(), 1);
+            assert_eq!(ctx.state.threads[worker_idx].pulsed_wake, Some(ev1));
+            assert_eq!(ctx.state.threads[worker_idx].wake_at, 0);
+            assert!(matches!(
+                ctx.state.object(ev1),
+                Some(Object::Named {
+                    signalled: false,
+                    ..
+                })
+            ));
+
+            let mut w = Writer::new();
+            ctx.state.threads[worker_idx].suspend_count = 2;
+            ctx.state.threads[worker_idx].snap(&mut w);
+            let mut restored = GuestThread {
+                cpu: crate::cpu::Cpu::default(),
+                handle: 0,
+                id: 0,
+                suspend_count: 0,
+                ended: false,
+                code: 0,
+                tls: Vec::new(),
+                wake_at: 0,
+                gives_up_at: 0,
+                waiting_on: Vec::new(),
+                pulsed_wake: None,
+                time_critical: false,
+            };
+            let mut r = Reader::new(&w.out);
+            restored.snap(&mut r);
+            assert!(!r.failed());
+            assert_eq!(restored.suspend_count, 2);
+            assert_eq!(restored.pulsed_wake, Some(ev1));
+
+            // Worker consumes pulsed_wake once on WaitForSingleObject retry.
+            ctx.state.threads[worker_idx].suspend_count = 0;
+            ctx.state.thread = worker_idx;
+            assert_eq!(
+                super::wait_for_single_object(ctx, &[ev1, u32::MAX]).unwrap(),
+                0
+            );
+            assert_eq!(ctx.state.threads[worker_idx].pulsed_wake, None);
+            // Subsequent poll on same unsignalled event returns WAIT_TIMEOUT.
+            assert_eq!(
+                super::wait_for_single_object(ctx, &[ev1, 0]).unwrap(),
+                super::WAIT_TIMEOUT
+            );
+
+            // Post-exit live < 2 parity: once worker exits, INFINITE wait returns 0 instead
+            // of spinning forever, while timeout == 0 still returns WAIT_TIMEOUT.
+            ctx.state.thread = 0;
+            ctx.state.threads[worker_idx].ended = true;
+            assert_eq!(
+                super::wait_for_single_object(ctx, &[ev1, 0]).unwrap(),
+                super::WAIT_TIMEOUT
+            );
+            assert_eq!(
+                super::wait_for_single_object(ctx, &[ev1, u32::MAX]).unwrap(),
+                0
+            );
         });
     }
 }

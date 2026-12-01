@@ -12,6 +12,7 @@ use crate::guest::GuestMem;
 pub const SHIMS: &[Shim] = &[
     stdcall("ole32", "CoInitialize", 1, initialize),
     stdcall("ole32", "CoUninitialize", 0, uninitialize),
+    stdcall("ole32", "CoFreeUnusedLibraries", 0, free_unused_libraries),
     stdcall("ole32", "CoTaskMemFree", 1, task_mem_free),
     stdcall("ole32", "CoCreateInstance", 5, create_instance),
 ];
@@ -26,6 +27,10 @@ fn initialize(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
 fn uninitialize(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
     // Nothing was kept when the library came up, so there is nothing to put
     // down. The objects a title still holds are its own to release.
+    Ok(0)
+}
+
+fn free_unused_libraries(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
     Ok(0)
 }
 

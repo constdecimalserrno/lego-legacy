@@ -1025,8 +1025,12 @@ fn blit(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     const DDBLT_KEYSRC: u32 = 0x0000_8000;
     const DDBLT_ROP: u32 = 0x0002_0000;
     const DDBLT_WAIT: u32 = 0x0100_0000;
+    const DDBLT_DONOTWAIT: u32 = 0x0800_0000;
     let flags = args[3];
-    if flags & !(DDBLT_ASYNC | DDBLT_COLORFILL | DDBLT_KEYSRC | DDBLT_ROP | DDBLT_WAIT) != 0 {
+    if flags
+        & !(DDBLT_ASYNC | DDBLT_COLORFILL | DDBLT_KEYSRC | DDBLT_ROP | DDBLT_WAIT | DDBLT_DONOTWAIT)
+        != 0
+    {
         return Err(Stop::NotWritten {
             what: format!("IDirectDrawSurface::Blt: flags {flags:#x}"),
             caller: 0,

@@ -594,7 +594,7 @@ fn inspect_cpu(machine: &Machine) -> String {
             "{{\"index\":{idx},\"id\":{},\"handle\":{},\"active\":{active},\"suspended\":{},\"ended\":{},\"time_critical\":{},\"eip\":\"{:#010x}\",\"esp\":\"{:#010x}\",\"wake_at\":{},\"waiting_on\":[",
             t.id,
             t.handle,
-            t.suspended,
+            t.suspend_count > 0,
             t.ended,
             t.time_critical,
             t_cpu.eip,

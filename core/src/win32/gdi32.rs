@@ -20,6 +20,7 @@ pub const SHIMS: &[Shim] = &[
     stdcall("GDI32", "CreateRectRgnIndirect", 1, region_indirect),
     stdcall("GDI32", "CreateSolidBrush", 1, create_solid_brush),
     stdcall("GDI32", "CreatePen", 3, create_pen),
+    stdcall("GDI32", "CreateFontA", 14, create_font),
     stdcall("GDI32", "CreateFontIndirectA", 1, create_font_indirect),
     stdcall("GDI32", "AddFontResourceA", 1, add_font_resource),
     stdcall("GDI32", "RemoveFontResourceA", 1, remove_font_resource),
@@ -331,6 +332,35 @@ fn create_pen(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     Ok(h)
 }
 
+fn alloc_font(ctx: &mut Ctx<'_>, height: i32, weight: i32, face: String) -> u32 {
+    let h = ctx.state.gdi.alloc_handle();
+    ctx.log
+        .line(&format!("gdi font {h:#x}: {face:?} h={height} w={weight}"));
+    ctx.state.gdi.objects.insert(
+        h,
+        GdiObject::Font {
+            height,
+            weight,
+            face,
+        },
+    );
+    h
+}
+
+fn create_font(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    // CreateFontA(cHeight, cWidth, cEscapement, cOrientation, cWeight, bItalic,
+    // bUnderline, bStrikeOut, iCharSet, iOutPrecision, iClipPrecision,
+    // iQuality, iPitchAndFamily, pszFaceName).
+    let height = args[0] as i32;
+    let weight = args[4] as i32;
+    let face = if args[13] == 0 {
+        String::new()
+    } else {
+        ctx.string(args[13]).map_err(Stop::Fault)?
+    };
+    Ok(alloc_font(ctx, height, weight, face))
+}
+
 fn create_font_indirect(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // CreateFontIndirectA(const LOGFONTA *lplf):
     // +0 lfHeight (i32), +16 lfWeight (i32), +28 lfFaceName (32 bytes).
@@ -343,18 +373,7 @@ fn create_font_indirect(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let face_raw = ctx.mem.slice(at + 28, 32).map_err(Stop::Fault)?;
     let nul = face_raw.iter().position(|&b| b == 0).unwrap_or(32);
     let face = String::from_utf8_lossy(&face_raw[..nul]).into_owned();
-    let h = ctx.state.gdi.alloc_handle();
-    ctx.log
-        .line(&format!("gdi font {h:#x}: {face:?} h={height} w={weight}"));
-    ctx.state.gdi.objects.insert(
-        h,
-        GdiObject::Font {
-            height,
-            weight,
-            face,
-        },
-    );
-    Ok(h)
+    Ok(alloc_font(ctx, height, weight, face))
 }
 
 fn add_font_resource(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
@@ -1242,6 +1261,18 @@ mod tests {
                 64 * 32
             );
             assert_eq!(super::get_object_a(ctx, &[hpen, 16, 0]).unwrap(), 0);
+
+            let face = ctx.intern("Balloon XBd BT").unwrap();
+            let font =
+                super::create_font(ctx, &[38, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face]).unwrap();
+            assert_eq!(
+                ctx.state.gdi.objects.get(&font),
+                Some(&super::GdiObject::Font {
+                    height: 38,
+                    weight: 400,
+                    face: "Balloon XBd BT".to_owned(),
+                })
+            );
         });
     }
 }

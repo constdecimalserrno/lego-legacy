@@ -155,6 +155,7 @@ fn a_window_style_and_instance_are_the_ones_it_was_made_with() {
     const GWL_STYLE: u32 = -16i32 as u32;
     const GWL_HINSTANCE: u32 = -6i32 as u32;
     const GWL_USERDATA: u32 = -21i32 as u32;
+    const GWL_ID: u32 = -12i32 as u32;
     const WS_CAPTION_SYSMENU: u32 = 0x00c8_0000;
     let mut m = machine();
 
@@ -190,8 +191,25 @@ fn a_window_style_and_instance_are_the_ones_it_was_made_with() {
         call(&mut m, "USER32", "GetWindowLongA", &[WINDOW, GWL_HINSTANCE]),
         Ok(0x0040_0000)
     );
-    // Any other word is not answered.
-    assert!(call(&mut m, "USER32", "GetWindowLongA", &[WINDOW, GWL_USERDATA]).is_err());
+    assert_eq!(
+        call(&mut m, "USER32", "GetWindowLongA", &[WINDOW, GWL_USERDATA]),
+        Ok(0)
+    );
+    assert_eq!(
+        call(
+            &mut m,
+            "USER32",
+            "SetWindowLongA",
+            &[WINDOW, GWL_USERDATA, 0x1234_5678]
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        call(&mut m, "USER32", "GetWindowLongA", &[WINDOW, GWL_USERDATA]),
+        Ok(0x1234_5678)
+    );
+    // Any other negative index is not answered.
+    assert!(call(&mut m, "USER32", "GetWindowLongA", &[WINDOW, GWL_ID]).is_err());
 }
 
 /// A pointer confined nowhere is confined to the whole declared screen, in

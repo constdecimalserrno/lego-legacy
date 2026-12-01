@@ -10,9 +10,12 @@ use std::collections::VecDeque;
 pub const SHIMS: &[Shim] = &[
     stdcall("WINMM", "timeGetTime", 0, time_get_time),
     stdcall("WINMM", "timeGetSystemTime", 2, time_get_system_time),
+    stdcall("WINMM", "timeGetDevCaps", 2, time_get_dev_caps),
     stdcall("WINMM", "timeSetEvent", 5, time_set_event),
     stdcall("WINMM", "timeKillEvent", 1, time_kill_event),
     stdcall("WINMM", "mixerGetNumDevs", 0, mixer_devices),
+    stdcall("WINMM", "waveOutGetNumDevs", 0, wave_out_num_devs),
+    stdcall("WINMM", "waveOutGetDevCapsA", 3, wave_out_dev_caps),
     stdcall("WINMM", "mmioOpenA", 3, mmio_open),
     stdcall("WINMM", "mmioDescend", 4, mmio_descend),
     stdcall("WINMM", "mmioAscend", 3, mmio_ascend),
@@ -1233,6 +1236,50 @@ fn time_get_time(ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
     Ok((ctx.declared_millis() & 0xffff_ffff) as u32)
 }
 
+/// `MMRESULT timeGetDevCaps(LPTIMECAPS ptc, UINT cbtc)`: report the declared
+/// multimedia timer resolution range (`1..=1_000_000` ms, #447).
+fn time_get_dev_caps(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    const TIMERR_STRUCT: u32 = 97;
+    let (ptc, cbtc) = (args[0], args[1]);
+    if ptc == 0 || cbtc < 8 {
+        return Ok(TIMERR_STRUCT);
+    }
+    ctx.mem.write_u32(ptc, 1).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(ptc + 4, 1_000_000).map_err(Stop::Fault)?;
+    Ok(0)
+}
+
+/// `UINT waveOutGetNumDevs()`: the declared machine exposes one PCM output
+/// device (#447).
+fn wave_out_num_devs(_ctx: &mut Ctx<'_>, _args: &[u32]) -> Result<u32, Stop> {
+    Ok(1)
+}
+
+/// `MMRESULT waveOutGetDevCapsA(UINT uDeviceID, LPWAVEOUTCAPSA pwoc, UINT cbwoc)`:
+/// report the declared machine's stereo 16-bit PCM output capabilities (#447).
+fn wave_out_dev_caps(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
+    const MMSYSERR_BADDEVICEID: u32 = 2;
+    const MMSYSERR_INVALPARAM: u32 = 11;
+    const WAVEOUTCAPSA_SIZE: u32 = 52;
+    let (dev_id, out, size) = (args[0], args[1], args[2]);
+    if dev_id != 0 && dev_id != u32::MAX {
+        return Ok(MMSYSERR_BADDEVICEID);
+    }
+    if out == 0 || size == 0 {
+        return Ok(MMSYSERR_INVALPARAM);
+    }
+    let mut raw = [0u8; WAVEOUTCAPSA_SIZE as usize];
+    raw[4..8].copy_from_slice(&0x0100u32.to_le_bytes()); // vDriverVersion
+    let name = b"LEGO Legacy PCM";
+    raw[8..8 + name.len()].copy_from_slice(name);
+    raw[40..44].copy_from_slice(&0x0000_0fffu32.to_le_bytes()); // dwFormats: 11/22/44 kHz 8/16-bit mono/stereo
+    raw[44..46].copy_from_slice(&2u16.to_le_bytes()); // wChannels: stereo
+    raw[48..52].copy_from_slice(&0x0004u32.to_le_bytes()); // dwSupport: WAVECAPS_VOLUME
+    let copy = (size as usize).min(raw.len());
+    ctx.mem.write(out, &raw[..copy]).map_err(Stop::Fault)?;
+    Ok(0)
+}
+
 /// timeGetSystemTime(time, size): the same milliseconds as `timeGetTime`,
 /// handed back in an `MMTIME` as Microsoft documents it: its `wType`, then
 /// `ms`, with `wType` saying `TIME_MS`, and `TIMERR_NOERROR`. LEGO Chess
@@ -1893,6 +1940,17 @@ mod tests {
                 super::midi_out_close(ctx, &[hmo]).unwrap(),
                 super::MMSYSERR_INVALHANDLE
             );
+
+            // timeGetDevCaps + waveOutGetNumDevs + waveOutGetDevCapsA.
+            let tc = ctx.state.heap.alloc(8);
+            assert_eq!(super::time_get_dev_caps(ctx, &[tc, 8]).unwrap(), 0);
+            assert_eq!(ctx.mem.read_u32(tc).unwrap(), 1);
+            assert_eq!(ctx.mem.read_u32(tc + 4).unwrap(), 1_000_000);
+            assert_eq!(super::wave_out_num_devs(ctx, &[]).unwrap(), 1);
+            let woc = ctx.state.heap.alloc(52);
+            assert_eq!(super::wave_out_dev_caps(ctx, &[0, woc, 52]).unwrap(), 0);
+            assert_eq!(ctx.mem.read_u32(woc + 40).unwrap(), 0x0000_0fff);
+            assert_eq!(super::wave_out_dev_caps(ctx, &[1, woc, 52]).unwrap(), 2);
         });
     }
 }
