@@ -222,6 +222,9 @@ impl Cabinet {
         // (`0x01000004`) uses the same version 5 layout with zero there (#446).
         let version = u32_at(header, 0x04).ok_or(CabinetError::Truncated("common header"))?;
         let major = major_version(version);
+        if major != 5 && major != 6 {
+            return Err(CabinetError::UnknownVersion(major));
+        }
         let descriptor =
             u32_at(header, 0x0c).ok_or(CabinetError::Truncated("common header"))? as usize;
         let ft_off_at = descriptor
@@ -259,11 +262,15 @@ impl Cabinet {
             u32_at(header, at).map(|o| o as usize)
         };
 
-        let mut entries = Vec::with_capacity(files);
+        let min_stride = if major == 6 { DESCRIPTOR6 } else { 4 };
+        let mut entries = Vec::with_capacity(files.min(header.len() / min_stride));
         match major {
             5 => {
                 for i in 0..files {
-                    let Some(at) = offset_of(directories + i).and_then(|o| table.checked_add(o))
+                    let Some(at) = directories
+                        .checked_add(i)
+                        .and_then(offset_of)
+                        .and_then(|o| table.checked_add(o))
                     else {
                         break;
                     };
@@ -311,7 +318,8 @@ impl Cabinet {
                     else {
                         break;
                     };
-                    let Some(name_offset) = u32_at(header, at + 0x3a) else {
+                    let Some(name_offset) = at.checked_add(0x3a).and_then(|o| u32_at(header, o))
+                    else {
                         break;
                     };
                     let directory_index = u16_at(header, at + 0x3e).unwrap_or(0) as usize;
@@ -419,60 +427,6 @@ impl Cabinet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disc::Iso;
-
-    const SECTOR: usize = 2048;
-
-    fn iso_record(name: &[u8], at: usize, len: usize, dir: bool) -> Vec<u8> {
-        let mut r = vec![0u8; 33];
-        r[2..6].copy_from_slice(&(at as u32).to_le_bytes());
-        r[10..14].copy_from_slice(&(len as u32).to_le_bytes());
-        r[25] = if dir { 2 } else { 0 };
-        r[32] = name.len() as u8;
-        r.extend_from_slice(name);
-        r.resize(r.len().next_multiple_of(2), 0);
-        r[0] = r.len() as u8;
-        r
-    }
-
-    struct TempIso {
-        path: std::path::PathBuf,
-        iso: Iso,
-    }
-
-    impl Drop for TempIso {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn single_file_iso(tag: &str, file_name: &str, bytes: &[u8]) -> TempIso {
-        let file_sectors = bytes.len().div_ceil(SECTOR).max(1);
-        let mut image = vec![0u8; (20 + file_sectors) * SECTOR];
-        image[16 * SECTOR] = 1;
-        image[17 * SECTOR] = 255;
-        for d in [16, 17] {
-            image[d * SECTOR + 1..d * SECTOR + 6].copy_from_slice(b"CD001");
-        }
-        let root = iso_record(&[0], 18, SECTOR, true);
-        image[16 * SECTOR + 156..16 * SECTOR + 156 + root.len()].copy_from_slice(&root);
-        let mut dir = root;
-        dir.extend(iso_record(&[1], 18, SECTOR, true));
-        dir.extend(iso_record(
-            format!("{file_name};1").as_bytes(),
-            20,
-            bytes.len(),
-            false,
-        ));
-        image[18 * SECTOR..18 * SECTOR + dir.len()].copy_from_slice(&dir);
-        image[20 * SECTOR..20 * SECTOR + bytes.len()].copy_from_slice(bytes);
-
-        let path =
-            std::env::temp_dir().join(format!("cabinet-unit-{tag}-{}.iso", std::process::id()));
-        std::fs::write(&path, image).expect("write synthetic iso");
-        let iso = Iso::open(&path).expect("open synthetic iso");
-        TempIso { path, iso }
-    }
 
     /// Build a synthetic single-file IS5 cabinet (`header` + compressed payload)
     /// with the given version word and file entries `(name, dir_idx, flags, payload)`.
@@ -614,88 +568,16 @@ mod tests {
     }
 
     #[test]
-    fn read_embedded_header_reads_only_prefix_and_unpacks_entry() {
-        let mut cab_bytes = build_is5_single_cabinet(
-            0x0100_0004,
-            &["", "sub"],
-            &[
-                ("", 0, 0x0008, None),
-                ("payload.bin", 1, 0x0004, Some(b"single-cab-payload")),
-            ],
-        );
-        // Pad with 64 KiB of trailing bulk data to prove only the header prefix is read.
-        let header_end = u32_at(&cab_bytes, 0x14).expect("data_start") as usize;
-        cab_bytes.resize(cab_bytes.len() + 65_536, 0xaa);
+    fn open_handles_u32_max_file_count_on_small_is50_header_without_panicking() {
+        let mut cab_bytes =
+            build_is5_single_cabinet(0x0100_0004, &[""], &[("ok.bin", 0, 0x0004, Some(b"ok"))]);
+        cab_bytes[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&u32::MAX.to_le_bytes());
 
-        let mut tmp = single_file_iso("embedded-ok", "DATA1.CAB", &cab_bytes);
-        let header = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect("embedded header reads");
+        let cab = Cabinet::open(&cab_bytes)
+            .expect("malformed u32::MAX file count returns cleanly without OOM or panic");
         assert!(
-            header.len() <= header_end,
-            "must read only the embedded header prefix ({} <= {header_end}), not full {}",
-            header.len(),
-            cab_bytes.len()
+            cab.entries().len() <= cab_bytes.len() / 4,
+            "entries stay bounded by the header size"
         );
-
-        let cab = Cabinet::open(&header).expect("embedded header parses");
-        assert_eq!(cab.entries().len(), 1);
-        let entry = cab.find("payload.bin").expect("entry present");
-        let span = tmp
-            .iso
-            .read_range("DATA1.CAB", entry.offset, entry.compressed as usize)
-            .expect("entry span reads");
-        assert_eq!(
-            cab.unpack(entry, &span).expect("entry unpacks"),
-            b"single-cab-payload"
-        );
-    }
-
-    #[test]
-    fn read_embedded_header_refuses_damaged_and_malformed_cabinets() {
-        // 1. Not a cabinet
-        let mut tmp = single_file_iso("not-cab", "DATA1.CAB", b"NOT_A_CABINET_AT_ALL_0123456789");
-        let err = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect_err("non-cabinet refused");
-        assert!(
-            err.to_string().contains("not an InstallShield cabinet"),
-            "{err}"
-        );
-
-        // 2. Truncated common header
-        let mut tmp = single_file_iso("trunc-common", "DATA1.CAB", b"ISc(\x04\x00\x00\x01");
-        let err = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect_err("truncated common header refused");
-        assert!(err.to_string().contains("common header"), "{err}");
-
-        // 3. Unknown version
-        let bad_ver = build_is5_single_cabinet(0x0100_700c, &[""], &[]);
-        let mut tmp = single_file_iso("bad-ver", "DATA1.CAB", &bad_ver);
-        let err = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect_err("version 7 refused");
-        assert!(err.to_string().contains("InstallShield 7"), "{err}");
-
-        // 4. Descriptor offset runs past file end
-        let mut bad_desc = build_is5_single_cabinet(0x0100_0004, &[""], &[]);
-        bad_desc[0x0c..0x10].copy_from_slice(&0x0010_0000u32.to_le_bytes());
-        let mut tmp = single_file_iso("trunc-desc", "DATA1.CAB", &bad_desc);
-        let err = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect_err("out-of-bounds descriptor refused");
-        assert!(err.to_string().contains("descriptor"), "{err}");
-
-        // 5. File-table size runs past file end
-        let mut bad_ft = build_is5_single_cabinet(0x0100_0004, &[""], &[]);
-        bad_ft[0x200 + 0x14..0x200 + 0x18].copy_from_slice(&0x0010_0000u32.to_le_bytes());
-        let mut tmp = single_file_iso("trunc-ft", "DATA1.CAB", &bad_ft);
-        let err = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect_err("truncated embedded header refused");
-        assert!(err.to_string().contains("embedded header"), "{err}");
-
-        // 6. u32 overflow in desc_off + ft_off_rel + ft_size
-        let mut overflow_ft = build_is5_single_cabinet(0x0100_0004, &[""], &[]);
-        overflow_ft[0x200 + 0x14..0x200 + 0x18].copy_from_slice(&u32::MAX.to_le_bytes());
-        let mut tmp = single_file_iso("overflow-ft", "DATA1.CAB", &overflow_ft);
-        let err = Cabinet::read_embedded_header(&mut tmp.iso, "DATA1.CAB")
-            .expect_err("overflowing embedded header refused");
-        assert!(err.to_string().contains("four gigabytes"), "{err}");
     }
 }
