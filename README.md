@@ -15,7 +15,7 @@ one seam, and each operating system is one backend. macOS has its backend today;
 | LEGO Chess | In progress ([#142](https://github.com/constdecimalserrno/lego-legacy/issues/142)): a route reaches its throne room, where the King speaks; typing a name waits on [#157](https://github.com/constdecimalserrno/lego-legacy/issues/157) |
 | LEGO Racers | In progress ([#369](https://github.com/constdecimalserrno/lego-legacy/issues/369)): on the roster with its crate (`masterpiece-racers` pressing); first-light bringup is next |
 | LEGOLAND | In progress ([#393](https://github.com/constdecimalserrno/lego-legacy/issues/393)): on the roster with its crate (`masterpiece-legoland` pressing); first-light bringup is next |
-| LEGO Island 2 | In progress ([#427](https://github.com/constdecimalserrno/lego-legacy/issues/427)): on the roster with its crate (`original` pressing); first-light bringup is next |
+| LEGO Island 2 | In progress ([#427](https://github.com/constdecimalserrno/lego-legacy/issues/427)): bringup complete (`original` pressing) — playable 3D hub (`z02LGI`) + Skate Park (`z01BPK`) with `Save00.lgo` cold-reload, MPEG-1+MP2 FMVs, Miles WAV+MP3 audio, custom-DLS DirectMusic, ADR-0009 NEON/SSE2 (`1.93×` hub / `5.07×` full pace), `<= 2 px` cursor alignment, and live `/watch` TAS verified; pending human sign-off for release |
 
 It is not a reimplementation of any game and not a general PC emulator. It runs each title's own
 retail executable: an x86 interpreter for the guest's code, and the Win32 and DirectX calls the
