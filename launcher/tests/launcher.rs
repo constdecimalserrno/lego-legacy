@@ -80,6 +80,7 @@ fn no_args_renders_plain_ascii_banner_and_roster_only_when_piped() {
         "LEGO Racers",
         "LEGOLAND",
         "LEGO Island 2",
+        "LEGO Stunt Rally",
     ] {
         assert!(
             stdout.contains(expected),
@@ -168,6 +169,7 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
             "lego-racers",
             "legoland",
             "lego-island-2",
+            "lego-stunt-rally",
         ],
     );
 
@@ -185,6 +187,18 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
         (
             &["lego-island-2", "--headless"],
             "lego-island-2",
+            "--headless",
+        ),
+        (
+            &["stunt-rally", "--headless"],
+            "lego-stunt-rally",
+            "--headless",
+        ),
+        (&["rally", "--headless"], "lego-stunt-rally", "--headless"),
+        (&["stunt", "--headless"], "lego-stunt-rally", "--headless"),
+        (
+            &["lego-stunt-rally", "--headless"],
+            "lego-stunt-rally",
             "--headless",
         ),
         (&["alpha-team", "--audio"], "lego-alpha-team", "--audio"),
@@ -336,5 +350,29 @@ fn piped_picker_lists_lego_island_2_eighth_and_ready_when_disc_is_present() {
     assert!(
         stdout.contains("BIN=lego-island-2 ARGS=--headless"),
         "expected piped picker choice 8 to launch lego-island-2:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_picker_lists_lego_stunt_rally_ninth_and_ready_when_disc_is_present() {
+    let Some(stdout) = run_piped_picker(
+        "piped-picker-lego-stunt-rally",
+        "lego-stunt-rally",
+        "stunt-rally/stunt-rally/stunt-rally.iso",
+        &["--headless"],
+        "9\n",
+    ) else {
+        return;
+    };
+    assert!(
+        stdout.lines().any(|l| {
+            l.contains("9. LEGO Stunt Rally") && l.contains("[ready]") && l.contains("stunt-rally")
+        }),
+        "expected `9. LEGO Stunt Rally` ready from stunt-rally:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("BIN=lego-stunt-rally ARGS=--headless"),
+        "expected piped picker choice 9 to launch lego-stunt-rally:\n{stdout}"
     );
 }

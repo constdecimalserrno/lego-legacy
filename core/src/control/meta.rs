@@ -585,6 +585,7 @@ mod tests {
             "lego-racers",
             "legoland",
             "lego-island-2",
+            "lego-stunt-rally",
         ];
 
         fn scan_dir(

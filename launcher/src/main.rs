@@ -674,6 +674,11 @@ mod tests {
             ("RACERS", "lego-racers"),
             ("legoland", "legoland"),
             ("LEGOLAND", "legoland"),
+            ("lego-stunt-rally", "lego-stunt-rally"),
+            ("stunt-rally", "lego-stunt-rally"),
+            ("rally", "lego-stunt-rally"),
+            ("stunt", "lego-stunt-rally"),
+            ("STUNT-RALLY", "lego-stunt-rally"),
         ];
         for (query, expected) in cases {
             let entry = resolve_title(query).unwrap_or_else(|e| panic!("`{query}` failed: {e:?}"));

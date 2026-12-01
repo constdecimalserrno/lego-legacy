@@ -331,3 +331,177 @@ fn subdirectory_and_root_cabinets_read_entry_images_and_install_trees() {
         assert_eq!(tree.wall(), None);
     }
 }
+
+/// Build a single-file IS5.0 (`0x0100_0004`, embedded header, no `DATA1.HDR`)
+/// cabinet holding `good.txt` ("hello"), `res\item.dat` ("data"), and two
+/// `FILE_INVALID` (`0x0008`) empty-name directory placeholders (#446).
+fn single_is50_cabinet() -> Vec<u8> {
+    let desc_off: usize = 0x200;
+    let ft_off_rel: usize = 0x40;
+    let table = desc_off + ft_off_rel;
+    let dirs = ["", "res", "empty"];
+    let files: &[(&str, u32, u16, Option<&[u8]>)] = &[
+        ("good.txt", 0, 0x0004, Some(b"hello")),
+        ("", 0, 0x0008, None),
+        ("", 2, 0x0008, None),
+        ("item.dat", 1, 0x0004, Some(b"data")),
+    ];
+    let offsets_len = (dirs.len() + files.len()) * 4;
+    let descs_rel = offsets_len;
+    let strings_rel = descs_rel + files.len() * 0x30;
+
+    let mut strings = Vec::new();
+    let mut dir_offs = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        dir_offs.push(strings_rel + strings.len());
+        strings.extend_from_slice(d.as_bytes());
+        strings.push(0);
+    }
+    let mut file_offs = Vec::with_capacity(files.len());
+    for (name, ..) in files {
+        file_offs.push(strings_rel + strings.len());
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+    }
+
+    let ft_size = strings_rel + strings.len();
+    let data_start = table + ft_size + 16;
+    let mut cab = vec![0u8; data_start];
+    let put_u32 = |buf: &mut [u8], at: usize, v: u32| {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_u16 = |buf: &mut [u8], at: usize, v: u16| {
+        buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    };
+
+    cab[..4].copy_from_slice(b"ISc(");
+    put_u32(&mut cab, 0x04, 0x0100_0004);
+    put_u32(&mut cab, 0x0c, desc_off as u32);
+    put_u32(&mut cab, 0x10, (ft_off_rel + 0x10) as u32);
+    put_u32(&mut cab, 0x14, data_start as u32);
+    put_u32(&mut cab, desc_off + 0x0c, ft_off_rel as u32);
+    put_u32(&mut cab, desc_off + 0x14, ft_size as u32);
+    put_u32(&mut cab, desc_off + 0x1c, dirs.len() as u32);
+    put_u32(&mut cab, desc_off + 0x28, files.len() as u32);
+    for (i, &off) in dir_offs.iter().enumerate() {
+        put_u32(&mut cab, table + i * 4, off as u32);
+    }
+    cab[table + strings_rel..table + strings_rel + strings.len()].copy_from_slice(&strings);
+
+    for (i, &(_, dir_idx, flags, payload)) in files.iter().enumerate() {
+        let entry_rel = descs_rel + i * 0x30;
+        put_u32(&mut cab, table + (dirs.len() + i) * 4, entry_rel as u32);
+        let at = table + entry_rel;
+        put_u32(&mut cab, at, file_offs[i] as u32);
+        put_u32(&mut cab, at + 4, dir_idx);
+        put_u16(&mut cab, at + 8, flags);
+        if let Some(raw) = payload {
+            let offset = cab.len() as u32;
+            let len = raw.len() as u16;
+            let nlen = !len;
+            let mut block = Vec::with_capacity(5 + raw.len());
+            block.push(1);
+            block.extend_from_slice(&len.to_le_bytes());
+            block.extend_from_slice(&nlen.to_le_bytes());
+            block.extend_from_slice(raw);
+            cab.extend_from_slice(&(block.len() as u16).to_le_bytes());
+            cab.extend_from_slice(&block);
+            let compressed = (cab.len() as u32) - offset;
+            put_u32(&mut cab, at + 0x0a, raw.len() as u32);
+            put_u32(&mut cab, at + 0x0e, compressed);
+            put_u32(&mut cab, at + 0x26, offset);
+        }
+    }
+    cab
+}
+
+/// Single-file IS5.0 cabinets (`Kept::SingleCabinet` / `Installed::SingleCabinet`,
+/// no `DATA1.HDR`) read entry images and install trees cleanly without letting
+/// `FILE_INVALID` empty-name placeholders pollute the declared tree (#446).
+#[test]
+fn single_file_is50_cabinets_read_entry_images_and_install_trees() {
+    let cab = single_is50_cabinet();
+    let files: &[(&str, &[u8])] = &[("DATA1.CAB", &cab)];
+    let cases = [
+        ("", false, rip("single-root-cab.iso", files)),
+        (
+            "Sub Dir",
+            true,
+            rip_subdir_joliet("single-subdir-cab.iso", "Sub Dir", files),
+        ),
+    ];
+
+    for (dir, joliet, mut iso) in cases {
+        let title = Title {
+            image: EntryImage {
+                path: "good.txt",
+                kept: Kept::SingleCabinet(dir),
+                ..Title::STUB.image
+            },
+            declared: Declared {
+                joliet,
+                ..Title::STUB.declared
+            },
+            installed: Installed::SingleCabinet(dir),
+            install_dir: ROOT,
+            ..Title::STUB
+        };
+        if joliet {
+            assert!(iso.read_joliet().expect("read joliet"));
+        }
+        assert_eq!(title.image.read(&mut iso).expect("image reads"), b"hello");
+
+        let mut tree = Tree::new();
+        assert_eq!(
+            tree.install(iso, &title).expect("single cabinet installs"),
+            2
+        );
+        assert_eq!(tree.declared_files().len(), 2);
+        assert!(
+            !tree.holds(ROOT),
+            "empty-name placeholder must not register the install root as a file"
+        );
+        assert_eq!(
+            tree.read(&format!("{ROOT}\\good.txt")),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            tree.read(&format!("{ROOT}\\res\\item.dat")),
+            Some(b"data".to_vec())
+        );
+        assert_eq!(
+            tree.read_readonly(&format!("{ROOT}\\res\\item.dat"), joliet),
+            Some(b"data".to_vec())
+        );
+        assert_eq!(tree.wall(), None);
+    }
+
+    // A damaged single-file cabinet fails cleanly at install and image read.
+    let mut bad_iso = rip("single-bad-cab.iso", &[("DATA1.CAB", b"not a cabinet")]);
+    let bad_title = Title {
+        image: EntryImage {
+            path: "good.txt",
+            kept: Kept::SingleCabinet(""),
+            ..Title::STUB.image
+        },
+        installed: Installed::SingleCabinet(""),
+        install_dir: ROOT,
+        ..Title::STUB
+    };
+    let err = bad_title
+        .image
+        .read(&mut bad_iso)
+        .expect_err("damaged single cabinet image read fails");
+    assert!(
+        err.to_string().contains("not an InstallShield cabinet"),
+        "{err}"
+    );
+    let mut tree = Tree::new();
+    let err = tree
+        .install(bad_iso, &bad_title)
+        .expect_err("damaged single cabinet install fails");
+    assert!(
+        err.to_string().contains("not an InstallShield cabinet"),
+        "{err}"
+    );
+}

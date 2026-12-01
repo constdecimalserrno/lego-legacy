@@ -256,6 +256,7 @@ fn tool_schema_json_is_valid_and_contains_all_nine_tools() {
         "lego-racers",
         "legoland",
         "lego-island-2",
+        "lego-stunt-rally",
     ] {
         assert!(
             !launch_desc.contains(hardcoded),

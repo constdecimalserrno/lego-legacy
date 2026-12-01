@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of the launcher's version 
 
 ## 1.2.0 — 2026-10-21
 
+Lists LEGO Stunt Rally as the ninth title via `lego_legacy_catalog::TITLES`, resolving `stunt-rally`, `rally`, `stunt`, and `lego-stunt-rally` to `lego-stunt-rally` when its `stunt-rally` rip is present (#446).
+
 Lists LEGO Island 2 as the eighth title via `lego_legacy_catalog::TITLES`, resolving `island` to `lego-island` and `island-2` / `lego-island-2` to `lego-island-2` when its `original` rip is present (#427).
 
 Reads all supported titles from `lego_legacy_catalog::TITLES` (`&'static Title`) instead of `core::roster::ROSTER` and pins `lego-legacy-core = "=2.0.0"` (#407); CLI behavior and output are unchanged.
