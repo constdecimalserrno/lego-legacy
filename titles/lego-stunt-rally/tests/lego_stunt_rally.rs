@@ -13,9 +13,11 @@
 
 use std::path::PathBuf;
 
+use lego_legacy_core::avi;
 use lego_legacy_core::cabinet::Cabinet;
 use lego_legacy_core::cli::{Cli, Trace};
 use lego_legacy_core::host::headless::Headless;
+use lego_legacy_core::iv50::{Decoder as Iv50Decoder, Picture};
 use lego_legacy_core::machine::Machine;
 use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::route::Route;
@@ -26,7 +28,10 @@ use lego_stunt_rally::LEGO_STUNT_RALLY;
 
 const ROOT: &str = LEGO_STUNT_RALLY.install_dir;
 const FIRST_LIGHT_BUDGET: u64 = 1_500_000_000;
-const FIRST_LIGHT_SNAP_FLIP: u64 = 20;
+const SNAP_INTERVAL: u64 = 57;
+const SNAP_FLIP_LEGOSPIN: u64 = 57;
+const SNAP_FLIP_INTRO: u64 = 513;
+const SNAP_FLIP_MAIN_MENU: u64 = 570;
 
 struct TempDir(PathBuf);
 
@@ -60,10 +65,32 @@ fn first_light_cli(data_root: &std::path::Path) -> Cli {
     Cli {
         route: Some(route_path("first-light.route")),
         data_root: Some(data_root.to_path_buf()),
-        guest_args: Some("/NOINTROVIDEO".to_owned()),
         trace: Trace::Off,
         ..Cli::default()
     }
+}
+
+fn pcm_in_window(host: &Headless, start_flip: u64, end_flip: u64) -> Vec<i16> {
+    host.audio_blocks
+        .iter()
+        .zip(&host.audio_flips)
+        .filter(|(_, &flip)| flip >= start_flip && flip < end_flip)
+        .flat_map(|(block, _)| block.iter().copied())
+        .collect()
+}
+
+fn pcm_rms_and_peak(samples: &[i16]) -> (f64, i32) {
+    if samples.is_empty() {
+        return (0.0, 0);
+    }
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0i32;
+    for &s in samples {
+        let v = i32::from(s);
+        sum_sq += f64::from(v) * f64::from(v);
+        peak = peak.max(v.abs());
+    }
+    ((sum_sq / samples.len() as f64).sqrt(), peak)
 }
 
 /// Keep run directories out of the checkout.
@@ -264,22 +291,144 @@ fn the_declared_tree_unpacks_is50_single_cabinet_and_verifies_key_files() {
 }
 
 #[test]
+fn all_retail_disc_avi_movies_decode_iv50_video_and_pcm_audio() {
+    if !scratch() {
+        return;
+    }
+    let mut iso = disc::open_pressing(
+        LEGO_STUNT_RALLY.image.disc_dir,
+        LEGO_STUNT_RALLY.image.pressing,
+    )
+    .expect("the pressing opens");
+    assert!(iso.read_joliet().expect("read joliet"));
+
+    let mut entries: Vec<_> = iso
+        .list("_avi_")
+        .expect("list _avi_")
+        .into_iter()
+        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".avi"))
+        .collect();
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    assert_eq!(
+        entries.len(),
+        41,
+        "expected all 41 retail _avi_/*.avi movies on stunt-rally.iso"
+    );
+
+    let mut total_frames = 0usize;
+    let mut landscape_count = 0usize;
+    let mut portrait_count = 0usize;
+    let mut audio_movies = 0usize;
+    let mut silent_movies = 0usize;
+    let mut saw_trailing_space = false;
+
+    for entry in &entries {
+        let path = format!("_avi_/{}", entry.name);
+        let bytes = iso
+            .read(&path)
+            .unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let parsed = avi::parse(&bytes).unwrap_or_else(|e| panic!("parse {path}: {e}"));
+
+        let video = parsed
+            .streams
+            .iter()
+            .find(|s| s.is_video())
+            .unwrap_or_else(|| panic!("{path} missing video stream"));
+        assert_eq!(&video.compression(), b"IV50", "{path} must be IV50 video");
+        let (w, h) = video.picture_size();
+        match (w, h) {
+            (320, 240) => landscape_count += 1,
+            (240, 320) => portrait_count += 1,
+            other => panic!("unexpected resolution {other:?} in {path}"),
+        }
+        if entry.name.eq_ignore_ascii_case("out city .avi") {
+            saw_trailing_space = true;
+        }
+
+        let mut decoder = Iv50Decoder::new();
+        let mut pic = Picture::default();
+        let mut decoded_frames = 0usize;
+        let mut saw_non_uniform = false;
+        for (idx, &(at, len)) in video.chunks.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let fresh = decoder
+                .decode(&bytes[at..at + len], &mut pic)
+                .unwrap_or_else(|e| panic!("IV50 decode failed on {path} frame {idx}: {e}"));
+            if fresh {
+                assert_eq!(
+                    (pic.width, pic.height),
+                    (w as usize, h as usize),
+                    "{path} frame {idx} decoded size mismatch"
+                );
+                if !saw_non_uniform && pic.y.iter().any(|&v| v != pic.y[0]) {
+                    saw_non_uniform = true;
+                }
+                decoded_frames += 1;
+            }
+        }
+        assert!(decoded_frames > 0, "{path} decoded zero IV50 frames");
+        assert!(saw_non_uniform, "{path} produced only uniform/blank frames");
+        total_frames += decoded_frames;
+
+        match parsed
+            .decode_audio(&bytes)
+            .unwrap_or_else(|e| panic!("PCM audio decode failed on {path}: {e}"))
+        {
+            Some(pcm) => {
+                assert!(!pcm.is_empty(), "{path} decoded empty PCM audio");
+                audio_movies += 1;
+            }
+            None => {
+                silent_movies += 1;
+            }
+        }
+    }
+
+    assert!(
+        saw_trailing_space,
+        "must test trailing-space Joliet movie out city .avi"
+    );
+    assert_eq!(landscape_count, 27, "expected 27 landscape 320x240 AVIs");
+    assert_eq!(
+        portrait_count, 14,
+        "expected 14 portrait 240x320 sz_idx=15 AVIs"
+    );
+    assert_eq!(audio_movies, 39, "expected 39 PCM-audio AVIs");
+    assert_eq!(
+        silent_movies, 2,
+        "expected 2 video-only AVIs (nocd.avi, nocdchar.avi)"
+    );
+    assert_eq!(
+        total_frames, 5_020,
+        "expected 5,020 total IV50 frames across all 41 AVIs"
+    );
+}
+
+#[test]
 fn first_light_reaches_main_menu_exits_cleanly_and_matches_replay_and_cold_snapshot() {
     if !scratch() {
         return;
     }
 
-    // 1. Cold run of committed `first-light.route` to Main Menu -> Exit -> Yes -> ExitProcess(0).
+    // 1. Unflagged cold run of committed `first-light.route` (`_msr.exe /FROMLAUNCHER`,
+    //    zero `--guest-args`) through `legospin.avi` -> LEGO Media splash -> `intro.avi`
+    //    -> animated Main Menu -> Exit -> Yes -> ExitProcess(0).
     let data_first = TempDir::new("fl-first");
     let first = testkit::run_on(
-        Headless::new().keeping(&[0, 5, 20, 44]),
+        Headless::new().keeping(&[80, 340, 540, 555, 573, 595]),
         &LEGO_STUNT_RALLY,
         &first_light_cli(data_first.path()),
         FIRST_LIGHT_BUDGET,
     );
     first
         .assert_exited(0)
-        .assert_flips(52)
+        .assert_flips(605)
         .assert_logged("image _msr.exe")
         .assert_logged("base 0x00400000")
         .assert_logged("entry 0x004ffce8")
@@ -287,49 +436,83 @@ fn first_light_reaches_main_menu_exits_cleanly_and_matches_replay_and_cold_snaps
         .assert_logged("installed 184 files")
         .assert_logged("module QMDX.dll base 0x40000000")
         .assert_logged("bound 333 names")
-        .assert_logged("guest-args /FROMLAUNCHER /NOINTROVIDEO")
+        .assert_logged("guest-args /FROMLAUNCHER")
         .assert_logged("load library dsetup.dll")
         .assert_logged("proc address DirectXSetupGetVersion")
         .assert_logged("gdi AddFontResourceA:")
         .assert_logged("dsound created at")
         .assert_logged("dmusic: loaded DLS collection")
+        .assert_logged("legospin.avi opened: 320x240 IV50, 280 frames")
+        .assert_logged("intro.avi opened: 320x240 IV50, 1110 frames")
         .assert_logged("dmusic: PlaySegment");
-
-    assert_eq!(first.finish.cursor, 1_007_210_736);
-    assert_eq!(first.finish.declared_millis, 7_150);
-    assert_eq!(
-        first.digest,
-        "659ed153c0cc54df5ffd6aa9db466e9c7d4a850f58de1c60e846bdfd83c180f9"
+    assert!(
+        !first.log.contains("/NOINTROVIDEO"),
+        "first-light must run completely unflagged without /NOINTROVIDEO"
     );
 
-    // Non-black distinct rendered Main Menu frames across boot, animation, and Exit dialog.
-    let frame_border = first.host.frame(0).expect("flip 0 border kept");
-    let frame_menu_early = first.host.frame(5).expect("flip 5 main menu kept");
-    let frame_menu_mid = first.host.frame(20).expect("flip 20 main menu kept");
-    let frame_exit_dialog = first.host.frame(44).expect("flip 44 exit dialog kept");
+    assert_eq!(first.finish.cursor, 1_165_267_724);
+    assert_eq!(first.finish.declared_millis, 32_649);
+    assert_eq!(
+        first.digest,
+        "9d802c6539686c2c00cd5c6acce7c3f0506f5265c7152eb41af26c364f3e86f1"
+    );
+
+    // Non-black distinct frames across both intro FMVs, splash, Main Menu animation, and Exit dialog.
+    let frame_legospin = first.host.frame(80).expect("flip 80 legospin.avi kept");
+    let frame_splash = first.host.frame(340).expect("flip 340 splash kept");
+    let frame_intro = first.host.frame(540).expect("flip 540 intro.avi kept");
+    let frame_menu_early = first.host.frame(555).expect("flip 555 main menu kept");
+    let frame_menu_settled = first.host.frame(573).expect("flip 573 main menu kept");
+    let frame_exit_dialog = first.host.frame(595).expect("flip 595 exit dialog kept");
     for (label, frame) in [
-        ("border", frame_border),
+        ("legospin.avi", frame_legospin),
+        ("LEGO Media splash", frame_splash),
+        ("intro.avi", frame_intro),
         ("main menu early", frame_menu_early),
-        ("main menu mid", frame_menu_mid),
+        ("main menu settled", frame_menu_settled),
         ("exit dialog", frame_exit_dialog),
     ] {
         assert_eq!((frame.width, frame.height), (640, 480), "{label} size");
         assert!(!frame.is_uniform(), "{label} frame must be non-black");
     }
     assert_ne!(
-        frame_border.pixels, frame_menu_mid.pixels,
-        "initial border transitions into rendered Main Menu"
+        frame_legospin.pixels, frame_splash.pixels,
+        "legospin -> splash"
     );
     assert_ne!(
-        frame_menu_early.pixels, frame_menu_mid.pixels,
+        frame_splash.pixels, frame_intro.pixels,
+        "splash -> intro.avi"
+    );
+    assert_ne!(
+        frame_intro.pixels, frame_menu_settled.pixels,
+        "intro.avi -> Main Menu"
+    );
+    assert_ne!(
+        frame_menu_early.pixels, frame_menu_settled.pixels,
         "Main Menu animates across flips (Mr. X help.mvd)"
     );
     assert_ne!(
-        frame_menu_mid.pixels, frame_exit_dialog.pixels,
+        frame_menu_settled.pixels, frame_exit_dialog.pixels,
         "clicking top-left Exit opens the EXIT LEGO STUNT RALLY dialog"
     );
 
-    // 2. Replay determinism against a clean second run.
+    // Non-silent PCM audio during both intro FMVs (legospin.avi + intro.avi).
+    let legospin_pcm = pcm_in_window(&first.host, 20, 300);
+    let (legospin_rms, legospin_peak) = pcm_rms_and_peak(&legospin_pcm);
+    let intro_pcm = pcm_in_window(&first.host, 508, 550);
+    let (intro_rms, intro_peak) = pcm_rms_and_peak(&intro_pcm);
+    assert!(
+        legospin_pcm.len() >= 10_000 && legospin_rms > 100.0 && legospin_peak > 1_000,
+        "expected audible legospin.avi PCM audio, got len={} rms={legospin_rms:.1} peak={legospin_peak}",
+        legospin_pcm.len()
+    );
+    assert!(
+        intro_pcm.len() >= 10_000 && intro_rms > 100.0 && intro_peak > 1_000,
+        "expected audible intro.avi PCM audio, got len={} rms={intro_rms:.1} peak={intro_peak}",
+        intro_pcm.len()
+    );
+
+    // 2. Replay determinism against a clean second unflagged run (machine + mixed PCM audio).
     let data_second = TempDir::new("fl-second");
     let second = testkit::run_headless(
         &LEGO_STUNT_RALLY,
@@ -337,16 +520,20 @@ fn first_light_reaches_main_menu_exits_cleanly_and_matches_replay_and_cold_snaps
         FIRST_LIGHT_BUDGET,
     );
     first.assert_same_machine(&second);
+    assert_eq!(
+        first.host.audio_blocks, second.host.audio_blocks,
+        "mixed PCM audio must be bit-exact across independent unflagged runs"
+    );
 
-    // 3. Bit-exact LLSNAP v2 cold snapshot/restore parity on Main Menu (flip 20).
+    // 3. Bit-exact LLSNAP v2 cold snapshot/restore parity BOTH mid-FMV (legospin.avi flip 57,
+    //    intro.avi flip 513) AND on Main Menu (flip 570).
     let route = Route::load(&route_path("first-light.route")).expect("load first-light.route");
     let snap_capture_root = TempDir::new("fl-snap-capture");
     let mut host_a = Headless::new();
     let mut machine_a = Machine::new(&LEGO_STUNT_RALLY, &mut host_a).expect("machine");
     machine_a.load_title(&LEGO_STUNT_RALLY).expect("load title");
-    machine_a.state.guest_args = "/FROMLAUNCHER /NOINTROVIDEO".to_owned();
     machine_a.route = Some(route.clone());
-    machine_a.snapshot_every = Some(FIRST_LIGHT_SNAP_FLIP);
+    machine_a.snapshot_every = Some(SNAP_INTERVAL);
     machine_a
         .tree
         .set_profile(snap_capture_root.path().join("profile"));
@@ -360,56 +547,59 @@ fn first_light_reaches_main_menu_exits_cleanly_and_matches_replay_and_cold_snaps
         first.digest,
         "snapshot capture baseline digest"
     );
-    let snap = std::fs::read(
-        dir_a
-            .path()
-            .join(format!("flip-{FIRST_LIGHT_SNAP_FLIP}.snapshot")),
-    )
-    .expect("read flip-20.snapshot");
-
-    let snap_restore_root = TempDir::new("fl-snap-restore");
-    let mut host_b = Headless::new();
-    let mut machine_b = Machine::new(&LEGO_STUNT_RALLY, &mut host_b).expect("machine");
-    machine_b.load_title(&LEGO_STUNT_RALLY).expect("load title");
-    machine_b.route = Some(route);
-    machine_b
-        .tree
-        .set_profile(snap_restore_root.path().join("profile"));
-    machine_b
-        .restore_v2(&snap)
-        .expect("cold restore LLSNAP v2 on Main Menu");
-    let mut log_b = RunLog::create("lsr-fl-snap-b", Trace::Off).expect("log");
-    let _dir_b = TempDir(log_b.dir().to_path_buf());
-    let finish_b = machine_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
-    drop(log_b);
-
-    assert_eq!(finish_b, first.finish, "cold LLSNAP v2 restore finish");
-    assert_eq!(
-        machine_b.state_digest(),
-        first.digest,
-        "cold LLSNAP v2 restore digest"
-    );
     assert_eq!(
         host_a.audio_blocks.len(),
         host_a.audio_flips.len(),
         "baseline audio blocks/flips match"
     );
-    if !host_b.audio_blocks.is_empty() {
-        let split = host_a.audio_blocks.len() - host_b.audio_blocks.len();
-        let shifted_flips: Vec<u64> = host_b
-            .audio_flips
-            .iter()
-            .map(|&f| f + FIRST_LIGHT_SNAP_FLIP)
-            .collect();
+
+    for (label, snap_flip) in [
+        ("mid-legospin.avi", SNAP_FLIP_LEGOSPIN),
+        ("mid-intro.avi", SNAP_FLIP_INTRO),
+        ("Main Menu", SNAP_FLIP_MAIN_MENU),
+    ] {
+        let snap = std::fs::read(dir_a.path().join(format!("flip-{snap_flip}.snapshot")))
+            .unwrap_or_else(|e| panic!("read flip-{snap_flip}.snapshot ({label}): {e}"));
+        let snap_restore_root = TempDir::new(&format!("fl-snap-restore-{snap_flip}"));
+        let mut host_b = Headless::new();
+        let mut machine_b = Machine::new(&LEGO_STUNT_RALLY, &mut host_b).expect("machine");
+        machine_b.load_title(&LEGO_STUNT_RALLY).expect("load title");
+        machine_b.route = Some(route.clone());
+        machine_b
+            .tree
+            .set_profile(snap_restore_root.path().join("profile"));
+        machine_b.restore_v2(&snap).unwrap_or_else(|e| {
+            panic!("cold restore LLSNAP v2 at {label} (flip {snap_flip}): {e}")
+        });
+        let mut log_b =
+            RunLog::create(&format!("lsr-fl-snap-b-{snap_flip}"), Trace::Off).expect("log");
+        let _dir_b = TempDir(log_b.dir().to_path_buf());
+        let finish_b = machine_b.run(&mut host_b, &mut log_b, FIRST_LIGHT_BUDGET);
+        drop(log_b);
+
         assert_eq!(
-            shifted_flips.as_slice(),
-            &host_a.audio_flips[split..],
-            "post-restore audio block flips align with baseline"
+            finish_b, first.finish,
+            "cold LLSNAP v2 restore finish ({label}, flip {snap_flip})"
         );
         assert_eq!(
-            host_b.audio_blocks.as_slice(),
-            &host_a.audio_blocks[split..],
-            "mixed PCM audio after LLSNAP v2 restore is bit-exact"
+            machine_b.state_digest(),
+            first.digest,
+            "cold LLSNAP v2 restore digest ({label}, flip {snap_flip})"
         );
+        if !host_b.audio_blocks.is_empty() {
+            let split = host_a.audio_blocks.len() - host_b.audio_blocks.len();
+            let shifted_flips: Vec<u64> =
+                host_b.audio_flips.iter().map(|&f| f + snap_flip).collect();
+            assert_eq!(
+                shifted_flips.as_slice(),
+                &host_a.audio_flips[split..],
+                "post-restore audio block flips align with baseline ({label}, flip {snap_flip})"
+            );
+            assert_eq!(
+                host_b.audio_blocks.as_slice(),
+                &host_a.audio_blocks[split..],
+                "mixed PCM audio after LLSNAP v2 restore is bit-exact ({label}, flip {snap_flip})"
+            );
+        }
     }
 }

@@ -86,6 +86,8 @@ pub const LEGO_STUNT_RALLY: Title = Title {
     // `StuntRally.exe` spawns `_msr.exe /FROMLAUNCHER`; without it `_msr.exe`
     // posts quit on frame 1 (#447).
     default_guest_args: "/FROMLAUNCHER",
+    // `_msr.exe` handles left-click and `Space`/`Escape`/`Return` natively on
+    // skippable FMVs (`intro.avi`), while `legospin.avi` is unskippable (#449).
     click_in_a_movie: None,
     pointer_speed: (1.0, 1.0),
     guide: TitleGuide {

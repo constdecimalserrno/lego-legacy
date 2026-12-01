@@ -1138,7 +1138,51 @@ fn amstream_movie_snapshot_omits_raw_bytes_and_cold_restores_bit_exact() {
         "cold restore rehydrates amstream movie bytes via MovieStore"
     );
 
-    // Stepping frame 1 on both original and cold-restored machines must remain bit-exact.
+    // Stepping frame 1 on both original and cold-restored machines must remain bit-exact,
+    // and GetState / GetTimePerFrame must match across cold restore.
+    let state_out_a = m.state.heap.alloc(8);
+    let state_out_b = restored.state.heap.alloc(8);
+    assert_eq!(state_out_a, state_out_b);
+    assert_eq!(
+        call_com(&mut m, &MULTI_MEDIA_STREAM, 6, player, &[state_out_a]),
+        S_OK
+    );
+    assert_eq!(
+        call_com(
+            &mut restored,
+            &MULTI_MEDIA_STREAM,
+            6,
+            player,
+            &[state_out_b]
+        ),
+        S_OK
+    );
+    assert_eq!(m.arena.read_u32(state_out_a).unwrap(), 1);
+    assert_eq!(restored.arena.read_u32(state_out_b).unwrap(), 1);
+    assert_eq!(
+        call_com(
+            &mut m,
+            &DIRECT_DRAW_MEDIA_STREAM,
+            14,
+            video_stream,
+            &[state_out_a]
+        ),
+        S_OK
+    );
+    assert_eq!(
+        call_com(
+            &mut restored,
+            &DIRECT_DRAW_MEDIA_STREAM,
+            14,
+            video_stream,
+            &[state_out_b]
+        ),
+        S_OK
+    );
+    assert_eq!(
+        m.arena.slice(state_out_a, 8).unwrap(),
+        restored.arena.slice(state_out_b, 8).unwrap()
+    );
     assert_eq!(
         call_com(&mut m, &DIRECT_DRAW_STREAM_SAMPLE, 6, sample, &[0, 0, 0, 0]),
         S_OK

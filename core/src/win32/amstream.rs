@@ -25,6 +25,10 @@ const MS_E_NOSTREAM: u32 = 0x8004_0403;
 const MS_E_NOTRUNNING: u32 = 0x8004_040a;
 const E_POINTER: u32 = 0x8000_4003;
 
+/// `STREAM_STATE` values from `mmstream.h`.
+const STREAMSTATE_STOP: u32 = 0;
+const STREAMSTATE_RUN: u32 = 1;
+
 /// One multimedia stream a title has made: the streams it added, and the
 /// movie once one is open.
 #[derive(Default)]
@@ -35,12 +39,10 @@ pub struct Player {
 }
 
 impl Player {
-    /// Whether this player currently has a running movie.
+    /// Whether this player currently has a running, uncompleted movie.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.movie
-            .as_ref()
-            .is_some_and(|m| m.running_since().is_some())
+        self.movie.as_ref().is_some_and(MoviePlayer::is_running)
     }
 }
 
@@ -66,7 +68,7 @@ pub static MULTI_MEDIA_STREAM: Interface = Interface {
         wall("GetInformation", 2),
         method("GetMediaStream", 2, get_media_stream),
         wall("EnumMediaStreams", 2),
-        wall("GetState", 1),
+        method("GetState", 1, get_state),
         method("SetState", 1, set_state),
         method("GetTime", 1, get_time),
         method("GetDuration", 1, get_duration),
@@ -114,7 +116,7 @@ pub static DIRECT_DRAW_MEDIA_STREAM: Interface = Interface {
         wall("GetDirectDraw", 1),
         wall("SetDirectDraw", 1),
         method("CreateSample", 4, create_sample),
-        wall("GetTimePerFrame", 1),
+        method("GetTimePerFrame", 1, get_time_per_frame),
     ],
 };
 
@@ -316,6 +318,25 @@ pub(crate) fn reclaim_stream(ctx: &mut Ctx<'_>, identity: u32) {
     }
 }
 
+fn get_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    let owner = owner_of(ctx, this);
+    let state = if ctx
+        .state
+        .players
+        .get(&owner)
+        .is_some_and(Player::is_running)
+    {
+        STREAMSTATE_RUN
+    } else {
+        STREAMSTATE_STOP
+    };
+    ctx.mem.write_u32(args[0], state).map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
 fn set_state(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let now = ctx.declared_millis();
     let running = args[0] == 1;
@@ -466,13 +487,14 @@ fn update(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     };
     let now = ctx.declared_millis();
     let wait_ms = {
-        let Some(movie) = movie(ctx, owner) else {
+        let Some(movie) = movie_mut(&mut ctx.state.players, owner) else {
             return Ok(MS_E_NOSTREAM);
         };
         let Some(deadline) = movie.next_deadline_millis(0) else {
             return Ok(MS_E_NOTRUNNING);
         };
         if !movie.has_next() {
+            movie.mark_completed();
             return Ok(MS_S_ENDOFSTREAM);
         }
         deadline.saturating_sub(now)
@@ -550,6 +572,21 @@ fn get_duration(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop>
     Ok(S_OK)
 }
 
+fn get_time_per_frame(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
+    if args[0] == 0 {
+        return Ok(E_POINTER);
+    }
+    let owner = owner_of(ctx, this);
+    let Some(movie) = movie(ctx, owner) else {
+        return Ok(MS_E_NOSTREAM);
+    };
+    let tpf = movie.time_per_frame_100ns();
+    ctx.mem
+        .write(args[0], &tpf.to_le_bytes())
+        .map_err(Stop::Fault)?;
+    Ok(S_OK)
+}
+
 fn get_time(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     // How far the running stream has got, on the declared clock.
     let now = ctx.declared_millis();
@@ -559,4 +596,351 @@ fn get_time(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop> {
     let millis = movie.elapsed_millis(now);
     write_stream_time(ctx, args[0], millis)?;
     Ok(S_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        add_media_stream, create, create_sample, get_duration, get_media_stream, get_state,
+        get_time_per_frame, open_file, set_state, update, DIRECT_DRAW_MEDIA_STREAM, E_POINTER,
+        MS_E_NOSTREAM, MULTI_MEDIA_STREAM, STREAMSTATE_RUN, STREAMSTATE_STOP,
+    };
+    use crate::com::{self, S_OK};
+    use crate::guest::GuestMem;
+    use crate::win32::ddraw::{self, DIRECT_DRAW_SURFACE4};
+    use crate::win32::tests::with_test_ctx;
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(body.len()).map_err(|e| format!("chunk len: {e}"))?;
+        let mut out = id.to_vec();
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        Ok(out)
+    }
+
+    fn list(kind: &[u8; 4], parts: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        let mut body = kind.to_vec();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        chunk(b"LIST", &body)
+    }
+
+    fn synthetic_iv50_avi(frames: usize, scale: u32, rate: u32) -> Result<Vec<u8>, String> {
+        let mut strh_v = vec![0u8; 56];
+        strh_v[0..4].copy_from_slice(b"vids");
+        strh_v[4..8].copy_from_slice(b"iv50");
+        strh_v[20..24].copy_from_slice(&scale.to_le_bytes());
+        strh_v[24..28].copy_from_slice(&rate.to_le_bytes());
+        let frame_count = u32::try_from(frames).map_err(|e| format!("frames: {e}"))?;
+        strh_v[32..36].copy_from_slice(&frame_count.to_le_bytes());
+
+        let mut strf_v = vec![0u8; 40];
+        strf_v[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf_v[4..8].copy_from_slice(&16u32.to_le_bytes());
+        strf_v[8..12].copy_from_slice(&16u32.to_le_bytes());
+        strf_v[14..16].copy_from_slice(&24u16.to_le_bytes());
+        strf_v[16..20].copy_from_slice(b"IV50");
+        let strl_v = list(
+            b"strl",
+            &[chunk(b"strh", &strh_v)?, chunk(b"strf", &strf_v)?],
+        )?;
+
+        let hdrl = list(b"hdrl", &[strl_v])?;
+        let mut movi_parts = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            movi_parts.push(chunk(b"00dc", &[])?);
+        }
+        let movi = list(b"movi", &movi_parts)?;
+        let mut riff = b"AVI ".to_vec();
+        riff.extend_from_slice(&hdrl);
+        riff.extend_from_slice(&movi);
+        chunk(b"RIFF", &riff)
+    }
+
+    fn write_wide(ctx: &mut crate::win32::Ctx<'_>, at: u32, text: &str) -> Result<(), String> {
+        let mut off = 0u32;
+        for u in text.encode_utf16().chain(std::iter::once(0)) {
+            ctx.mem
+                .write_u16(at + off, u)
+                .map_err(|e| format!("write wide: {e:?}"))?;
+            off += 2;
+        }
+        Ok(())
+    }
+
+    /// Windows binary layout for `MSPID_PrimaryVideo` (`a35ff56a-9fda-11d0-8fdf-00c04fd9189d`).
+    const PRIMARY_VIDEO_GUID: [u8; 16] = [
+        0x6a, 0xf5, 0x5f, 0xa3, 0xda, 0x9f, 0xd0, 0x11, 0x8f, 0xdf, 0x00, 0xc0, 0x4f, 0xd9, 0x18,
+        0x9d,
+    ];
+
+    /// Windows binary layout for `IID_IDirectDrawSurface` (`6c14db81-a733-11ce-a521-0020af0be560`).
+    const IID_DDRAW_SURFACE: [u8; 16] = [
+        0x81, 0xdb, 0x14, 0x6c, 0x33, 0xa7, 0xce, 0x11, 0xa5, 0x21, 0x00, 0x20, 0xaf, 0x0b, 0xe5,
+        0x60,
+    ];
+
+    #[test]
+    fn get_state_and_get_time_per_frame_are_wired_and_track_playback() -> Result<(), String> {
+        assert_eq!(
+            MULTI_MEDIA_STREAM.methods[6].name, "GetState",
+            "IAMMultiMediaStream slot 6 is GetState"
+        );
+        assert_eq!(
+            DIRECT_DRAW_MEDIA_STREAM.methods[14].name, "GetTimePerFrame",
+            "IDirectDrawMediaStream slot 14 is GetTimePerFrame"
+        );
+
+        let avi_15 = synthetic_iv50_avi(30, 1, 15)?;
+        let avi_25 = synthetic_iv50_avi(50, 1, 25)?;
+        with_test_ctx(
+            crate::guest::heap::HEAP_BASE as usize + 0x10_0000,
+            |ctx| -> Result<(), String> {
+                ctx.tree.declare("C:\\GAME\\INTRO15.AVI", avi_15.clone());
+                ctx.tree.declare("C:\\GAME\\INTRO25.AVI", avi_25.clone());
+
+                let player = create(ctx).map_err(|e| format!("create: {e:?}"))?;
+                let guid_at = ctx.state.heap.alloc(16);
+                let out_stream = ctx.state.heap.alloc(4);
+                let state_out = ctx.state.heap.alloc(4);
+                let tpf_out = ctx.state.heap.alloc(8);
+                let dur_out = ctx.state.heap.alloc(8);
+                let path_at = ctx.state.heap.alloc(128);
+                ctx.mem
+                    .write(guid_at, &PRIMARY_VIDEO_GUID)
+                    .map_err(|e| format!("write guid: {e:?}"))?;
+
+                // Null pointer validation on both methods.
+                assert_eq!(
+                    get_state(ctx, player, &[0]).map_err(|e| format!("{e:?}"))?,
+                    E_POINTER
+                );
+
+                // Before opening a file: GetState reports STREAMSTATE_STOP (0).
+                assert_eq!(
+                    get_state(ctx, player, &[state_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem.read_u32(state_out).map_err(|e| format!("{e:?}"))?,
+                    STREAMSTATE_STOP
+                );
+
+                assert_eq!(
+                    add_media_stream(ctx, player, &[0, guid_at, 0, out_stream])
+                        .map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let dd_stream = ctx.mem.read_u32(out_stream).map_err(|e| format!("{e:?}"))?;
+
+                // Null pointer & no-movie validation on GetTimePerFrame.
+                assert_eq!(
+                    get_time_per_frame(ctx, dd_stream, &[0]).map_err(|e| format!("{e:?}"))?,
+                    E_POINTER
+                );
+                assert_eq!(
+                    get_time_per_frame(ctx, dd_stream, &[tpf_out]).map_err(|e| format!("{e:?}"))?,
+                    MS_E_NOSTREAM
+                );
+
+                // Open 15 fps AVI and verify GetTimePerFrame + duration / tpf.
+                write_wide(ctx, path_at, "C:\\GAME\\INTRO15.AVI")?;
+                assert_eq!(
+                    open_file(ctx, player, &[path_at, 0]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    get_time_per_frame(ctx, dd_stream, &[tpf_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let tpf_bytes = ctx.mem.slice(tpf_out, 8).map_err(|e| format!("{e:?}"))?;
+                let tpf = u64::from_le_bytes(
+                    tpf_bytes
+                        .try_into()
+                        .map_err(|_| "8-byte slice".to_owned())?,
+                );
+                assert_eq!(tpf, 666_666);
+
+                assert_eq!(
+                    get_duration(ctx, player, &[dur_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let dur_bytes = ctx.mem.slice(dur_out, 8).map_err(|e| format!("{e:?}"))?;
+                let dur = u64::from_le_bytes(
+                    dur_bytes
+                        .try_into()
+                        .map_err(|_| "8-byte slice".to_owned())?,
+                );
+                assert_eq!(dur / tpf, 30);
+
+                // GetState transitions: STOP -> RUN -> STOP.
+                assert_eq!(
+                    get_state(ctx, player, &[state_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem.read_u32(state_out).map_err(|e| format!("{e:?}"))?,
+                    STREAMSTATE_STOP
+                );
+                assert_eq!(
+                    set_state(ctx, player, &[STREAMSTATE_RUN]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    get_state(ctx, player, &[state_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem.read_u32(state_out).map_err(|e| format!("{e:?}"))?,
+                    STREAMSTATE_RUN
+                );
+                assert_eq!(
+                    set_state(ctx, player, &[STREAMSTATE_STOP]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    get_state(ctx, player, &[state_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem.read_u32(state_out).map_err(|e| format!("{e:?}"))?,
+                    STREAMSTATE_STOP
+                );
+
+                // Verify 25 fps AVI yields 400_000 (40 ms in 100 ns units).
+                write_wide(ctx, path_at, "C:\\GAME\\INTRO25.AVI")?;
+                assert_eq!(
+                    open_file(ctx, player, &[path_at, 0]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    get_time_per_frame(ctx, dd_stream, &[tpf_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let tpf25_bytes = ctx.mem.slice(tpf_out, 8).map_err(|e| format!("{e:?}"))?;
+                let tpf25 = u64::from_le_bytes(
+                    tpf25_bytes
+                        .try_into()
+                        .map_err(|_| "8-byte slice".to_owned())?,
+                );
+                assert_eq!(tpf25, 400_000);
+
+                // Verify GetMediaStream returns the stream cleanly.
+                let queried_stream = ctx.state.heap.alloc(4);
+                assert_eq!(
+                    get_media_stream(ctx, player, &[guid_at, queried_stream])
+                        .map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem
+                        .read_u32(queried_stream)
+                        .map_err(|e| format!("{e:?}"))?,
+                    dd_stream
+                );
+
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn create_sample_and_update_resolve_qi_surface_face() -> Result<(), String> {
+        let avi = synthetic_iv50_avi(2, 1, 15)?;
+
+        with_test_ctx(
+            crate::guest::heap::HEAP_BASE as usize + 0x10_0000,
+            |ctx| -> Result<(), String> {
+                ctx.tree.declare("C:\\GAME\\FACE.AVI", avi.clone());
+                let (surf, _pixels) =
+                    ddraw::make_surface(ctx, 16, 16, 16).map_err(|e| format!("{e:?}"))?;
+                // Simulate a DX7/DX6 surface face queried down to IID_IDirectDrawSurface.
+                let surf4 = com::face(ctx, surf, &DIRECT_DRAW_SURFACE4)
+                    .map_err(|e| format!("face: {e:?}"))?;
+                let iid_at = ctx.state.heap.alloc(16);
+                let qi_out = ctx.state.heap.alloc(4);
+                ctx.mem
+                    .write(iid_at, &IID_DDRAW_SURFACE)
+                    .map_err(|e| format!("{e:?}"))?;
+                let qi_fn = DIRECT_DRAW_SURFACE4.methods[0].run;
+                assert_eq!(
+                    qi_fn(ctx, surf4, &[iid_at, qi_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let surf_qi = ctx.mem.read_u32(qi_out).map_err(|e| format!("{e:?}"))?;
+                assert_ne!(surf_qi, 0);
+
+                let player = create(ctx).map_err(|e| format!("{e:?}"))?;
+                let guid_at = ctx.state.heap.alloc(16);
+                let out_stream = ctx.state.heap.alloc(4);
+                let path_at = ctx.state.heap.alloc(128);
+                let rect_at = ctx.state.heap.alloc(16);
+                let sample_out = ctx.state.heap.alloc(4);
+                ctx.mem
+                    .write(guid_at, &PRIMARY_VIDEO_GUID)
+                    .map_err(|e| format!("{e:?}"))?;
+                assert_eq!(
+                    add_media_stream(ctx, player, &[0, guid_at, 0, out_stream])
+                        .map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let dd_stream = ctx.mem.read_u32(out_stream).map_err(|e| format!("{e:?}"))?;
+                write_wide(ctx, path_at, "C:\\GAME\\FACE.AVI")?;
+                assert_eq!(
+                    open_file(ctx, player, &[path_at, 0]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                for (i, v) in [0u32, 0, 16, 16].into_iter().enumerate() {
+                    ctx.mem
+                        .write_u32(rect_at + 4 * i as u32, v)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                assert_eq!(
+                    create_sample(ctx, dd_stream, &[surf_qi, rect_at, 0, sample_out])
+                        .map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let sample = ctx.mem.read_u32(sample_out).map_err(|e| format!("{e:?}"))?;
+                assert_eq!(
+                    set_state(ctx, player, &[STREAMSTATE_RUN]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                let state_out = ctx.state.heap.alloc(4);
+                assert_eq!(
+                    update(ctx, sample, &[0, 0, 0, 0]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    update(ctx, sample, &[0, 0, 0, 0]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    get_state(ctx, player, &[state_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem.read_u32(state_out).map_err(|e| format!("{e:?}"))?,
+                    STREAMSTATE_RUN
+                );
+                // Exhausting the 2-frame stream returns MS_S_ENDOFSTREAM and transitions GetState to STOP.
+                assert_eq!(
+                    update(ctx, sample, &[0, 0, 0, 0]).map_err(|e| format!("{e:?}"))?,
+                    super::MS_S_ENDOFSTREAM
+                );
+                assert_eq!(
+                    get_state(ctx, player, &[state_out]).map_err(|e| format!("{e:?}"))?,
+                    S_OK
+                );
+                assert_eq!(
+                    ctx.mem.read_u32(state_out).map_err(|e| format!("{e:?}"))?,
+                    STREAMSTATE_STOP
+                );
+                Ok(())
+            },
+        )
+    }
 }

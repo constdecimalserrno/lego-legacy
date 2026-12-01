@@ -1,22 +1,34 @@
 #lego-legacy-route 1
-# LEGO Stunt Rally: cold boot (`_msr.exe /FROMLAUNCHER /NOINTROVIDEO`) through
+# LEGO Stunt Rally: unflagged cold boot (`_msr.exe /FROMLAUNCHER`) through
 # `dsetup.dll` DirectX 7 check, single-file IS5.0 cabinet (`data1.cab`),
 # `Balonxb.ttf` TrueType fonts, DirectInput Mouse/Keyboard enumeration,
 # `QMDX.dll` cooperative mixer threads, DirectSound + DirectMusic (`moto.dlp` +
-# `frontend.sgp`), and DirectDraw7/Direct3D7 HAL (`640x480x16`) to the rendered
-# animated Main Menu, interactive Exit -> Yes confirmation, and clean
-# `ExitProcess(0)` (#447).
+# `frontend.sgp`), DirectDraw7/Direct3D7 HAL (`640x480x16`), and
+# `CLSID_AMMultiMediaStream` Indeo 5 + PCM intro FMVs to the rendered animated
+# Main Menu, interactive Exit -> Yes confirmation, and clean `ExitProcess(0)`
+# (#447, #449).
 #
 # Sequence:
-# - Flips 0..20: animated Main Menu (`LEGO Stunt Rally` 3D logo, 4 cars, Mr. X
-#   `help.mvd`, `RACING` / `CONSTRUCTION` buttons, Balloon XBd BT text).
-# - Flips 22..27: move pointer to top-left Exit button `(36, 36)` and left-click
-#   to open the `EXIT LEGO STUNT RALLY / ARE YOU SURE YOU WANT TO EXIT?` dialog.
-# - Flips 44..49: move pointer to the green checkmark button `(360, 335)` and
-#   left-click to confirm exit -> DirectMusic/QMDX/CRT teardown -> `ExitProcess(0)`.
-flip 22 move 36 36
-flip 25 down left
-flip 27 up left
-flip 44 move 360 335
-flip 47 down left
-flip 49 up left
+# - Flips 20..299: `legospin.avi` (320x240 IV50 @ 15 fps, 280 frames,
+#   unskippable LEGO Media spinning bricks logo with PCM audio) plays to
+#   natural completion.
+# - Flips 300..507: LEGO Media copyright splash (`2000 the LEGO Group`).
+# - Flips 508..550: `intro.avi` (320x240 IV50 @ 15 fps, 1110 frames, Stunt
+#   Island cinematic with PCM audio) plays visible frames before `Space` at
+#   flip 550 skips natively into the animated 3D Main Menu.
+# - Flips 551..574: animated Main Menu (`LEGO Stunt Rally` 3D logo, 4 cars,
+#   Mr. X `help.mvd`, `RACING` / `CONSTRUCTION` buttons, Balloon XBd BT text).
+# - Flips 575..580: move pointer to top-left Exit button `(36, 36)` and
+#   left-click to open the `EXIT LEGO STUNT RALLY / ARE YOU SURE YOU WANT TO
+#   EXIT?` dialog.
+# - Flips 597..602: move pointer to the green checkmark button `(360, 335)` and
+#   left-click to confirm exit -> DirectMusic/QMDX/CRT teardown ->
+#   `ExitProcess(0)`.
+flip 550 key Space down
+flip 552 key Space up
+flip 575 move 36 36
+flip 578 down left
+flip 580 up left
+flip 597 move 360 335
+flip 600 down left
+flip 602 up left
