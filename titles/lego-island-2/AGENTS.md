@@ -4,7 +4,7 @@ Agent playbook for driving `LEGO Island 2.exe` (`original` 2001 retail pressing,
 
 ## Runtime Facts
 
-- **Display:** `640×480`, 32bpp (`_data\Settings.set`), DirectDraw 7 + Direct3D 7 HAL, 60 Hz (`FlipCost::Refresh(60)` — verified at exact `60.0 Hz` in the live 3D LEGO Island hub `z02LGI` with `0` stalls / `0` `instructions_passed`, and exact `60` flips/s on the Skate Park `2:00` countdown timer), declared Pentium II 450 MHz / 128 MB RAM / Windows 98 SE.
+- **Display:** `640×480`, 32bpp (`_data\Settings.set` active runtime default; `_data\GameSetup.txt` lists `Mode 800x600x32` only for the separate setup utility), DirectDraw 7 + Direct3D 7 HAL, 60 Hz (`FlipCost::Refresh(60)` — verified at exact `60.0 Hz` in the live 3D LEGO Island hub `z02LGI` with `0` stalls / `0` `instructions_passed`, and exact `60` flips/s on the Skate Park `2:00` countdown timer), declared Pentium II 450 MHz / 128 MB RAM / Windows 98 SE.
 - **Mouse regime:** `RelativeSteered { virtual_span: (256, 192), recenter: (200, 100), start_corner: (200, 100) }` with `pointer_speed = (0.4, 0.4)` (`256/640`, `192/480`):
   - `LEGO Island 2.exe` creates `GUID_SysMouse` via `DirectInput8Create` (`0x0041e30d`) with `SetCooperativeLevel(hwnd, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND)` (`0x6`), hides the OS cursor via `SetCursor(NULL)` (`0x0040887b`) + `ShowCursor(FALSE)` (`cursor_show_count = -7`), keeping `pointer_shown == false`, `cursor_blank == true`, and `cursor_visible == true` (`CursorModel::overlay_visible(false, true) == true`).
   - On every flip while active (`0x0041f9cf..0x0041fa29`), calls `ClientToScreen` + `SetCursorPos(200, 100)`.
@@ -38,6 +38,7 @@ Play as Pepper Roni across four islands (LEGO Island, Castle Island, Adventurers
 | `Z` / `X` | Action 6 / 7: Rotate Camera Left / Right | Orbits the 3D hub camera without touching the mouse (preferred over mouse-look in automated runs). |
 | `Return` | Confirm Menu / Dismiss Prompt | Confirms highlighted menu items, `OK`/`CANCEL` dialogs, and minigame prompts (`PRESS ANY KEY TO CONTINUE...`). |
 | `Escape` | Pause Menu / Back | Opens in-game `PAUSE` menu (`RESUME`, `LOAD GAME`, `SAVE`, `OPTIONS`, `PEPPER'S HOUSE`, `QUIT`) or backs out of submenus. |
+| `F10` | In-Game BMP Screenshot | Saves a BMP screenshot (`PHOTOS\Lego0000.bmp` in the install tree); prefer `lego-ctrl screenshot` / `/api/frame.png` in automated runs to avoid writing BMPs into the profile. |
 
 ### Mouse Controls (Menus & Sliders)
 
@@ -48,7 +49,7 @@ Play as Pepper Roni across four islands (LEGO Island, Castle Island, Adventurers
 
 ## Verified `640×480` Menu Hotspots (`0x00417c6a..0x00417d49`)
 
-Every standard `N`-item menu (`type == 0`) hit-tests `row = (cursor_y - (240 - 12*(N+2))) / 24 + 1` against `row_table_0` (`0x00899754`), placing item `k` (`1..=N`) in exact band `y ∈ [264 - 24*N + 48*(k-1) .. +23]` with safe center **`y = 276 - 24*N + 48*(k-1)`** (`±11 px` vertical margin). Note that this hitbox sits **`12 px` above each rendered bar's visual center** (the upper half of each bar) — clicking the visual center (e.g. `y = 192` on `START`) misses by `1 px` into the gap!
+Every standard `N`-item menu (`type == 0`, `num_rows = 2*N + 4`) computes `menu_top_y = 240 - 12*(2*N + 4) = 192 - 24*N` and hit-tests `row = (cursor_y - menu_top_y) / 24 + 1` against `row_table_0` (`0x00899754`), placing item `k` (`1..=N`, `row = 2*k + 2`) in exact band `y ∈ [264 - 24*N + 48*(k-1) .. +23]` with safe center **`y = 276 - 24*N + 48*(k-1)`** (`±11 px` vertical margin). Note that this hitbox sits **`12 px` above each rendered bar's visual center** (the upper half of each bar) — clicking the visual center (e.g. `y = 192` on `START`) misses by `1 px` into the gap!
 
 | Screen | `N` | Item (`k`) | Hitbox `y` Band | Safe Click `(x, y)` |
 | --- | --- | --- | --- | --- |
@@ -73,7 +74,7 @@ Every standard `N`-item menu (`type == 0`) hit-tests `row = (cursor_y - (240 - 1
 
 - **`-12 px` menu hitbox offset (`0x00417d29`):** Never aim at a menu bar's visual vertical center (`y = 192 / 240 / 288 / 336` on 4-item menus); always use the upper-half safe coordinates (`y = 180 / 228 / 276 / 324`, `y = 276 - 24*N + 48*(k-1)`).
 - **`> 4 px` hover-activation deadzone (`0x00418031`):** When entering a submenu (e.g. `MAIN MENU -> START`, where `START` and `NEW GAME` share `(320, 180)`, or `OPTIONS`, where item 1 `CONTROLS` highlights by default), clicking without moving `> 4 px` activates whatever row is already highlighted. Move `> 4 px` onto your target row (e.g. `(320, 180)` then `(340, 180)`) or use keyboard arrows + `Return`.
-- **Mouse sensitivity & `_ftol` truncation (`0x0041f5a2`):** Default `MOUSE SENSITIVITY = 45` (`5/10` yellow blocks) scales raw deltas by `2.5×` with truncation toward zero (`trunc(raw * 2.5)`). Single-flip moves (`glide_flips: 1`) stay within `0–1 px` (`<= 2 px` worst case); multi-flip glides split into odd raw steps can accumulate `0.5 px` truncation per odd flip. Do **not** alter `MOUSE SENSITIVITY` in `OPTIONS -> CONTROLS`, and stay inside the guest clamp `[0..600, 0..440]`.
+- **Mouse sensitivity, resolution & `_ftol` truncation (`0x0041f5a2`):** Default `MOUSE SENSITIVITY = 45` (`5/10` yellow blocks) scales raw deltas by `2.5×` with truncation toward zero (`trunc(raw * 2.5)`). Single-flip moves (`glide_flips: 1`) stay within `0–1 px` (`<= 2 px` worst case); multi-flip glides split into odd raw steps can accumulate `0.5 px` truncation per odd flip. Do **not** alter `MOUSE SENSITIVITY` in `OPTIONS -> CONTROLS` or `RESOLUTION` in `OPTIONS -> GRAPHICS` (switching away from `_data\Settings.set`'s `640×480×32` default to `800×600` or `1024×768` shifts all `640×480` menu hotspots and cursor calibration), and stay inside the guest clamp `[0..600, 0..440]`.
 - **Frozen menu cursor during 3D hub play:** `[0x00899850, 0x00899854]` stops updating while menus are closed (raw mouse deltas instead go to `0x00870b13` for 3D camera/aiming), while `ControlHost` still integrates emitted moves. Keep mouse movement inside menus and rotate the 3D camera with `Z` / `X` so `status.pointer_pos` and `/watch` remain locked when you press `Escape` to open `PAUSE`.
 - **On-foot vs. skateboard `LeftShift`:** Dismount (`Space`) before pressing `LeftShift` to talk to citizens; on the skateboard `LeftShift` kick-pushes instead.
 - **Install directory must not contain `.`:** Post-`SDLogo.mpg` path handling splits on the first dot in the install path (`C:\Program Files\LEGO Media\LEGO Island 2`).

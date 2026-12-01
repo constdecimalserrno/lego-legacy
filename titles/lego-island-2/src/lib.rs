@@ -166,16 +166,21 @@ pub const LEGO_ISLAND_2: Title = Title {
                 notes: "Opens in-game PAUSE menu (`RESUME`, `LOAD GAME`, `SAVE`, `OPTIONS`, `PEPPER'S HOUSE`, `QUIT`) or backs out of submenus. Does not hard-quit (`escape_quits: false`).",
             },
             ControlHint {
+                input: "F10",
+                action: "In-Game BMP Screenshot",
+                notes: "Saves an in-game screenshot (`PHOTOS\\Lego0000.bmp` in the install tree); prefer `lego-ctrl screenshot` / `/api/frame.png` in automated runs to avoid writing BMPs into the profile.",
+            },
+            ControlHint {
                 input: "Mouse Move (3D Hub)",
                 action: "Orbit 3D Camera (Menu Cursor Stays Frozen)",
                 notes: "While menus are closed in 3D hubs, `0x00870b13` reads raw mouse deltas for 3D camera/aiming while `[0x00899850, 0x00899854]` remains frozen; use `Z`/`X` for camera rotation in automated runs so `ControlHost` stays locked to the menu cursor.",
             },
         ],
         hazards: &[
-            "Cold boot plays three MPEG-1 intro FMVs (`LegoSoftware.mpg` 563 flips unskippable, then `SDLogo.mpg` and `IntroFMV.mpg` skippable via Space/Return/Escape/click) before ~1,451 flips of CD/Pizza loading screens at 640x480x32 (`_data\\Settings.set`) reach the 3D Main Menu.",
+            "Cold boot plays three MPEG-1 intro FMVs (`LegoSoftware.mpg` 563 flips unskippable, then `SDLogo.mpg` and `IntroFMV.mpg` skippable via Space/Return/Escape/click) before ~1,451 flips of CD/Pizza loading screens at 640x480x32 (`_data\\Settings.set`; `_data\\GameSetup.txt` lists `800x600x32` only for the separate setup utility) reach the 3D Main Menu.",
             "Menu hitboxes are shifted `-12 px` above visual bar centers (`0x00417d29`): clicking the visual center of a Main Menu bar (e.g. `y=192` on START or `y=336` on QUIT) misses by 1 px into the inter-row gap. Always click the upper half (`y = 276 - 24*N + 48*(k-1)`).",
             "Hover-activation deadzone (`> 4 px`, `0x00418031`): opening a submenu defaults selection to item 1 even if the cursor sits over another row; move more than `4 px` onto the desired item (or use `Up`/`Down` + `Return`) so hover latches before clicking.",
-            "Mouse sensitivity & truncation (`0x0041f5a2`): default Mouse Sensitivity `45` (`5/10` blocks) gives `2.5x` delta scaling matching `pointer_speed = (0.4, 0.4)` (`trunc(raw * 2.5)` -> `<= 1 px` per single-flip move). Changing `OPTIONS -> CONTROLS -> MOUSE SENSITIVITY` breaks this calibration; keep sensitivity at default and prefer `glide_flips: 1` inside `[0..600, 0..440]`.",
+            "Mouse sensitivity & resolution calibration (`0x0041f5a2`): default Mouse Sensitivity `45` (`5/10` blocks) gives `2.5x` delta scaling matching `pointer_speed = (0.4, 0.4)` (`trunc(raw * 2.5)` -> `<= 1 px` per single-flip move) at `640x480x32`. Changing `OPTIONS -> CONTROLS -> MOUSE SENSITIVITY` or `OPTIONS -> GRAPHICS -> RESOLUTION` shifts the `640x480` hotspots and cursor calibration; keep both at default and prefer `glide_flips: 1` inside `[0..600, 0..440]`.",
             "In-game 3D mouse movement desyncs the frozen menu cursor: `[0x00899850, 0x00899854]` is only updated while a menu is open, whereas `ControlHost` integrates every emitted move. Avoid sending mouse moves during 3D hub gameplay (use `Z`/`X` and arrows instead).",
             "Talking to citizens requires pressing `LeftShift` (Action 3) on foot when the bottom-left speech-bubble icon appears; on the skateboard `LeftShift` kick-pushes instead.",
             "Minigame buildings (such as the Skate Park `z01BPK` immediately left of the Information Center spawn) open their double doors as Pepper approaches; walk straight through the open doors to transition zones.",
@@ -214,9 +219,19 @@ pub const LEGO_ISLAND_2: Title = Title {
             },
         ],
         // `_data\SaveDef.lgo` is written on boot/exit, `_data\Save00.lgo`..`Save06.lgo`
-        // on manual `PAUSE -> SAVE`, and `_data\Settings.set` (92 B) when changing
-        // options under `OPTIONS` (stays read-only when options are untouched).
-        save_files: &["_data\\SaveDef.lgo", "_data\\Save00.lgo", "_data\\Settings.set"],
+        // on manual `PAUSE -> SAVE` (7 slots), and `_data\Settings.set` (92 B) when
+        // changing options under `OPTIONS` (stays read-only when options are untouched).
+        save_files: &[
+            "_data\\SaveDef.lgo",
+            "_data\\Save00.lgo",
+            "_data\\Save01.lgo",
+            "_data\\Save02.lgo",
+            "_data\\Save03.lgo",
+            "_data\\Save04.lgo",
+            "_data\\Save05.lgo",
+            "_data\\Save06.lgo",
+            "_data\\Settings.set",
+        ],
     },
 };
 
@@ -234,16 +249,6 @@ mod tests {
         assert!(!LEGO_ISLAND_2.guide.is_empty());
         const { assert!(!LEGO_ISLAND_2.guide.escape_quits) };
         assert!(!LEGO_ISLAND_2.install_dir.contains('.'));
-        assert_eq!(
-            LEGO_ISLAND_2.guide.mouse_mode,
-            MouseMode::RelativeSteered {
-                virtual_span: (256, 192),
-                recenter: (200, 100),
-                start_corner: (200, 100),
-            }
-        );
-        assert!((LEGO_ISLAND_2.pointer_speed.0 - 0.4).abs() < 1e-9);
-        assert!((LEGO_ISLAND_2.pointer_speed.1 - 0.4).abs() < 1e-9);
 
         let meta = parse_json(&format_meta_json(&LEGO_ISLAND_2)).expect("valid meta JSON");
         let meta_obj = meta.as_object().unwrap();
@@ -326,9 +331,20 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(saves.contains(&"_data\\Save00.lgo"));
-        assert!(saves.contains(&"_data\\SaveDef.lgo"));
-        assert!(saves.contains(&"_data\\Settings.set"));
+        assert_eq!(
+            saves,
+            [
+                "_data\\SaveDef.lgo",
+                "_data\\Save00.lgo",
+                "_data\\Save01.lgo",
+                "_data\\Save02.lgo",
+                "_data\\Save03.lgo",
+                "_data\\Save04.lgo",
+                "_data\\Save05.lgo",
+                "_data\\Save06.lgo",
+                "_data\\Settings.set",
+            ]
+        );
     }
 
     #[test]

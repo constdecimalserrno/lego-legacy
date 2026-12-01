@@ -19,8 +19,9 @@
 //! - The rendered `40x40` yellow-red arrow sprite (`0x00414e86`) aligns within
 //!   `<= 2 px` of `status.pointer_pos`, `--cursor` crosshair PNG, and live WS
 //!   v2 frame-locked pointer coordinates (non-circular padded-window extraction
-//!   and full-screen blind localization), including upward recenter-chunked
-//!   moves exceeding `recenter.1 = 100` raw px.
+//!   and full-screen blind localization), including near-corner targets inside
+//!   `[0..600, 0..440]` and upward recenter-chunked moves exceeding
+//!   `recenter.1 = 100` raw px.
 //! - `/watch` Human Take Over `POST /api/act` (`source: "human"`) moves and
 //!   first clicks transition Main Menu -> Options -> Sound -> Back -> Main Menu
 //!   -> Quit -> Cancel -> Start -> Load Game -> Back -> New Game -> 3D Hub ->
@@ -38,13 +39,13 @@ use lego_legacy_core::testkit;
 use lego_legacy_core::testkit::spectator::{
     count_diff_pixels, crosshair_center, ControlRig, SpectatorClient,
 };
-use std::path::PathBuf;
 use std::time::Duration;
 
 const W: u32 = 640;
 const H: u32 = 480;
 const MAX_ERR_PX: i32 = 2;
 const EXTRACT_PAD: i32 = 16;
+const MENU_SETTLE_FLIPS: u64 = 15;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 const WS_TIMEOUT: Duration = Duration::from_secs(15);
 const RUN_BUDGET: u64 = 25_000_000_000;
@@ -72,12 +73,8 @@ fn step_flips(bus: &ControlBus, flips: u64) {
     );
 }
 
-fn maybe_save_proof(name: &str, png: &[u8]) {
-    if let Ok(dir) = std::env::var("LEGO_LEGACY_PROOF_DIR") {
-        let dir = PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(name), png);
-    }
+fn current_flip(bus: &ControlBus) -> u64 {
+    bus.status().flip.expect("active run status.flip")
 }
 
 /// Opaque pixel sample `(dx, dy, [b, g, r])` relative to the `40x40` arrow's
@@ -244,7 +241,6 @@ fn sync_ws_and_crosshair(
     phase: &str,
     commanded: (i32, i32),
     min_flip: u64,
-    proof_png_name: Option<&str>,
 ) -> ((i32, i32), Vec<u8>) {
     let st = bus.status();
     let snap = bus.latest_frame().expect("target snap");
@@ -270,10 +266,16 @@ fn sync_ws_and_crosshair(
         "{phase}: pointer_shown must be false (ShowCursor < 0)"
     );
     assert!(
+        st.cursor_blank && snap.cursor_blank,
+        "{phase}: cursor_blank must be true (SetCursor(NULL))"
+    );
+    assert!(
         st.cursor_visible && snap.cursor_visible,
         "{phase}: cursor_visible must be true while !pointer_shown"
     );
 
+    // `wait_for_matching_frame` checks all RGB channels bit-exact via
+    // `bgra_rgb_eq` (ignoring the unused 32bpp XRGB8888 padding byte).
     let ws_frame = ws
         .wait_for_matching_frame(
             &snap.bgra,
@@ -285,19 +287,6 @@ fn sync_ws_and_crosshair(
         )
         .unwrap_or_else(|e| panic!("{phase}: WS sync failed: {e}"));
     assert_eq!((ws_frame.width, ws_frame.height), (W, H));
-    // 32bpp XRGB8888 surfaces leave byte 3 (`X`) as `0x00` while PNG keyframes
-    // decode with opaque alpha `0xFF`; compare all RGB channels bit-exact.
-    assert!(
-        ws_frame.bgra.len() == snap.bgra.len()
-            && ws_frame
-                .bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(snap.bgra.as_chunks::<4>().0.iter())
-                .all(|(a, b)| a[..3] == b[..3]),
-        "{phase}: WS RGB bit-exact"
-    );
     assert!(
         !ws_frame.pointer_blank,
         "{phase}: WS v2 pointer_blank byte must stay clear while !pointer_shown"
@@ -318,9 +307,6 @@ fn sync_ws_and_crosshair(
         Some(st.pointer_pos),
         "{phase}: --cursor crosshair center"
     );
-    if let Some(name) = proof_png_name {
-        maybe_save_proof(name, &crosshair_png);
-    }
 
     (st.pointer_pos, ws_frame.bgra)
 }
@@ -423,22 +409,10 @@ fn real_disc_relative_steered_cursor_aligns_headlessly_and_over_ws_across_menus_
         .expect("connect SpectatorClient")
         .with_http_timeout(SYNC_TIMEOUT);
     let mm_flip = bus.latest_frame().expect("Main Menu init frame").flip;
-    let (init_pos, ws_f0) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "main-menu-init",
-        (200, 100),
-        mm_flip,
-        Some("01-main-menu-init.png"),
-    );
+    let (init_pos, ws_f0) = sync_ws_and_crosshair(bus, &ws, "main-menu-init", (200, 100), mm_flip);
 
-    let move_and_sync = |label: &str,
-                         tx: i32,
-                         ty: i32,
-                         human: bool,
-                         proof: Option<&str>|
-     -> ((i32, i32), Vec<u8>) {
-        let min_flip = bus.status().flip.unwrap_or(0) + 1;
+    let move_and_sync = |label: &str, tx: i32, ty: i32, human: bool| -> ((i32, i32), Vec<u8>) {
+        let min_flip = current_flip(bus) + 1;
         if human {
             let body = format!(
                 r#"{{"action":"move","x":{tx},"y":{ty},"glide_flips":1,"source":"human","wait":true,"auto_step":true}}"#
@@ -454,10 +428,10 @@ fn real_disc_relative_steered_cursor_aligns_headlessly_and_over_ws_across_menus_
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         }
         step_flips(bus, 2);
-        sync_ws_and_crosshair(bus, &ws, label, (tx, ty), min_flip, proof)
+        sync_ws_and_crosshair(bus, &ws, label, (tx, ty), min_flip)
     };
 
-    let watch_click = |label: &str, tx: i32, ty: i32, settle_after: u64| -> (u64, usize) {
+    let watch_click = |label: &str, tx: i32, ty: i32, min_diff: usize| -> u64 {
         let before = bus.latest_frame().expect("before click frame");
         let min_flip = before.flip + 1;
         let body = format!(
@@ -465,157 +439,96 @@ fn real_disc_relative_steered_cursor_aligns_headlessly_and_over_ws_across_menus_
         );
         ws.act_json(&body)
             .unwrap_or_else(|e| panic!("{label}: {e}"));
-        step_flips(bus, settle_after);
+        step_flips(bus, MENU_SETTLE_FLIPS);
         let after = bus.latest_frame().expect("after click frame");
-        (min_flip, count_diff_pixels(&before.bgra, &after.bgra))
+        let diff = count_diff_pixels(&before.bgra, &after.bgra);
+        assert!(
+            diff > min_diff,
+            "first /watch click {label} ({tx}, {ty}) expected > {min_diff}px transition diff, got {diff}px"
+        );
+        min_flip
     };
 
     // 4. Non-circular 3-sample extraction across separated Main Menu quadrants.
-    let (p1, f1) = move_and_sync("mm-tpl-1", 80, 100, false, None);
-    let (p2, f2) = move_and_sync(
-        "mm-tpl-2",
-        520,
-        320,
-        false,
-        Some("02-main-menu-quadrant.png"),
-    );
-    let (p3, f3) = move_and_sync("mm-tpl-3", 120, 360, false, None);
+    let (p1, f1) = move_and_sync("mm-tpl-1", 80, 100, false);
+    let (p2, f2) = move_and_sync("mm-tpl-2", 520, 320, false);
+    let (p3, f3) = move_and_sync("mm-tpl-3", 120, 360, false);
     let tpl = extract_arrow_template(&[(&f1, p1), (&f2, p2), (&f3, p3)]);
 
-    // Verify initial `(200, 100)`, all 3 extraction points, plus a large upward
-    // recenter-chunked move `(120, 360) -> (480, 60)` (`dy=-300`, `raw_dy=-120`
-    // > `recenter.1=100`, automatically split across 2 recenter flips).
+    // Verify initial `(200, 100)`, all 3 extraction points, an upward
+    // recenter-chunked move (`dy=-300`, `raw_dy=-120` > `recenter.1=100`), and
+    // near-corner targets inside the `[0..600, 0..440]` guest clamp bounds.
     assert_arrow_aligned("main-menu-init", &tpl, (200, 100), init_pos, &ws_f0);
     assert_arrow_aligned("mm-tpl-1", &tpl, (80, 100), p1, &f1);
     assert_arrow_aligned("mm-tpl-2", &tpl, (520, 320), p2, &f2);
     assert_arrow_aligned("mm-tpl-3", &tpl, (120, 360), p3, &f3);
-    let (p_up, f_up) = move_and_sync("mm-recenter-chunk-up", 480, 60, false, None);
-    assert_arrow_aligned("mm-recenter-chunk-up", &tpl, (480, 60), p_up, &f_up);
+    for (label, (tx, ty)) in [
+        ("mm-recenter-chunk-up", (480, 60)),
+        ("mm-near-tl", (24, 24)),
+        ("mm-near-br", (576, 416)),
+    ] {
+        let (p, f) = move_and_sync(label, tx, ty, false);
+        assert_arrow_aligned(label, &tpl, (tx, ty), p, &f);
+    }
 
     // 5. Switch to /watch Human Take Over (`owner: "shared"`, `source: "human"`).
-    ws.post_json("/api/mode", r#"{"owner":"shared"}"#)
+    let mode_resp = ws
+        .post_json("/api/mode", r#"{"owner":"shared"}"#)
         .expect("POST /api/mode shared");
+    assert_eq!(
+        mode_resp.as_object().unwrap()["ok"].as_bool(),
+        Some(true),
+        "POST /api/mode shared must return ok=true: {mode_resp:?}"
+    );
 
     // Main Menu -> OPTIONS `(320, 228)` -> SOUND `(320, 252)` -> BACK `(320, 324)` -> BACK `(320, 348)`.
-    let (opt_min, diff_opt) = watch_click("watch-click-options", 320, 228, 15);
-    assert!(
-        diff_opt > 20_000,
-        "first /watch click on OPTIONS (320, 228) must open Options (diff={diff_opt}px)"
-    );
-    let (p_opt, f_opt) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "options-arrival",
-        (320, 228),
-        opt_min,
-        Some("03-options-menu.png"),
-    );
+    let opt_min = watch_click("watch-click-options", 320, 228, 20_000);
+    let (p_opt, f_opt) = sync_ws_and_crosshair(bus, &ws, "options-arrival", (320, 228), opt_min);
     assert_arrow_aligned("options-arrival", &tpl, (320, 228), p_opt, &f_opt);
 
-    let (snd_min, diff_snd) = watch_click("watch-click-sound", 320, 252, 15);
-    assert!(
-        diff_snd > 20_000,
-        "first /watch click on SOUND (320, 252) must open Sound (diff={diff_snd}px)"
-    );
-    let (p_snd, f_snd) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "sound-arrival",
-        (320, 252),
-        snd_min,
-        Some("04-sound-menu.png"),
-    );
+    let snd_min = watch_click("watch-click-sound", 320, 252, 20_000);
+    let (p_snd, f_snd) = sync_ws_and_crosshair(bus, &ws, "sound-arrival", (320, 252), snd_min);
     assert_arrow_aligned("sound-arrival", &tpl, (320, 252), p_snd, &f_snd);
 
-    let (_, diff_snd_back) = watch_click("watch-click-sound-back", 320, 324, 15);
-    assert!(diff_snd_back > 20_000, "Sound BACK diff={diff_snd_back}px");
-    let (_, diff_opt_back) = watch_click("watch-click-options-back", 320, 348, 15);
-    assert!(
-        diff_opt_back > 20_000,
-        "Options BACK diff={diff_opt_back}px"
-    );
+    let _ = watch_click("watch-click-sound-back", 320, 324, 20_000);
+    let _ = watch_click("watch-click-options-back", 320, 348, 20_000);
 
     // Main Menu -> QUIT `(320, 324)` -> CANCEL `(320, 228)`.
-    let (quit_min, diff_quit) = watch_click("watch-click-quit", 320, 324, 15);
-    assert!(
-        diff_quit > 20_000,
-        "first /watch click on QUIT (320, 324) must open Quit dialog (diff={diff_quit}px)"
-    );
-    let (p_quit, f_quit) =
-        sync_ws_and_crosshair(bus, &ws, "quit-dialog", (320, 324), quit_min, None);
+    let quit_min = watch_click("watch-click-quit", 320, 324, 20_000);
+    let (p_quit, f_quit) = sync_ws_and_crosshair(bus, &ws, "quit-dialog", (320, 324), quit_min);
     assert_arrow_aligned("quit-dialog", &tpl, (320, 324), p_quit, &f_quit);
-    let (_, diff_cancel) = watch_click("watch-click-cancel", 320, 228, 15);
-    assert!(diff_cancel > 20_000, "Quit CANCEL diff={diff_cancel}px");
+    let _ = watch_click("watch-click-cancel", 320, 228, 20_000);
 
     // Main Menu -> START `(320, 180)` -> LOAD GAME `(320, 228)` -> BACK `(320, 420)`.
-    let (start_min, diff_start) = watch_click("watch-click-start", 320, 180, 15);
-    assert!(
-        diff_start > 20_000,
-        "first /watch click on START (320, 180) must open Start submenu (diff={diff_start}px)"
-    );
+    let start_min = watch_click("watch-click-start", 320, 180, 20_000);
     let (p_start, f_start) =
-        sync_ws_and_crosshair(bus, &ws, "start-submenu", (320, 180), start_min, None);
+        sync_ws_and_crosshair(bus, &ws, "start-submenu", (320, 180), start_min);
     assert_arrow_aligned("start-submenu", &tpl, (320, 180), p_start, &f_start);
 
-    let (load_min, diff_load) = watch_click("watch-click-load-game", 320, 228, 15);
-    assert!(
-        diff_load > 20_000,
-        "first /watch click on LOAD GAME (320, 228) must open 7-slot screen (diff={diff_load}px)"
-    );
-    let (p_load, f_load) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "load-game-slots",
-        (320, 228),
-        load_min,
-        Some("05-load-game-slots.png"),
-    );
+    let load_min = watch_click("watch-click-load-game", 320, 228, 20_000);
+    let (p_load, f_load) = sync_ws_and_crosshair(bus, &ws, "load-game-slots", (320, 228), load_min);
     assert_arrow_aligned("load-game-slots", &tpl, (320, 228), p_load, &f_load);
 
-    let (_, diff_load_back) = watch_click("watch-click-load-back", 320, 420, 15);
-    assert!(
-        diff_load_back > 20_000,
-        "Load Game BACK (320, 420) diff={diff_load_back}px"
-    );
+    let _ = watch_click("watch-click-load-back", 320, 420, 20_000);
 
     // 6. Start -> NEW GAME `(340, 180)` -> 3D hub (`z02LGI`) -> PAUSE -> SAVE -> PAUSE -> QUIT -> OK -> Main Menu.
-    let (_, diff_new) = watch_click("watch-click-new-game", 340, 180, 15);
-    assert!(
-        diff_new > 20_000,
-        "first /watch click on NEW GAME (340, 180) must begin loading z02LGI (diff={diff_new}px)"
-    );
+    let _ = watch_click("watch-click-new-game", 340, 180, 20_000);
     step_flips(bus, 6_500);
-    let pause_min = bus.status().flip.unwrap_or(0) + 1;
+    let pause_min = current_flip(bus) + 1;
     ws.act(&Action::KeyHold {
         key: "Escape".to_owned(),
         hold_flips: 2,
         hold_ms: None,
     })
     .expect("open in-game PAUSE");
-    step_flips(bus, 15);
-    let (p_pause, f_pause) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "ingame-pause-arrival",
-        (340, 180),
-        pause_min,
-        Some("06-ingame-pause.png"),
-    );
+    step_flips(bus, MENU_SETTLE_FLIPS);
+    let (p_pause, f_pause) =
+        sync_ws_and_crosshair(bus, &ws, "ingame-pause-arrival", (340, 180), pause_min);
     assert_arrow_aligned("ingame-pause-arrival", &tpl, (340, 180), p_pause, &f_pause);
 
-    let (save_min, diff_save) = watch_click("watch-click-pause-save", 320, 228, 15);
-    assert!(
-        diff_save > 15_000,
-        "first /watch click on PAUSE -> SAVE (320, 228) must open 7-slot Save (diff={diff_save}px)"
-    );
-    let (p_save, f_save) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "ingame-save-slots",
-        (320, 228),
-        save_min,
-        Some("07-ingame-save-slots.png"),
-    );
+    let save_min = watch_click("watch-click-pause-save", 320, 228, 15_000);
+    let (p_save, f_save) =
+        sync_ws_and_crosshair(bus, &ws, "ingame-save-slots", (320, 228), save_min);
     assert_arrow_aligned("ingame-save-slots", &tpl, (320, 228), p_save, &f_save);
 
     ws.act(&Action::KeyHold {
@@ -624,28 +537,13 @@ fn real_disc_relative_steered_cursor_aligns_headlessly_and_over_ws_across_menus_
         hold_ms: None,
     })
     .expect("back from SAVE to PAUSE");
-    step_flips(bus, 15);
-    let (_, diff_pquit) = watch_click("watch-click-pause-quit", 320, 372, 15);
-    assert!(
-        diff_pquit > 15_000,
-        "PAUSE -> QUIT (320, 372) diff={diff_pquit}px"
-    );
-    let ret_min = bus.status().flip.unwrap_or(0) + 1;
-    let (_, diff_pok) = watch_click("watch-click-pause-quit-ok", 320, 276, 15);
-    assert!(
-        diff_pok > 15_000,
-        "PAUSE -> QUIT -> OK (320, 276) diff={diff_pok}px"
-    );
+    step_flips(bus, MENU_SETTLE_FLIPS);
+    let _ = watch_click("watch-click-pause-quit", 320, 372, 15_000);
+    let ret_min = watch_click("watch-click-pause-quit-ok", 320, 276, 15_000);
     step_flips(bus, 1_750);
 
-    let (p_ret, f_ret) = sync_ws_and_crosshair(
-        bus,
-        &ws,
-        "post-game-main-menu-arrival",
-        (320, 276),
-        ret_min,
-        Some("08-post-game-main-menu.png"),
-    );
+    let (p_ret, f_ret) =
+        sync_ws_and_crosshair(bus, &ws, "post-game-main-menu-arrival", (320, 276), ret_min);
     assert_arrow_aligned(
         "post-game-main-menu-arrival",
         &tpl,
@@ -654,13 +552,7 @@ fn real_disc_relative_steered_cursor_aligns_headlessly_and_over_ws_across_menus_
         &f_ret,
     );
 
-    let (p_post, f_post) = move_and_sync(
-        "post-game-move",
-        140,
-        260,
-        true,
-        Some("09-post-game-move.png"),
-    );
+    let (p_post, f_post) = move_and_sync("post-game-move", 140, 260, true);
     assert_arrow_aligned("post-game-move", &tpl, (140, 260), p_post, &f_post);
 
     let (keyframes, deltas) = ws.counts();
