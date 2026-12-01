@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-10-21
 
+Initializes `Title::default_guest_args` (`""`) for `core` 2.0.0 (#447). Strictly outside guest state; no route moved.
+
 Takes `lego-legacy-core` `=2.0.0` (#407): folds `name`, `bank` (`&GM16`, defined here and re-exported by `crates/catalog`), `image`, `red_book`, and `guide` inline onto `LEGO_CHESS`, drops the standalone `GUIDE` constant and `core::roster` import, and calls `run::main(&LEGO_CHESS)` / `ControlRig::in_process(&LEGO_CHESS, ...)`. Strictly outside guest state; no route moved.
 
 Migrates `tests/cursor_alignment.rs` onto `lego_legacy_core::testkit::spectator` (`ControlRig::in_process`, draining `SpectatorClient`, `crosshair_center`, `count_diff_pixels`), deleting duplicated PNG decoding, crosshair detection, HTTP/1.1, and RFC 6455 WS v2 / XOR-RLE boilerplate while preserving every New Player, Throne Room, Quick Game, 3D/2D board, `1. e2-e4` `/watch` `click_poll`, and `#235` `Tab` re-sync assertion (#411). Strictly outside guest state; no route moved.

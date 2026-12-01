@@ -1244,8 +1244,11 @@ fn time_get_dev_caps(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     if ptc == 0 || cbtc < 8 {
         return Ok(TIMERR_STRUCT);
     }
+    let Some(max_at) = ptc.checked_add(4) else {
+        return Ok(TIMERR_STRUCT);
+    };
     ctx.mem.write_u32(ptc, 1).map_err(Stop::Fault)?;
-    ctx.mem.write_u32(ptc + 4, 1_000_000).map_err(Stop::Fault)?;
+    ctx.mem.write_u32(max_at, 1_000_000).map_err(Stop::Fault)?;
     Ok(0)
 }
 

@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 1.0.1 — 2026-10-18
 
+Initializes `Title::default_guest_args` (`""`) for `core` 2.0.0 (#447). Strictly outside guest state; no route moved.
+
 Takes `lego-legacy-core` `=2.0.0` (#407): folds `name` (`"Hot Wheels Stunt Track Driver"`, unifying the old `TitleGuide.display_name` colon drift), `bank`, `image`, `red_book`, and `guide` inline onto `HOT_WHEELS_STUNT_TRACK_DRIVER`, drops the standalone `GUIDE` constant and `core::roster` import, and calls `run::main(&HOT_WHEELS_STUNT_TRACK_DRIVER)`. Strictly outside guest state; no route moved.
 
 Migrated `tests/cursor_alignment.rs` onto `lego_legacy_core::testkit::spectator` (`ControlRig::spawn_binary`, draining `SpectatorClient`, `crosshair_center`, `count_diff_pixels`) and `lego_legacy_core::png::decode_to_bgra`, deleting duplicated PNG decoding, crosshair detection, HTTP/1.1, RFC 6455 WS v2 / XOR-RLE, and child-process guard boilerplate while preserving every pre-race, Track 1 `SetCursorPos(320, 240)`, post-race, and Green GO alignment assertion (#411). Strictly outside guest state; no route moved.

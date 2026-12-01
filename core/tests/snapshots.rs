@@ -569,6 +569,7 @@ fn directshow_filter_graph_round_trips_through_llsnap_v2_and_rehydrates_movie_by
         signalled: true,
         manual: true,
         held: None,
+        refs: 1,
     });
     let mut movie = MoviePlayer::open(
         "intro.avi".to_owned(),

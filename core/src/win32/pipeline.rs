@@ -119,27 +119,7 @@ impl Material {
     /// floats each, then the power.
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
-        let float = |i: usize| {
-            let at = 4 + i * 4;
-            bytes
-                .get(at..at + 4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        let four = |from: usize| {
-            Some([
-                float(from)?,
-                float(from + 1)?,
-                float(from + 2)?,
-                float(from + 3)?,
-            ])
-        };
-        Some(Self {
-            diffuse: four(0)?,
-            ambient: four(4)?,
-            specular: four(8)?,
-            emissive: four(12)?,
-            power: float(16)?,
-        })
+        bytes.get(4..).and_then(Self::read_dx7)
     }
 
     /// From a 68-byte `D3DMATERIAL7` (four RGBA colours and power, with no

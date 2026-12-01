@@ -126,6 +126,9 @@ pub enum Object {
         /// Which thread holds a mutex and how many times over. A thread may
         /// take one it already holds, and has to release it as often.
         held: Option<(u32, u32)>,
+        /// Open handle reference count; incremented when named creation returns
+        /// an existing handle and decremented by `CloseHandle` (#447).
+        refs: u32,
     },
     /// A counted semaphore: how many waits it can answer now, and the most it
     /// may ever hold. Each wait it answers takes one (#115).
@@ -673,10 +676,16 @@ impl State {
 
     /// Take a handle back.
     pub fn close(&mut self, handle: u32) -> bool {
-        Self::handle_index(handle)
-            .and_then(|i| self.handles.get_mut(i))
-            .and_then(Option::take)
-            .is_some()
+        let Some(slot) = Self::handle_index(handle).and_then(|i| self.handles.get_mut(i)) else {
+            return false;
+        };
+        if let Some(Object::Named { refs, .. }) = slot.as_mut() {
+            *refs = refs.saturating_sub(1);
+            if *refs > 0 {
+                return true;
+            }
+        }
+        slot.take().is_some()
     }
 
     /// Every currently open object, in ascending handle order.
@@ -1597,6 +1606,7 @@ impl crate::snap::Snap for Object {
                     let mut name = String::new();
                     let (mut signalled, mut manual) = (false, false);
                     let mut held: Option<(u32, u32)> = None;
+                    let mut refs = 1u32;
                     v.string(&mut name);
                     v.bool(&mut signalled);
                     v.bool(&mut manual);
@@ -1604,12 +1614,14 @@ impl crate::snap::Snap for Object {
                         v.u32(a);
                         v.u32(b);
                     });
+                    v.u32(&mut refs);
                     *self = Self::Named {
                         kind,
                         name,
                         signalled,
                         manual,
                         held,
+                        refs,
                     };
                 }
                 5 => {
@@ -1690,6 +1702,7 @@ impl crate::snap::Snap for Object {
                     signalled,
                     manual,
                     held,
+                    refs,
                 } => {
                     crate::snap::snap_static_str(v, kind, "Object::Named kind", resolve_named_kind);
                     v.string(name);
@@ -1699,6 +1712,7 @@ impl crate::snap::Snap for Object {
                         v.u32(a);
                         v.u32(b);
                     });
+                    v.u32(refs);
                 }
                 Self::Semaphore { count, max } => {
                     v.u32(count);
