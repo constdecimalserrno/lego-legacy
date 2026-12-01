@@ -32,6 +32,12 @@ impl PixelFormat {
         masks: [0xf800, 0x07e0, 0x001f, 0],
     };
 
+    /// The 8-8-8 format a 32-bit opaque screen has (`0x00RRGGBB` little-endian).
+    pub const XRGB8888: Self = Self {
+        bits: 32,
+        masks: [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0],
+    };
+
     fn bytes(self) -> usize {
         self.bits.div_ceil(8) as usize
     }

@@ -8,8 +8,9 @@
 //! - Separate rounded `_mm_mul_ps` and `_mm_add_ps` (no FMA);
 //! - Algebraically exact separable 16-bit integer bilinear (`_mm_mullo_epi16` / `_mm_madd_epi16`)
 //!   with paired 32-bit non-seam loads;
-//! - Exact round-half-away-from-zero (`t + (frac >= 0.5)`) for `alpha_test == Greater`;
-//! - Exact float RGB565 packing (`_mm_cvttps_epi32` on `[0.0, 1.0]`,
+//! - Exact round-half-away-from-zero (`t + (frac >= 0.5)`) for `alpha_test == Greater`
+//!   (and normalized `GreaterEqual`);
+//! - Exact float RGB565 and XRGB8888 packing (`_mm_cvttps_epi32` on `[0.0, 1.0]`,
 //!   matching saturating `as u32` on every input including `NaN`);
 //! - Early `n < 4` exit and `#[inline(always)]` `0..3` pixel scalar tails delegated to `rust.rs`.
 
@@ -23,13 +24,14 @@ use core::arch::x86_64::{
     _mm_or_ps, _mm_or_si128, _mm_packs_epi32, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_ps,
     _mm_set_epi64x, _mm_set_ps, _mm_setzero_ps, _mm_setzero_si128, _mm_shuffle_ps, _mm_slli_epi16,
     _mm_slli_epi32, _mm_srai_epi32, _mm_srli_epi16, _mm_srli_epi32, _mm_srli_si128, _mm_storeu_ps,
-    _mm_sub_epi16, _mm_sub_epi32, _mm_sub_ps, _mm_unpackhi_ps, _mm_unpacklo_epi16, _mm_unpacklo_ps,
+    _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_sub_ps, _mm_unpackhi_ps,
+    _mm_unpacklo_epi16, _mm_unpacklo_ps,
 };
 
 use super::rust::{self, TexSample, BLEND_ADDITIVE_ALPHA, BLEND_ALPHA, BLEND_INV_SRC_COLOUR};
 use super::{
-    pack_rgb565_rgb, resolve_xy, BlendMode, DrawPlan, InteriorKernel, PreparedTexture, SpanFn,
-    TexFormat, INV_15, INV_31, INV_63,
+    alpha_gt_ref, pack_rgb565_rgb, resolve_xy, AxisWrap, BlendMode, DrawPlan, InteriorKernel,
+    PreparedTexture, SpanFn, TexFormat, INV_15, INV_255, INV_31, INV_63,
 };
 use crate::raster::{Combine, States, PLANES};
 
@@ -104,6 +106,20 @@ pub(super) fn resolve_span_fn(kernel: InteriorKernel) -> SpanFn {
             flat,
             additive,
         } => resolve_paletted8_keyed_blend(linear, z_le, flat, additive),
+        InteriorKernel::Xrgb8888BilinearArgb8888Alpha {
+            pot_wrap,
+            z_le,
+            alpha_gt,
+            colour_modulate,
+            specular,
+        } => super::dispatch_xrgb8888_bilinear_argb8888_alpha!(
+            span_xrgb8888_bilinear_argb8888_alpha,
+            pot_wrap,
+            z_le,
+            alpha_gt,
+            colour_modulate,
+            specular;
+        ),
         InteriorKernel::FastRgb565 => rust::span_fast_rgb565,
         InteriorKernel::General => rust::span_general_in_bounds,
     }
@@ -1389,7 +1405,7 @@ unsafe fn span_untextured_alpha_sse2<const Z_LE: bool, const ALPHA_GT: bool>(
     let n = depth.len().min(pixels.len() / 2);
     let n4 = n & !3;
     let depth_write = states.depth_write;
-    let alpha_ref = states.alpha_test.map_or(0, |(_, r)| r);
+    let alpha_ref = alpha_gt_ref(states);
     let d_ptr = depth.as_mut_ptr();
     let p_ptr = pixels.as_mut_ptr();
     if states.flat {
@@ -2050,7 +2066,7 @@ unsafe fn span_textured_modulate_blend_sse2<
     let zero = _mm_setzero_ps();
     let one = _mm_set1_ps(1.0);
     let alpha_combine = states.alpha;
-    let alpha_ref = states.alpha_test.map_or(0, |(_, r)| r);
+    let alpha_ref = alpha_gt_ref(states);
     let depth_write = states.depth_write;
     let can_skip_transparent =
         !ALPHA_GT && !depth_write && (BLEND == BLEND_ALPHA || BLEND == BLEND_ADDITIVE_ALPHA);
@@ -2430,6 +2446,553 @@ fn resolve_paletted8_keyed_blend(linear: bool, z_le: bool, flat: bool, additive:
     } else {
         go!(NearestPaletted8<true, true>)
     }
+}
+
+#[inline(always)]
+unsafe fn load_u32x4(ptr: *const u8) -> __m128i {
+    _mm_loadu_si128(ptr.cast())
+}
+
+#[inline(always)]
+unsafe fn store_u32x4(ptr: *mut u8, v: __m128i) {
+    _mm_storeu_si128(ptr.cast(), v);
+}
+
+#[inline(always)]
+unsafe fn read_u64_le(base: *const u8, offset: usize) -> u64 {
+    u64::from_le(core::ptr::read_unaligned(base.add(offset).cast::<u64>()))
+}
+
+#[inline(always)]
+unsafe fn unpack_xrgb8888_4(px: __m128i) -> (__m128, __m128, __m128) {
+    let mff = _mm_set1_epi32(0xff);
+    let inv255 = _mm_set1_ps(INV_255);
+    let r = _mm_mul_ps(
+        _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32::<16>(px), mff)),
+        inv255,
+    );
+    let g = _mm_mul_ps(
+        _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32::<8>(px), mff)),
+        inv255,
+    );
+    let b = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(px, mff)), inv255);
+    (r, g, b)
+}
+
+#[inline(always)]
+unsafe fn pack_xrgb8888_4(r: __m128, g: __m128, b: __m128) -> __m128i {
+    let zero = _mm_setzero_ps();
+    let one = _mm_set1_ps(1.0);
+    let v255 = _mm_set1_ps(255.0);
+    let half = _mm_set1_ps(0.5);
+
+    // `_mm_max_ps(NaN, 0.0) == 0.0` and `_mm_min_ps(0.0, 1.0) == 0.0`.
+    let rc = _mm_min_ps(_mm_max_ps(r, zero), one);
+    let gc = _mm_min_ps(_mm_max_ps(g, zero), one);
+    let bc = _mm_min_ps(_mm_max_ps(b, zero), one);
+
+    // Separate mul then add (ADR-0009: no FMA).
+    let ri = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(rc, v255), half));
+    let gi = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(gc, v255), half));
+    let bi = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(bc, v255), half));
+
+    _mm_or_si128(
+        _mm_or_si128(_mm_slli_epi32::<16>(ri), _mm_slli_epi32::<8>(gi)),
+        bi,
+    )
+}
+
+#[inline(always)]
+unsafe fn clamp_i32_sse2(v: __m128i, max_v: __m128i) -> __m128i {
+    let pos = _mm_andnot_si128(_mm_srai_epi32::<31>(v), v);
+    let gt = _mm_cmpgt_epi32(pos, max_v);
+    select_si128(gt, max_v, pos)
+}
+
+#[inline(always)]
+unsafe fn load_argb8888_pairs(
+    base: *const u8,
+    pitch: usize,
+    left: [usize; 4],
+    upper: [usize; 4],
+    lower: [usize; 4],
+) -> (__m128i, __m128i, __m128i, __m128i) {
+    let up0 = read_u64_le(base, upper[0] * pitch + left[0] * 4);
+    let up1 = read_u64_le(base, upper[1] * pitch + left[1] * 4);
+    let up2 = read_u64_le(base, upper[2] * pitch + left[2] * 4);
+    let up3 = read_u64_le(base, upper[3] * pitch + left[3] * 4);
+    let lo0 = read_u64_le(base, lower[0] * pitch + left[0] * 4);
+    let lo1 = read_u64_le(base, lower[1] * pitch + left[1] * 4);
+    let lo2 = read_u64_le(base, lower[2] * pitch + left[2] * 4);
+    let lo3 = read_u64_le(base, lower[3] * pitch + left[3] * 4);
+
+    let up01 = _mm_castsi128_ps(_mm_set_epi64x(up1 as i64, up0 as i64));
+    let up23 = _mm_castsi128_ps(_mm_set_epi64x(up3 as i64, up2 as i64));
+    let lo01 = _mm_castsi128_ps(_mm_set_epi64x(lo1 as i64, lo0 as i64));
+    let lo23 = _mm_castsi128_ps(_mm_set_epi64x(lo3 as i64, lo2 as i64));
+    (
+        _mm_castps_si128(_mm_shuffle_ps::<0x88>(up01, up23)),
+        _mm_castps_si128(_mm_shuffle_ps::<0xdd>(up01, up23)),
+        _mm_castps_si128(_mm_shuffle_ps::<0x88>(lo01, lo23)),
+        _mm_castps_si128(_mm_shuffle_ps::<0xdd>(lo01, lo23)),
+    )
+}
+
+#[inline(always)]
+unsafe fn load_argb8888_corners_scalar(
+    base: *const u8,
+    pitch: usize,
+    left: [usize; 4],
+    right: [usize; 4],
+    upper: [usize; 4],
+    lower: [usize; 4],
+) -> (__m128i, __m128i, __m128i, __m128i) {
+    let u = [
+        upper[0] * pitch,
+        upper[1] * pitch,
+        upper[2] * pitch,
+        upper[3] * pitch,
+    ];
+    let l = [
+        lower[0] * pitch,
+        lower[1] * pitch,
+        lower[2] * pitch,
+        lower[3] * pitch,
+    ];
+    let c00 = [
+        read_u32_le(base, u[0] + left[0] * 4),
+        read_u32_le(base, u[1] + left[1] * 4),
+        read_u32_le(base, u[2] + left[2] * 4),
+        read_u32_le(base, u[3] + left[3] * 4),
+    ];
+    let c10 = [
+        read_u32_le(base, u[0] + right[0] * 4),
+        read_u32_le(base, u[1] + right[1] * 4),
+        read_u32_le(base, u[2] + right[2] * 4),
+        read_u32_le(base, u[3] + right[3] * 4),
+    ];
+    let c01 = [
+        read_u32_le(base, l[0] + left[0] * 4),
+        read_u32_le(base, l[1] + left[1] * 4),
+        read_u32_le(base, l[2] + left[2] * 4),
+        read_u32_le(base, l[3] + left[3] * 4),
+    ];
+    let c11 = [
+        read_u32_le(base, l[0] + right[0] * 4),
+        read_u32_le(base, l[1] + right[1] * 4),
+        read_u32_le(base, l[2] + right[2] * 4),
+        read_u32_le(base, l[3] + right[3] * 4),
+    ];
+    (
+        _mm_loadu_si128(c00.as_ptr().cast()),
+        _mm_loadu_si128(c10.as_ptr().cast()),
+        _mm_loadu_si128(c01.as_ptr().cast()),
+        _mm_loadu_si128(c11.as_ptr().cast()),
+    )
+}
+
+#[inline(always)]
+unsafe fn bilinear_argb8888_load4<const POT: bool>(
+    tex: &PreparedTexture<'_>,
+    x0: __m128i,
+    y0: __m128i,
+) -> (__m128i, __m128i, __m128i, __m128i) {
+    debug_assert!(tex.in_bounds);
+    let base = tex.bytes.as_ptr();
+    let pitch = tex.pitch;
+    let one_i = _mm_set1_epi32(1);
+
+    if POT {
+        let mask_x = _mm_set1_epi32(tex.pot_x_mask);
+        let left_v = _mm_and_si128(x0, mask_x);
+        let at_seam = _mm_cmpeq_epi32(left_v, mask_x);
+        if _mm_movemask_ps(_mm_castsi128_ps(at_seam)) == 0 {
+            let mask_y = _mm_set1_epi32(tex.pot_y_mask);
+            let upper_v = _mm_and_si128(y0, mask_y);
+            let lower_v = _mm_and_si128(_mm_add_epi32(y0, one_i), mask_y);
+            return load_argb8888_pairs(
+                base,
+                pitch,
+                extract_u32x4_as_usize(left_v),
+                extract_u32x4_as_usize(upper_v),
+                extract_u32x4_as_usize(lower_v),
+            );
+        }
+        let (left, upper) = resolve_xy4::<true>(tex, x0, y0);
+        let (right, lower) =
+            resolve_xy4::<true>(tex, _mm_add_epi32(x0, one_i), _mm_add_epi32(y0, one_i));
+        return load_argb8888_corners_scalar(base, pitch, left, right, upper, lower);
+    }
+
+    if let (AxisWrap::Clamp(max_x), AxisWrap::Clamp(max_y)) = (tex.x_wrap, tex.y_wrap) {
+        let max_x_v = _mm_set1_epi32(max_x);
+        let max_y_v = _mm_set1_epi32(max_y);
+        let left_v = clamp_i32_sse2(x0, max_x_v);
+        let right_v = clamp_i32_sse2(_mm_add_epi32(x0, one_i), max_x_v);
+        let upper_v = clamp_i32_sse2(y0, max_y_v);
+        let lower_v = clamp_i32_sse2(_mm_add_epi32(y0, one_i), max_y_v);
+        let left = extract_u32x4_as_usize(left_v);
+        let upper = extract_u32x4_as_usize(upper_v);
+        let lower = extract_u32x4_as_usize(lower_v);
+        let adj = _mm_cmpeq_epi32(right_v, _mm_add_epi32(left_v, one_i));
+        if _mm_movemask_ps(_mm_castsi128_ps(adj)) == 0xf {
+            return load_argb8888_pairs(base, pitch, left, upper, lower);
+        }
+        let right = extract_u32x4_as_usize(right_v);
+        return load_argb8888_corners_scalar(base, pitch, left, right, upper, lower);
+    }
+
+    let (left, upper) = resolve_xy4::<false>(tex, x0, y0);
+    let (right, lower) =
+        resolve_xy4::<false>(tex, _mm_add_epi32(x0, one_i), _mm_add_epi32(y0, one_i));
+    load_argb8888_corners_scalar(base, pitch, left, right, upper, lower)
+}
+
+#[inline(always)]
+unsafe fn bilinear_argb8888_channel(c: [__m128i; 4], w: [__m128; 4], inv255: __m128) -> __m128 {
+    // Separate mul and add in exact (00, 10, 01, 11) order (ADR-0009: no FMA).
+    // `w[0] >= +0.0` and `c[0] >= +0.0` (or NaN), so `0.0 + t00 == t00` bit-for-bit.
+    let mut acc = _mm_mul_ps(w[0], _mm_mul_ps(_mm_cvtepi32_ps(c[0]), inv255));
+    acc = _mm_add_ps(
+        acc,
+        _mm_mul_ps(w[1], _mm_mul_ps(_mm_cvtepi32_ps(c[1]), inv255)),
+    );
+    acc = _mm_add_ps(
+        acc,
+        _mm_mul_ps(w[2], _mm_mul_ps(_mm_cvtepi32_ps(c[2]), inv255)),
+    );
+    _mm_add_ps(
+        acc,
+        _mm_mul_ps(w[3], _mm_mul_ps(_mm_cvtepi32_ps(c[3]), inv255)),
+    )
+}
+
+fn span_xrgb8888_bilinear_argb8888_alpha<
+    const POT: bool,
+    const Z_LE: bool,
+    const ALPHA_GT: bool,
+    const COLOUR_MODULATE: bool,
+    const SPECULAR: bool,
+>(
+    plan: &DrawPlan<'_>,
+    depth: &mut [f32],
+    pixels: &mut [u8],
+    value: &mut [f32; PLANES],
+    step: &[f32; PLANES],
+    flat: ([f32; 4], [f32; 3]),
+    states: &States,
+) {
+    let n = depth.len().min(pixels.len() / 4);
+    if n < 4 {
+        if n != 0 {
+            rust::span_xrgb8888_bilinear_argb8888_alpha::<
+                POT,
+                Z_LE,
+                ALPHA_GT,
+                COLOUR_MODULATE,
+                SPECULAR,
+            >(
+                plan,
+                &mut depth[..n],
+                &mut pixels[..n * 4],
+                value,
+                step,
+                flat,
+                states,
+            );
+        }
+        return;
+    }
+    // SAFETY: `x86_64` desktop targets always enable baseline SSE2, `n >= 4`
+    // guarantees `depth[..n]` and `pixels[..n * 4]` are valid for 4-pixel SIMD
+    // access, and `select_kernel` ensures `plan.texture` is in-bounds `Argb8888`.
+    unsafe {
+        span_xrgb8888_bilinear_argb8888_alpha_sse2::<POT, Z_LE, ALPHA_GT, COLOUR_MODULATE, SPECULAR>(
+            plan, depth, pixels, value, step, flat, states,
+        );
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+unsafe fn span_xrgb8888_bilinear_argb8888_alpha_sse2<
+    const POT: bool,
+    const Z_LE: bool,
+    const ALPHA_GT: bool,
+    const COLOUR_MODULATE: bool,
+    const SPECULAR: bool,
+>(
+    plan: &DrawPlan<'_>,
+    depth: &mut [f32],
+    pixels: &mut [u8],
+    value: &mut [f32; PLANES],
+    step: &[f32; PLANES],
+    flat: ([f32; 4], [f32; 3]),
+    states: &States,
+) {
+    let n = depth.len().min(pixels.len() / 4);
+    let n4 = n & !3;
+    let Some(tex) = plan.texture.as_ref() else {
+        debug_assert!(
+            false,
+            "Xrgb8888BilinearArgb8888Alpha requires a bound texture"
+        );
+        return;
+    };
+    let depth_write = states.depth_write;
+    let alpha_combine = states.alpha;
+    let need_diff_a = alpha_combine != Combine::Texture;
+    let alpha_ref = alpha_gt_ref(states);
+    let can_early_zero_alpha =
+        ALPHA_GT && matches!(alpha_combine, Combine::Texture | Combine::Modulate);
+
+    let half = _mm_set1_ps(0.5);
+    let one = _mm_set1_ps(1.0);
+    let inv255 = _mm_set1_ps(INV_255);
+    let width_f = _mm_set1_ps(tex.width_f);
+    let height_f = _mm_set1_ps(tex.height_f);
+    let mff = _mm_set1_epi32(0xff);
+    let zero_i = _mm_setzero_si128();
+    let all_ones = _mm_castsi128_ps(_mm_set1_epi32(-1));
+
+    let mut s0 = _mm_loadu_ps(value.as_ptr());
+    let d0 = _mm_loadu_ps(step.as_ptr());
+    let mut s1 = _mm_loadu_ps(value.as_ptr().add(4));
+    let d1 = _mm_loadu_ps(step.as_ptr().add(4));
+    let mut a_val = value[7];
+    let a_step = step[7];
+    let mut s2 = _mm_loadu_ps(value.as_ptr().add(8));
+    let d2 = _mm_loadu_ps(step.as_ptr().add(8));
+
+    let d_ptr = depth.as_mut_ptr();
+    let p_ptr = pixels.as_mut_ptr();
+    let mut i = 0;
+    while i < n4 {
+        let (p0, p1, p2, p3) = step4_raw(&mut s0, d0);
+        let q = if COLOUR_MODULATE {
+            step4_raw(&mut s1, d1)
+        } else {
+            (p0, p0, p0, p0)
+        };
+        let ca_only = if !COLOUR_MODULATE && need_diff_a {
+            let a0 = a_val;
+            a_val += a_step;
+            let a1 = a_val;
+            a_val += a_step;
+            let a2 = a_val;
+            a_val += a_step;
+            let a3 = a_val;
+            a_val += a_step;
+            _mm_set_ps(a3, a2, a1, a0)
+        } else {
+            p0
+        };
+        let r2 = if SPECULAR {
+            step4_raw(&mut s2, d2)
+        } else {
+            (p0, p0, p0, p0)
+        };
+
+        let t0 = _mm_unpacklo_ps(p0, p1);
+        let t2 = _mm_unpacklo_ps(p2, p3);
+        let (zv, dv, mut write_mask) = if Z_LE {
+            let zv = _mm_movelh_ps(t0, t2);
+            let dv = _mm_loadu_ps(d_ptr.add(i));
+            let z_mask = _mm_cmple_ps(zv, dv);
+            if _mm_movemask_ps(z_mask) == 0 {
+                i += 4;
+                continue;
+            }
+            (zv, dv, z_mask)
+        } else {
+            (p0, p0, all_ones)
+        };
+
+        let t1 = _mm_unpackhi_ps(p0, p1);
+        let t3 = _mm_unpackhi_ps(p2, p3);
+        let wv = _mm_movehl_ps(t2, t0);
+        let uv = _mm_movelh_ps(t1, t3);
+        let vv = _mm_movehl_ps(t3, t1);
+
+        let near = persp4(wv);
+        let u = _mm_mul_ps(uv, near);
+        let v = _mm_mul_ps(vv, near);
+        let x = _mm_sub_ps(_mm_mul_ps(u, width_f), half);
+        let y = _mm_sub_ps(_mm_mul_ps(v, height_f), half);
+        let (x0, fx) = bilinear_floor_frac_f32(x);
+        let (y0, fy) = bilinear_floor_frac_f32(y);
+        let inv_fx = _mm_sub_ps(one, fx);
+        let inv_fy = _mm_sub_ps(one, fy);
+        let w00 = _mm_mul_ps(inv_fx, inv_fy);
+        let w10 = _mm_mul_ps(fx, inv_fy);
+        let w01 = _mm_mul_ps(inv_fx, fy);
+        let w11 = _mm_mul_ps(fx, fy);
+
+        let (c00, c10, c01, c11) = bilinear_argb8888_load4::<POT>(tex, x0, y0);
+
+        if can_early_zero_alpha {
+            let any_a = _mm_or_si128(_mm_or_si128(c00, c10), _mm_or_si128(c01, c11));
+            let a_nonzero = _mm_cmpgt_epi32(_mm_srli_epi32::<24>(any_a), zero_i);
+            if _mm_movemask_ps(_mm_castsi128_ps(a_nonzero)) == 0 {
+                i += 4;
+                continue;
+            }
+        }
+
+        let ws = [w00, w10, w01, w11];
+        let ta = bilinear_argb8888_channel(
+            [
+                _mm_srli_epi32::<24>(c00),
+                _mm_srli_epi32::<24>(c10),
+                _mm_srli_epi32::<24>(c01),
+                _mm_srli_epi32::<24>(c11),
+            ],
+            ws,
+            inv255,
+        );
+
+        let diff_rgba = if COLOUR_MODULATE {
+            transpose4(q.0, q.1, q.2, q.3)
+        } else {
+            (p0, p0, p0, p0)
+        };
+        let sa = match alpha_combine {
+            Combine::Texture => ta,
+            Combine::Diffuse | Combine::Modulate | Combine::Add => {
+                let ca = if COLOUR_MODULATE {
+                    diff_rgba.3
+                } else {
+                    ca_only
+                };
+                combine_4(alpha_combine, ta, _mm_mul_ps(ca, near))
+            }
+        };
+
+        if ALPHA_GT {
+            let alpha_mask = alpha_gt_mask4(sa, alpha_ref);
+            write_mask = if Z_LE {
+                _mm_and_ps(write_mask, alpha_mask)
+            } else {
+                alpha_mask
+            };
+            if _mm_movemask_ps(write_mask) == 0 {
+                i += 4;
+                continue;
+            }
+        }
+
+        let tr = bilinear_argb8888_channel(
+            [
+                _mm_and_si128(_mm_srli_epi32::<16>(c00), mff),
+                _mm_and_si128(_mm_srli_epi32::<16>(c10), mff),
+                _mm_and_si128(_mm_srli_epi32::<16>(c01), mff),
+                _mm_and_si128(_mm_srli_epi32::<16>(c11), mff),
+            ],
+            ws,
+            inv255,
+        );
+        let tg = bilinear_argb8888_channel(
+            [
+                _mm_and_si128(_mm_srli_epi32::<8>(c00), mff),
+                _mm_and_si128(_mm_srli_epi32::<8>(c10), mff),
+                _mm_and_si128(_mm_srli_epi32::<8>(c01), mff),
+                _mm_and_si128(_mm_srli_epi32::<8>(c11), mff),
+            ],
+            ws,
+            inv255,
+        );
+        let tb = bilinear_argb8888_channel(
+            [
+                _mm_and_si128(c00, mff),
+                _mm_and_si128(c10, mff),
+                _mm_and_si128(c01, mff),
+                _mm_and_si128(c11, mff),
+            ],
+            ws,
+            inv255,
+        );
+
+        let (mut r, mut g, mut b) = if COLOUR_MODULATE {
+            let (cr, cg, cb, _) = diff_rgba;
+            (
+                _mm_mul_ps(tr, _mm_mul_ps(cr, near)),
+                _mm_mul_ps(tg, _mm_mul_ps(cg, near)),
+                _mm_mul_ps(tb, _mm_mul_ps(cb, near)),
+            )
+        } else {
+            (tr, tg, tb)
+        };
+
+        if SPECULAR {
+            let (sr, sg, sb, _) = transpose4(r2.0, r2.1, r2.2, r2.3);
+            r = _mm_min_ps(_mm_add_ps(r, _mm_mul_ps(sr, near)), one);
+            g = _mm_min_ps(_mm_add_ps(g, _mm_mul_ps(sg, near)), one);
+            b = _mm_min_ps(_mm_add_ps(b, _mm_mul_ps(sb, near)), one);
+        }
+
+        let px_at = p_ptr.add(i * 4);
+        let all_opaque = _mm_movemask_ps(_mm_cmpeq_ps(sa, one)) == 0xf;
+        if all_opaque {
+            let new_px = pack_xrgb8888_4(r, g, b);
+            if (Z_LE || ALPHA_GT) && _mm_movemask_ps(write_mask) != 0xf {
+                let old_px = load_u32x4(px_at);
+                store_u32x4(
+                    px_at,
+                    select_si128(_mm_castps_si128(write_mask), new_px, old_px),
+                );
+                if Z_LE && depth_write {
+                    _mm_storeu_ps(d_ptr.add(i), select_ps(write_mask, zv, dv));
+                }
+            } else {
+                store_u32x4(px_at, new_px);
+                if Z_LE && depth_write {
+                    _mm_storeu_ps(d_ptr.add(i), zv);
+                }
+            }
+        } else {
+            let old_px = load_u32x4(px_at);
+            let (ur, ug, ub) = unpack_xrgb8888_4(old_px);
+            let isa = _mm_sub_ps(one, sa);
+            let out_r = _mm_add_ps(_mm_mul_ps(r, sa), _mm_mul_ps(ur, isa));
+            let out_g = _mm_add_ps(_mm_mul_ps(g, sa), _mm_mul_ps(ug, isa));
+            let out_b = _mm_add_ps(_mm_mul_ps(b, sa), _mm_mul_ps(ub, isa));
+            let new_px = pack_xrgb8888_4(out_r, out_g, out_b);
+            if Z_LE || ALPHA_GT {
+                store_u32x4(
+                    px_at,
+                    select_si128(_mm_castps_si128(write_mask), new_px, old_px),
+                );
+                if Z_LE && depth_write {
+                    _mm_storeu_ps(d_ptr.add(i), select_ps(write_mask, zv, dv));
+                }
+            } else {
+                store_u32x4(px_at, new_px);
+            }
+        }
+        i += 4;
+    }
+
+    if n4 == n {
+        return;
+    }
+    _mm_storeu_ps(value.as_mut_ptr(), s0);
+    if COLOUR_MODULATE {
+        _mm_storeu_ps(value.as_mut_ptr().add(4), s1);
+    } else if need_diff_a {
+        value[7] = a_val;
+    }
+    if SPECULAR {
+        _mm_storeu_ps(value.as_mut_ptr().add(8), s2);
+    }
+    rust::span_xrgb8888_bilinear_argb8888_alpha::<POT, Z_LE, ALPHA_GT, COLOUR_MODULATE, SPECULAR>(
+        plan,
+        &mut depth[n4..n],
+        &mut pixels[n4 * 4..n * 4],
+        value,
+        step,
+        flat,
+        states,
+    );
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 //! - Exact IEEE-754 `1.0 / here[1]` perspective division (no approximate rcp);
 //! - Exact Q16 integer weights in `bilinear16`;
 //! - Separate multiply and add in blending, shading, and fog (no FMA);
-//! - Exact RGB565 rounding `(c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32`.
+//! - Exact RGB565 and XRGB8888 rounding `(c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32`.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -49,6 +49,23 @@ type SpanFn = fn(
     &States,
 );
 
+/// Dispatch the 32 monomorphizations of `span_xrgb8888_bilinear_argb8888_alpha`
+/// across `(pot_wrap, z_le, alpha_gt, colour_modulate, specular)` cleanly in
+/// one shared macro used by `rust`, `aarch64`, and `x86_64`.
+macro_rules! dispatch_xrgb8888_bilinear_argb8888_alpha {
+    ($fn:ident, $flag:expr $(, $rest:expr)*; $($const:literal),*) => {
+        if $flag {
+            super::dispatch_xrgb8888_bilinear_argb8888_alpha!($fn $(, $rest)*; $($const,)* true)
+        } else {
+            super::dispatch_xrgb8888_bilinear_argb8888_alpha!($fn $(, $rest)*; $($const,)* false)
+        }
+    };
+    ($fn:ident; $($const:literal),*) => {
+        $fn::<$($const),*>
+    };
+}
+pub(super) use dispatch_xrgb8888_bilinear_argb8888_alpha;
+
 #[inline(always)]
 fn unpack_rgb565(lo: u8, hi: u8) -> [f32; 4] {
     let v = u32::from(u16::from_le_bytes([lo, hi]));
@@ -66,6 +83,45 @@ fn pack_rgb565_rgb(r: f32, g: f32, b: f32) -> [u8; 2] {
     let g = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     let b = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     ((((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)) as u16).to_le_bytes()
+}
+
+#[inline(always)]
+pub(super) fn unpack_xrgb8888(px: [u8; 4]) -> [f32; 4] {
+    [
+        f32::from(px[2]) * INV_255,
+        f32::from(px[1]) * INV_255,
+        f32::from(px[0]) * INV_255,
+        1.0,
+    ]
+}
+
+#[inline(always)]
+pub(super) fn pack_xrgb8888_rgb(r: f32, g: f32, b: f32) -> [u8; 4] {
+    let r = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    [b as u8, g as u8, r as u8, 0]
+}
+
+/// Normalize `Compare::Always` and `Compare::GreaterEqual(0)` to `None`
+/// (always passes for `u8`), and `Compare::GreaterEqual(r)` (`r > 0`) to
+/// `Compare::Greater(r - 1)` (bit-identical for `u8`).
+#[inline(always)]
+pub(super) fn normalize_alpha_test(test: Option<(Compare, u8)>) -> Option<(Compare, u8)> {
+    match test {
+        Some((Compare::Always, _)) | Some((Compare::GreaterEqual, 0)) => None,
+        Some((Compare::GreaterEqual, r)) => Some((Compare::Greater, r - 1)),
+        other => other,
+    }
+}
+
+/// Threshold `r` for a normalized `Compare::Greater(r)` alpha test.
+#[inline(always)]
+pub(super) fn alpha_gt_ref(states: &States) -> u8 {
+    match normalize_alpha_test(states.alpha_test) {
+        Some((Compare::Greater, r)) => r,
+        _ => 0,
+    }
 }
 
 #[inline(always)]
@@ -219,6 +275,17 @@ impl<'a> PreparedTexture<'a> {
     }
 
     #[inline(always)]
+    pub(super) fn read_u32_in_bounds(&self, x: usize, y: usize) -> u32 {
+        let at = y * self.pitch + x * 4;
+        u32::from_le_bytes([
+            self.bytes[at],
+            self.bytes[at + 1],
+            self.bytes[at + 2],
+            self.bytes[at + 3],
+        ])
+    }
+
+    #[inline(always)]
     fn read_u16_checked(&self, x: usize, y: usize) -> u32 {
         let at = y * self.pitch + x * 2;
         self.bytes
@@ -298,13 +365,7 @@ impl<'a> PreparedTexture<'a> {
                 )
             }
             TexFormat::Xrgb8888 => {
-                let at = y * self.pitch + x * 4;
-                let v = u32::from_le_bytes([
-                    self.bytes[at],
-                    self.bytes[at + 1],
-                    self.bytes[at + 2],
-                    self.bytes[at + 3],
-                ]);
+                let v = self.read_u32_in_bounds(x, y);
                 let keyed = self.active_key == Some(v);
                 (
                     [
@@ -317,13 +378,7 @@ impl<'a> PreparedTexture<'a> {
                 )
             }
             TexFormat::Argb8888 => {
-                let at = y * self.pitch + x * 4;
-                let v = u32::from_le_bytes([
-                    self.bytes[at],
-                    self.bytes[at + 1],
-                    self.bytes[at + 2],
-                    self.bytes[at + 3],
-                ]);
+                let v = self.read_u32_in_bounds(x, y);
                 let keyed = self.active_key == Some(v);
                 (
                     [
@@ -357,8 +412,14 @@ impl<'a> PreparedTexture<'a> {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (((x - x0) * 256.0) as u32, ((y - y0) * 256.0) as u32);
         let (x0, y0) = (x0 as i32, y0 as i32);
-        let (left, right) = (self.x_wrap.resolve(x0), self.x_wrap.resolve(x0 + 1));
-        let (upper, lower) = (self.y_wrap.resolve(y0), self.y_wrap.resolve(y0 + 1));
+        let (left, right) = (
+            self.x_wrap.resolve(x0),
+            self.x_wrap.resolve(x0.wrapping_add(1)),
+        );
+        let (upper, lower) = (
+            self.y_wrap.resolve(y0),
+            self.y_wrap.resolve(y0.wrapping_add(1)),
+        );
         let w00 = (256 - fx) * (256 - fy);
         let w10 = fx * (256 - fy);
         let w01 = (256 - fx) * fy;
@@ -517,8 +578,14 @@ impl<'a> PreparedTexture<'a> {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let (x0, y0) = (x0 as i32, y0 as i32);
-        let (left, right) = (self.x_wrap.resolve(x0), self.x_wrap.resolve(x0 + 1));
-        let (upper, lower) = (self.y_wrap.resolve(y0), self.y_wrap.resolve(y0 + 1));
+        let (left, right) = (
+            self.x_wrap.resolve(x0),
+            self.x_wrap.resolve(x0.wrapping_add(1)),
+        );
+        let (upper, lower) = (
+            self.y_wrap.resolve(y0),
+            self.y_wrap.resolve(y0.wrapping_add(1)),
+        );
         let mut out = [0.0; 4];
         let mut keyed = 0.0;
         for (tx, ty, weight) in [
@@ -611,6 +678,13 @@ pub(super) enum InteriorKernel {
         flat: bool,
         additive: bool,
     },
+    Xrgb8888BilinearArgb8888Alpha {
+        pot_wrap: bool,
+        z_le: bool,
+        alpha_gt: bool,
+        colour_modulate: bool,
+        specular: bool,
+    },
     FastRgb565,
     General,
 }
@@ -642,17 +716,13 @@ impl<'a> DrawPlan<'a> {
         states: &States,
     ) -> Self {
         let pixel_channels = Channels::of(target_format);
-        let target_rgb565 = target_format == PixelFormat::RGB565;
         let prepared_tex = texture.map(|t| PreparedTexture::new(t, states.colour_key));
 
         let effective_depth_test = match states.depth_test {
             Some(Compare::Always) => None,
             other => other,
         };
-        let effective_alpha_test = match states.alpha_test {
-            Some((Compare::Always, _)) => None,
-            other => other,
-        };
+        let effective_alpha_test = normalize_alpha_test(states.alpha_test);
 
         let need_z = effective_depth_test.is_some() || states.depth_write;
         let blend_uses_src_alpha = states.blend.is_some_and(|(s, d)| {
@@ -697,7 +767,7 @@ impl<'a> DrawPlan<'a> {
             0
         };
 
-        let kernel = select_kernel(target_rgb565, prepared_tex.as_ref(), states);
+        let kernel = select_kernel(target_format, prepared_tex.as_ref(), states);
         let draw_span = resolve_span_fn(kernel);
 
         let mut palette_f32 = core::mem::MaybeUninit::<[[f32; 4]; 256]>::uninit();
@@ -808,13 +878,10 @@ fn is_specialized_tex_format(format: TexFormat) -> bool {
 }
 
 fn select_kernel(
-    target_rgb565: bool,
+    target_format: PixelFormat,
     tex: Option<&PreparedTexture<'_>>,
     states: &States,
 ) -> InteriorKernel {
-    if !target_rgb565 {
-        return InteriorKernel::General;
-    }
     let effective_depth_test = match states.depth_test {
         Some(Compare::Always) => None,
         other => other,
@@ -824,11 +891,39 @@ fn select_kernel(
     let z_none = effective_depth_test.is_none() && !states.depth_write;
     let z_supported = z_le || z_none;
 
-    let mut effective_alpha_test = match states.alpha_test {
-        Some((Compare::Always, _)) => None,
-        other => other,
-    };
+    let mut effective_alpha_test = normalize_alpha_test(states.alpha_test);
     let mut effective_blend = states.blend;
+
+    if target_format == PixelFormat::XRGB8888 {
+        let no_alpha_test = effective_alpha_test.is_none();
+        let alpha_gt = matches!(effective_alpha_test, Some((Compare::Greater, _)));
+        if let Some(t) = tex {
+            if t.in_bounds
+                && t.format == TexFormat::Argb8888
+                && t.active_key.is_none()
+                && states.linear
+                && !states.flat
+                && states.fog.is_none()
+                && z_supported
+                && (no_alpha_test || alpha_gt)
+                && effective_blend == Some((Blend::SourceAlpha, Blend::InverseSourceAlpha))
+                && matches!(states.colour, Combine::Texture | Combine::Modulate)
+            {
+                return InteriorKernel::Xrgb8888BilinearArgb8888Alpha {
+                    pot_wrap: t.both_pot_wrap,
+                    z_le,
+                    alpha_gt,
+                    colour_modulate: states.colour == Combine::Modulate,
+                    specular: states.specular,
+                };
+            }
+        }
+        return InteriorKernel::General;
+    }
+
+    if target_format != PixelFormat::RGB565 {
+        return InteriorKernel::General;
+    }
 
     // An in-bounds opaque texture with `alpha == Combine::Texture` guarantees `colour[3] == 1.0`
     // (`alpha_u8 == 255`) on every pixel: any alpha test satisfied by 255 is a no-op, and
@@ -2948,6 +3043,437 @@ mod tests {
                     &format!("{name}/{elabel}"),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn xrgb8888_bilinear_argb8888_alpha_matches_general_and_simd() {
+        const ARGB8888: PixelFormat = PixelFormat {
+            bits: 32,
+            masks: [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000],
+        };
+
+        let mut seed = 0x51a7_9b3du32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 8x8 ARGB8888 texture with row 0 all-transparent (alpha = 0x00),
+        // row 1 all-opaque (alpha = 0xff), row 2 boundary alpha (0x00/0x01),
+        // and rows 3..8 pseudo-random RGBA (including 0x00, 0x01, 0x80, 0xff).
+        let pitch8 = 8 * 4 + 8; // non-tight pitch to exercise row stride
+        let mut tex8_bytes = vec![0u8; 8 * pitch8];
+        for y in 0..8 {
+            for x in 0..8 {
+                let r = (next_u32() >> 24) as u8;
+                let g = (next_u32() >> 24) as u8;
+                let b = (next_u32() >> 24) as u8;
+                let a = match y {
+                    0 => 0x00,
+                    1 => 0xff,
+                    2 => {
+                        if x % 2 == 0 {
+                            0x00
+                        } else {
+                            0x01
+                        }
+                    }
+                    _ => match (x + y) % 5 {
+                        0 => 0x00,
+                        1 => 0xff,
+                        2 => 0x80,
+                        _ => (next_u32() >> 24) as u8,
+                    },
+                };
+                let at = y * pitch8 + x * 4;
+                tex8_bytes[at..at + 4].copy_from_slice(&[b, g, r, a]);
+            }
+        }
+        let tex_pot = Texture {
+            bytes: &tex8_bytes,
+            width: 8,
+            height: 8,
+            pitch: pitch8 as u32,
+            format: ARGB8888,
+            palette: None,
+            colour_key: None,
+            clamp: [false, false],
+        };
+        let tex_clamp = Texture {
+            clamp: [true, true],
+            ..tex_pot
+        };
+        let tex_mixed_clamp = Texture {
+            clamp: [true, false],
+            ..tex_pot
+        };
+        let tex_npot_bytes: Vec<u8> = (0..6 * (6 * 4 + 4))
+            .map(|_| (next_u32() >> 24) as u8)
+            .collect();
+        let tex_npot = Texture {
+            bytes: &tex_npot_bytes,
+            width: 6,
+            height: 6,
+            pitch: 6 * 4 + 4,
+            format: ARGB8888,
+            palette: None,
+            colour_key: None,
+            clamp: [false, false],
+        };
+        let tex_1x1_bytes = [0x22u8, 0x77, 0xee, 0x80];
+        let tex_1x1 = Texture {
+            bytes: &tex_1x1_bytes,
+            width: 1,
+            height: 1,
+            pitch: 4,
+            format: ARGB8888,
+            palette: None,
+            colour_key: None,
+            clamp: [false, false],
+        };
+        let tex_1x1_clamp = Texture {
+            clamp: [true, true],
+            ..tex_1x1
+        };
+
+        let base_blend = Some((Blend::SourceAlpha, Blend::InverseSourceAlpha));
+        let cases: &[(&str, &Texture<'_>, States)] = &[
+            (
+                "pot_noz_ge1_tex_mod_spec",
+                &tex_pot,
+                States {
+                    depth_test: None,
+                    depth_write: false,
+                    colour: Combine::Texture,
+                    alpha: Combine::Modulate,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_zle_ge1_mod_tex_spec",
+                &tex_pot,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_noz_ge1_mod_tex_spec",
+                &tex_pot,
+                States {
+                    depth_test: None,
+                    depth_write: false,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "clamp_zle_ge1_mod_tex_spec",
+                &tex_clamp,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "mixed_clamp_zle_ge1_mod_tex_spec",
+                &tex_mixed_clamp,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "npot_zle_ge1_mod_tex_nospec",
+                &tex_npot,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: false,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: false,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_zle_ge1_tex_tex_spec",
+                &tex_pot,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Texture,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_zle_noat_mod_mod_nospec",
+                &tex_pot,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Modulate,
+                    linear: true,
+                    alpha_test: None,
+                    blend: base_blend,
+                    specular: false,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_noz_ge0_mod_diff_spec",
+                &tex_pot,
+                States {
+                    depth_test: None,
+                    depth_write: false,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Diffuse,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 0)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_zle_gt127_tex_add_spec",
+                &tex_pot,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Texture,
+                    alpha: Combine::Add,
+                    linear: true,
+                    alpha_test: Some((Compare::Greater, 127)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "1x1_zle_ge1_mod_tex_spec",
+                &tex_1x1,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "1x1_clamp_zle_ge1_mod_tex_spec",
+                &tex_1x1_clamp,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 1)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+            (
+                "pot_zle_ge255_mod_tex_spec",
+                &tex_pot,
+                States {
+                    depth_test: Some(Compare::LessEqual),
+                    depth_write: true,
+                    colour: Combine::Modulate,
+                    alpha: Combine::Texture,
+                    linear: true,
+                    alpha_test: Some((Compare::GreaterEqual, 255)),
+                    blend: base_blend,
+                    specular: true,
+                    ..States::default()
+                },
+            ),
+        ];
+
+        let value: [f32; PLANES] = [
+            0.35, 1.0, -0.25, -0.1, 0.85, 0.60, 0.72, 0.90, 0.05, 0.12, 0.08, 0.0,
+        ];
+        let step: [f32; PLANES] = [
+            0.004, 0.006, 0.11, 0.073, -0.009, 0.007, -0.005, -0.011, 0.003, -0.002, 0.004, 0.0,
+        ];
+        let flat = ([0.8, 0.6, 0.4, 0.5], [0.1, 0.05, 0.02]);
+
+        for (name, tex, states) in cases {
+            let plan = DrawPlan::new(PixelFormat::XRGB8888, Some(tex), states);
+            assert!(
+                !matches!(plan.kernel, InteriorKernel::General),
+                "{name} should use specialized XRGB8888 BilinearArgb8888 kernel, got {:?}",
+                plan.kernel
+            );
+
+            for len in 0..=65 {
+                let depth: Vec<f32> = (0..len)
+                    .map(|i| match i % 5 {
+                        0 => 0.1,
+                        1 => f32::NAN,
+                        _ => 0.9,
+                    })
+                    .collect();
+                let pixels: Vec<u8> = (0..len * 4).map(|i| (i * 53 + 17) as u8).collect();
+                assert_matches_general(
+                    &plan,
+                    &plan,
+                    &depth,
+                    &pixels,
+                    len % 8,
+                    value,
+                    step,
+                    flat,
+                    states,
+                    &format!("{name}/len={len}"),
+                );
+            }
+
+            // Edge values: all-transparent row 0, all-opaque row 1, boundary alpha row 2,
+            // right/bottom seams, negative zero, NaN, and ±inf coordinates.
+            for (elabel, u0, v0, du, rhw0, a0) in [
+                ("all_transparent_row0", 0.125, 0.0625, 0.125, 1.0, 1.0),
+                ("all_opaque_row1", 0.125, 0.1875, 0.125, 1.0, 1.0),
+                ("boundary_alpha_row2", 0.0625, 0.3125, 0.03125, 1.0, 1.0),
+                ("seam_wrap_right_bottom", 0.9375, 0.9375, 0.0625, 1.0, 0.75),
+                ("neg_zero_uv", -0.0, -0.0, 0.0, 1.0, 1.0),
+                ("nan_uv", f32::NAN, 0.1875, 0.05, 1.0, 1.0),
+                ("inf_uv", f32::INFINITY, f32::NEG_INFINITY, 0.0, 1.0, 1.0),
+                ("zero_rhw", 0.25, 0.25, 0.1, 0.0, 1.0),
+                ("zero_diffuse_alpha", 0.125, 0.1875, 0.125, 1.0, 0.0),
+                ("huge_uv_out_of_i32", 1.0e12, -1.0e12, 0.0, 1.0, 1.0),
+            ] {
+                let mut ev = value;
+                let mut es = step;
+                ev[1] = rhw0;
+                ev[2] = u0;
+                ev[3] = v0;
+                ev[7] = a0;
+                es[1] = 0.0;
+                es[2] = du;
+                es[3] = 0.0;
+                es[7] = 0.0;
+                let depth = vec![0.9f32; 16];
+                let pixels: Vec<u8> = (0..64).map(|i| (i * 37 + 11) as u8).collect();
+                assert_matches_general(
+                    &plan,
+                    &plan,
+                    &depth,
+                    &pixels,
+                    3,
+                    ev,
+                    es,
+                    flat,
+                    states,
+                    &format!("{name}/{elabel}"),
+                );
+            }
+        }
+
+        // Verify normalized `Compare::GreaterEqual(0 | 1 | 255)` also matches
+        // `span_general_in_bounds` across existing RGB565 `UntexturedAlpha` and
+        // `TexturedModulateBlend` kernels.
+        const ARGB4444: PixelFormat = PixelFormat {
+            bits: 16,
+            masks: [0x0f00, 0x00f0, 0x000f, 0xf000],
+        };
+        let tex4444_bytes: Vec<u8> = (0..8 * 8 * 2).map(|_| (next_u32() >> 24) as u8).collect();
+        let tex4444 = Texture {
+            bytes: &tex4444_bytes,
+            width: 8,
+            height: 8,
+            pitch: 16,
+            format: ARGB4444,
+            palette: None,
+            colour_key: None,
+            clamp: [false, false],
+        };
+        for &(rlabel, tex_opt, at_ref) in &[
+            ("rgb565_untextured_ge0", None, 0u8),
+            ("rgb565_untextured_ge1", None, 1u8),
+            ("rgb565_untextured_ge255", None, 255u8),
+            ("rgb565_textured_ge0", Some(&tex4444), 0u8),
+            ("rgb565_textured_ge1", Some(&tex4444), 1u8),
+            ("rgb565_textured_ge255", Some(&tex4444), 255u8),
+        ] {
+            let states = States {
+                depth_test: Some(Compare::LessEqual),
+                depth_write: true,
+                colour: if tex_opt.is_some() {
+                    Combine::Modulate
+                } else {
+                    Combine::Diffuse
+                },
+                alpha: if tex_opt.is_some() {
+                    Combine::Modulate
+                } else {
+                    Combine::Diffuse
+                },
+                linear: true,
+                alpha_test: Some((Compare::GreaterEqual, at_ref)),
+                blend: base_blend,
+                ..States::default()
+            };
+            let plan = DrawPlan::new(PixelFormat::RGB565, tex_opt, &states);
+            assert!(
+                !matches!(
+                    plan.kernel,
+                    InteriorKernel::FastRgb565 | InteriorKernel::General
+                ),
+                "{rlabel} should route to specialized RGB565 kernel, got {:?}",
+                plan.kernel
+            );
+            let depth = vec![0.9f32; 19];
+            let pixels: Vec<u8> = (0..19 * 2).map(|i| (i * 41 + 3) as u8).collect();
+            assert_matches_general(
+                &plan, &plan, &depth, &pixels, 1, value, step, flat, &states, rlabel,
+            );
         }
     }
 }

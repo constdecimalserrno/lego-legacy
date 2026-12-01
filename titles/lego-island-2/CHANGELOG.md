@@ -5,6 +5,10 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-11-30
 
+ADR-0009 Layer-2 bit-exact parity gate (`titles/lego-island-2/tests/lego_island_2.rs`, #434), running on `lego-legacy-core` `=2.0.0`:
+
+- Adds `first_light_and_hub_match_pure_rust_tier_bit_exact`, replaying both `first-light.route` and `lego-island-hub.route` under `LEGO_LEGACY_ARCH=rust` beside the native SIMD/assembly tier and asserting bit-exact `outcome`, `cursor`, `flips`, `declared_millis`, `Machine::state_digest()`, 32-bit `XRGB8888` rendered frames, mixed PCM audio blocks, and persisted `Save00.lgo` bytes.
+
 Agent play calibration, complete `AGENTS.md` playbook, and real-disc headless + `/watch` WS v2 cursor alignment proof (`titles/lego-island-2`, #433), running on `lego-legacy-core` `=2.0.0`:
 
 - **Calibrated `pointer_speed` & `TitleGuide` (`titles/lego-island-2/src/lib.rs`):** Sets `pointer_speed: (256.0 / 640.0, 192.0 / 480.0)` (`(0.4, 0.4)`, exact inverse of `LEGO Island 2.exe`'s default `2.5x` DirectInput8 mouse scaling `(setting[0x14]=45 + 5) * 0.05` at `0x0041f5a2`) and `guide.mouse_mode: MouseMode::RelativeSteered { virtual_span: (256, 192), recenter: (200, 100), start_corner: (200, 100) }` matching `ClientToScreen` + `SetCursorPos(200, 100)` (`0x0041f9cf`), `[0x00899850, 0x00899854]` `(200, 100)` origin, and `SetCursor(NULL)` + `ShowCursor(FALSE)` (`pointer_shown == false`, `cursor_blank == true`, `cursor_visible == true`). Populates full `TitleGuide` controls (including `F10` screenshot), menu hotspots, hazards (`-12 px` menu hitbox offset, `> 4 px` hover-activation deadzone, `[0..600, 0..440]` clamp, sensitivity/resolution calibration, frozen menu cursor during 3D play), all 7 save slots (`_data\Save00.lgo`..`Save06.lgo`, `_data\SaveDef.lgo`, `_data\Settings.set`), and 5 progression goals (`boot-main-menu`, `lego-island-hub-and-save`, `skate-park-minigame`, `pizza-delivery`, `defeat-brickster`), with unit tests for `/api/meta`, `/api/controls`, `/api/goals`, and `ControlBus`. Strictly outside guest state with zero `core/` changes and zero route drift.

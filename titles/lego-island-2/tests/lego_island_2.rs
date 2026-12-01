@@ -216,7 +216,7 @@ fn first_light() -> Option<&'static testkit::Ran> {
         scratch,
         &LEGO_ISLAND_2,
         &cli,
-        &[260, 2_050, 2_100, 2_142],
+        FIRST_LIGHT_PARITY_FLIPS,
         FIRST_LIGHT_BUDGET,
     )
 }
@@ -1071,7 +1071,7 @@ fn hub_run() -> Option<&'static HubRun> {
             ..Cli::default()
         };
         let ran = testkit::run_on(
-            Headless::new().keeping(&[8_600, 8_675, 8_920, 10_615, 11_240]),
+            Headless::new().keeping(HUB_PARITY_FLIPS),
             &LEGO_ISLAND_2,
             &cli,
             HUB_BUDGET,
@@ -1257,4 +1257,172 @@ fn lego_island_hub_mid_skate_park_snapshot_round_trips_bit_exact() {
             audio_flips: &hub.ran.host.audio_flips,
         },
     );
+}
+
+const FIRST_LIGHT_PARITY_FLIPS: &[u64] = &[260, 2_050, 2_100, 2_142];
+const HUB_PARITY_FLIPS: &[u64] = &[8_600, 8_675, 8_920, 10_615, 11_240];
+
+fn hash_audio_blocks(blocks: &[Vec<i16>]) -> String {
+    let mut hasher = hash::Sha256::new();
+    for block in blocks {
+        hasher.update(&(block.len() as u64).to_le_bytes());
+        for &sample in block {
+            hasher.update(&sample.to_le_bytes());
+        }
+    }
+    hash::hex(&hasher.finish())
+}
+
+fn format_arch_summary(
+    route_name: &str,
+    ran: &testkit::Ran,
+    kept_flips: &[u64],
+    save_hash: &str,
+) -> String {
+    let mut frame_hashes = Vec::with_capacity(kept_flips.len());
+    for &flip in kept_flips {
+        let frame = ran
+            .host
+            .frame(flip)
+            .unwrap_or_else(|| panic!("{route_name}: flip {flip} kept"));
+        frame_hashes.push(format!("{flip}:{}", hash::sha256_hex(&frame.pixels)));
+    }
+    let audio_hash = hash_audio_blocks(&ran.host.audio_blocks);
+    format!(
+        "ARCH_SUMMARY|{route_name}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+        ran.finish.outcome,
+        ran.finish.cursor,
+        ran.finish.flips,
+        ran.finish.declared_millis,
+        ran.digest,
+        frame_hashes.join(","),
+        audio_hash,
+        save_hash,
+    )
+}
+
+fn run_route_arch_summary(route_name: &str, budget: u64, kept_flips: &[u64]) -> String {
+    let data_root = TempDir::new(&format!("arch-{route_name}"));
+    let ran = testkit::run_on(
+        Headless::new().keeping(kept_flips),
+        &LEGO_ISLAND_2,
+        &Cli {
+            route: Some(route_path(route_name)),
+            data_root: Some(data_root.path().to_path_buf()),
+            trace: Trace::Off,
+            ..Cli::default()
+        },
+        budget,
+    );
+    ran.assert_exited(0);
+    let save_hash = if route_name == "lego-island-hub.route" {
+        hash::sha256_hex(&read_save00(data_root.path()))
+    } else {
+        "none".to_owned()
+    };
+    format_arch_summary(route_name, &ran, kept_flips, &save_hash)
+}
+
+/// ADR-0009 Layer 2 parity: replaying `first-light.route` and
+/// `lego-island-hub.route` under `LEGO_LEGACY_ARCH=rust` produces the exact
+/// same outcome, cursor, flips, declared milliseconds, `Machine::state_digest()`,
+/// rendered 32-bit frames, mixed PCM audio, and `Save00.lgo` bytes as the
+/// native SIMD/assembly tier (#434).
+#[test]
+fn first_light_and_hub_match_pure_rust_tier_bit_exact() {
+    if let Ok(route_name) = std::env::var("LI2_ARCH_PARITY_CHILD") {
+        assert!(
+            lego_legacy_core::arch::use_rust(),
+            "parity child must execute on LEGO_LEGACY_ARCH=rust"
+        );
+        if !scratch() {
+            return;
+        }
+        let (budget, kept_flips) = match route_name.as_str() {
+            "first-light.route" => (FIRST_LIGHT_BUDGET, FIRST_LIGHT_PARITY_FLIPS),
+            "lego-island-hub.route" => (HUB_BUDGET, HUB_PARITY_FLIPS),
+            other => panic!("unexpected parity route {other}"),
+        };
+        println!(
+            "\n{}",
+            run_route_arch_summary(&route_name, budget, kept_flips)
+        );
+        return;
+    }
+
+    if !scratch() {
+        return;
+    }
+    if lego_legacy_core::arch::use_rust() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        panic!("resolve current test executable path");
+    };
+    let spawn_rust_child = |route_name: &str| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "first_light_and_hub_match_pure_rust_tier_bit_exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("LEGO_LEGACY_ARCH", "rust")
+        .env("LI2_ARCH_PARITY_CHILD", route_name)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => panic!("spawn pure-Rust parity child for {route_name}: {err}"),
+        }
+    };
+    let fl_child = spawn_rust_child("first-light.route");
+    let hub_child = spawn_rust_child("lego-island-hub.route");
+
+    let Some(fl_baseline) = first_light() else {
+        panic!("disc already verified by scratch()");
+    };
+    let fl_native = format_arch_summary(
+        "first-light.route",
+        fl_baseline,
+        FIRST_LIGHT_PARITY_FLIPS,
+        "none",
+    );
+    let Some(hub_baseline) = hub_run() else {
+        panic!("disc already verified by scratch()");
+    };
+    let hub_native = format_arch_summary(
+        "lego-island-hub.route",
+        &hub_baseline.ran,
+        HUB_PARITY_FLIPS,
+        &hash::sha256_hex(&hub_baseline.save00),
+    );
+
+    for (route_name, native_summary, child) in [
+        ("first-light.route", fl_native, fl_child),
+        ("lego-island-hub.route", hub_native, hub_child),
+    ] {
+        let output = match child.wait_with_output() {
+            Ok(out) => out,
+            Err(err) => panic!("wait for parity child ({route_name}): {err}"),
+        };
+        assert!(
+            output.status.success(),
+            "pure-Rust parity child failed for {route_name}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rust_summary = stdout
+            .lines()
+            .find_map(|line| line.find("ARCH_SUMMARY|").map(|idx| &line[idx..]))
+            .unwrap_or_else(|| {
+                panic!("missing ARCH_SUMMARY line for {route_name} in stdout:\n{stdout}")
+            });
+        assert_eq!(
+            native_summary, rust_summary,
+            "native SIMD/asm vs LEGO_LEGACY_ARCH=rust parity mismatch on {route_name}"
+        );
+    }
 }

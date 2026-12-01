@@ -6,30 +6,32 @@
 //! - Separate rounded `vmulq_f32` and `vaddq_f32` (no FMA);
 //! - Algebraically exact separable 16-bit integer bilinear (`vmlaq_s16` / `vmlal_s16`) with
 //!   paired 32-bit non-seam loads;
-//! - Exact IEEE-754 `vrndaq_f32` round-half-away-from-zero for `alpha_test == Greater`;
-//! - Exact float RGB565 packing matching `(c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32`;
+//! - Exact IEEE-754 `vrndaq_f32` round-half-away-from-zero for `alpha_test == Greater`
+//!   (and normalized `GreaterEqual`);
+//! - Exact float RGB565 and XRGB8888 packing matching `(c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32`;
 //! - Early `n < 4` exit and `#[inline(always)]` `0..3` pixel scalar tails delegated to `rust.rs`.
 
 use core::arch::aarch64::{
     float32x4_t, int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint32x4_t, vaddq_f32,
-    vaddq_s32, vandq_s32, vandq_u16, vandq_u32, vbsl_u16, vbslq_f32, vceqq_f32, vceqq_s32,
-    vceqq_u32, vcgtq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcombine_s16, vcvtq_f32_s32,
+    vaddq_s32, vandq_s32, vandq_u16, vandq_u32, vbsl_u16, vbslq_f32, vbslq_u32, vceqq_f32,
+    vceqq_s32, vceqq_u32, vcgtq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcombine_s16, vcvtq_f32_s32,
     vcvtq_f32_u32, vcvtq_s32_f32, vcvtq_u32_f32, vdivq_f32, vdup_n_u16, vdup_n_u64, vdupq_n_f32,
     vdupq_n_s32, vdupq_n_u16, vdupq_n_u32, vget_high_s16, vget_lane_u64, vget_low_s16,
-    vgetq_lane_s32, vgetq_lane_u32, vld1q_f32, vmaxnmq_f32, vmaxvq_u32, vminnmq_f32, vminvq_u32,
-    vmlal_s16, vmlaq_s16, vmovl_u16, vmovn_u32, vmulq_f32, vmulq_laneq_f32, vmvnq_u32, vorrq_u32,
-    vreinterpret_s16_u16, vreinterpret_u16_u64, vreinterpret_u64_u16, vreinterpretq_f32_f64,
-    vreinterpretq_f32_u32, vreinterpretq_f64_f32, vreinterpretq_s16_u16, vreinterpretq_u16_u32,
-    vreinterpretq_u32_f32, vreinterpretq_u32_s32, vrndaq_f32, vrndmq_f32, vset_lane_u16,
-    vsetq_lane_f32, vsetq_lane_u16, vsetq_lane_u32, vshll_n_s16, vshlq_n_s16, vshlq_n_u32,
-    vshrq_n_u16, vshrq_n_u32, vst1q_f32, vsub_s16, vsubq_f32, vsubq_s16, vtrn1q_f32, vtrn1q_f64,
-    vtrn2q_f32, vtrn2q_f64, vuzp1q_u16, vuzp2q_u16,
+    vgetq_lane_s32, vgetq_lane_u32, vld1q_f32, vld1q_u32, vld1q_u64, vmaxnmq_f32, vmaxq_s32,
+    vmaxvq_u32, vminnmq_f32, vminq_s32, vminvq_u32, vmlal_s16, vmlaq_s16, vmovl_u16, vmovn_u32,
+    vmulq_f32, vmulq_laneq_f32, vmvnq_u32, vorrq_u32, vreinterpret_s16_u16, vreinterpret_u16_u64,
+    vreinterpret_u64_u16, vreinterpretq_f32_f64, vreinterpretq_f32_u32, vreinterpretq_f64_f32,
+    vreinterpretq_s16_u16, vreinterpretq_u16_u32, vreinterpretq_u32_f32, vreinterpretq_u32_s32,
+    vreinterpretq_u32_u64, vrndaq_f32, vrndmq_f32, vset_lane_u16, vsetq_lane_f32, vsetq_lane_u16,
+    vsetq_lane_u32, vshll_n_s16, vshlq_n_s16, vshlq_n_u32, vshrq_n_u16, vshrq_n_u32, vst1q_f32,
+    vst1q_u32, vsub_s16, vsubq_f32, vsubq_s16, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
+    vuzp1q_u16, vuzp1q_u32, vuzp2q_u16, vuzp2q_u32,
 };
 
 use super::rust::{self, TexSample, BLEND_ADDITIVE_ALPHA, BLEND_ALPHA, BLEND_INV_SRC_COLOUR};
 use super::{
-    pack_rgb565_rgb, resolve_xy, BlendMode, DrawPlan, InteriorKernel, PreparedTexture, SpanFn,
-    TexFormat, INV_15, INV_31, INV_63,
+    alpha_gt_ref, pack_rgb565_rgb, resolve_xy, AxisWrap, BlendMode, DrawPlan, InteriorKernel,
+    PreparedTexture, SpanFn, TexFormat, INV_15, INV_255, INV_31, INV_63,
 };
 use crate::raster::{Combine, States, PLANES};
 
@@ -104,6 +106,20 @@ pub(super) fn resolve_span_fn(kernel: InteriorKernel) -> SpanFn {
             flat,
             additive,
         } => resolve_paletted8_keyed_blend(linear, z_le, flat, additive),
+        InteriorKernel::Xrgb8888BilinearArgb8888Alpha {
+            pot_wrap,
+            z_le,
+            alpha_gt,
+            colour_modulate,
+            specular,
+        } => super::dispatch_xrgb8888_bilinear_argb8888_alpha!(
+            span_xrgb8888_bilinear_argb8888_alpha,
+            pot_wrap,
+            z_le,
+            alpha_gt,
+            colour_modulate,
+            specular;
+        ),
         InteriorKernel::FastRgb565 => rust::span_fast_rgb565,
         InteriorKernel::General => rust::span_general_in_bounds,
     }
@@ -1297,7 +1313,7 @@ unsafe fn span_untextured_alpha_neon<const Z_LE: bool, const ALPHA_GT: bool>(
     let n = depth.len().min(pixels.len() / 2);
     let n4 = n & !3;
     let depth_write = states.depth_write;
-    let alpha_ref = states.alpha_test.map_or(0, |(_, r)| r);
+    let alpha_ref = alpha_gt_ref(states);
     let d_ptr = depth.as_mut_ptr();
     let p_ptr = pixels.as_mut_ptr();
     if states.flat {
@@ -1991,7 +2007,7 @@ unsafe fn span_textured_modulate_blend_neon<
     let zero = vdupq_n_f32(0.0);
     let one = vdupq_n_f32(1.0);
     let alpha_combine = states.alpha;
-    let alpha_ref = states.alpha_test.map_or(0, |(_, r)| r);
+    let alpha_ref = alpha_gt_ref(states);
     let depth_write = states.depth_write;
     let can_skip_transparent =
         !ALPHA_GT && !depth_write && (BLEND == BLEND_ALPHA || BLEND == BLEND_ADDITIVE_ALPHA);
@@ -2387,6 +2403,540 @@ fn resolve_paletted8_keyed_blend(linear: bool, z_le: bool, flat: bool, additive:
     } else {
         go!(NearestPaletted8<true, true>)
     }
+}
+
+#[inline(always)]
+unsafe fn load_u32x4(ptr: *const u8) -> uint32x4_t {
+    let arr = core::ptr::read_unaligned(ptr.cast::<[u32; 4]>());
+    vld1q_u32(arr.as_ptr())
+}
+
+#[inline(always)]
+unsafe fn store_u32x4(ptr: *mut u8, v: uint32x4_t) {
+    let mut arr = [0u32; 4];
+    vst1q_u32(arr.as_mut_ptr(), v);
+    core::ptr::write_unaligned(ptr.cast::<[u32; 4]>(), arr);
+}
+
+#[inline(always)]
+unsafe fn read_u64_le(base: *const u8, offset: usize) -> u64 {
+    u64::from_le(core::ptr::read_unaligned(base.add(offset).cast::<u64>()))
+}
+
+#[inline(always)]
+unsafe fn unpack_xrgb8888_4(px: uint32x4_t) -> (float32x4_t, float32x4_t, float32x4_t) {
+    let mff = vdupq_n_u32(0xff);
+    let inv255 = vdupq_n_f32(INV_255);
+    let r = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32::<16>(px), mff)), inv255);
+    let g = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32::<8>(px), mff)), inv255);
+    let b = vmulq_f32(vcvtq_f32_u32(vandq_u32(px, mff)), inv255);
+    (r, g, b)
+}
+
+#[inline(always)]
+unsafe fn pack_xrgb8888_4(r: float32x4_t, g: float32x4_t, b: float32x4_t) -> uint32x4_t {
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let v255 = vdupq_n_f32(255.0);
+    let half = vdupq_n_f32(0.5);
+
+    let rc = vminnmq_f32(vmaxnmq_f32(r, zero), one);
+    let gc = vminnmq_f32(vmaxnmq_f32(g, zero), one);
+    let bc = vminnmq_f32(vmaxnmq_f32(b, zero), one);
+
+    // Separate mul then add (ADR-0009: no FMA).
+    let ri = vcvtq_u32_f32(vaddq_f32(vmulq_f32(rc, v255), half));
+    let gi = vcvtq_u32_f32(vaddq_f32(vmulq_f32(gc, v255), half));
+    let bi = vcvtq_u32_f32(vaddq_f32(vmulq_f32(bc, v255), half));
+
+    vorrq_u32(vorrq_u32(vshlq_n_u32::<16>(ri), vshlq_n_u32::<8>(gi)), bi)
+}
+
+#[inline(always)]
+unsafe fn load_argb8888_pairs(
+    base: *const u8,
+    pitch: usize,
+    left: [usize; 4],
+    upper: [usize; 4],
+    lower: [usize; 4],
+) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+    let up = [
+        read_u64_le(base, upper[0] * pitch + left[0] * 4),
+        read_u64_le(base, upper[1] * pitch + left[1] * 4),
+        read_u64_le(base, upper[2] * pitch + left[2] * 4),
+        read_u64_le(base, upper[3] * pitch + left[3] * 4),
+    ];
+    let lo = [
+        read_u64_le(base, lower[0] * pitch + left[0] * 4),
+        read_u64_le(base, lower[1] * pitch + left[1] * 4),
+        read_u64_le(base, lower[2] * pitch + left[2] * 4),
+        read_u64_le(base, lower[3] * pitch + left[3] * 4),
+    ];
+    let up01 = vreinterpretq_u32_u64(vld1q_u64(up.as_ptr()));
+    let up23 = vreinterpretq_u32_u64(vld1q_u64(up.as_ptr().add(2)));
+    let lo01 = vreinterpretq_u32_u64(vld1q_u64(lo.as_ptr()));
+    let lo23 = vreinterpretq_u32_u64(vld1q_u64(lo.as_ptr().add(2)));
+    (
+        vuzp1q_u32(up01, up23),
+        vuzp2q_u32(up01, up23),
+        vuzp1q_u32(lo01, lo23),
+        vuzp2q_u32(lo01, lo23),
+    )
+}
+
+#[inline(always)]
+unsafe fn load_argb8888_corners_scalar(
+    base: *const u8,
+    pitch: usize,
+    left: [usize; 4],
+    right: [usize; 4],
+    upper: [usize; 4],
+    lower: [usize; 4],
+) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+    let u = [
+        upper[0] * pitch,
+        upper[1] * pitch,
+        upper[2] * pitch,
+        upper[3] * pitch,
+    ];
+    let l = [
+        lower[0] * pitch,
+        lower[1] * pitch,
+        lower[2] * pitch,
+        lower[3] * pitch,
+    ];
+    let c00 = [
+        read_u32_le(base, u[0] + left[0] * 4),
+        read_u32_le(base, u[1] + left[1] * 4),
+        read_u32_le(base, u[2] + left[2] * 4),
+        read_u32_le(base, u[3] + left[3] * 4),
+    ];
+    let c10 = [
+        read_u32_le(base, u[0] + right[0] * 4),
+        read_u32_le(base, u[1] + right[1] * 4),
+        read_u32_le(base, u[2] + right[2] * 4),
+        read_u32_le(base, u[3] + right[3] * 4),
+    ];
+    let c01 = [
+        read_u32_le(base, l[0] + left[0] * 4),
+        read_u32_le(base, l[1] + left[1] * 4),
+        read_u32_le(base, l[2] + left[2] * 4),
+        read_u32_le(base, l[3] + left[3] * 4),
+    ];
+    let c11 = [
+        read_u32_le(base, l[0] + right[0] * 4),
+        read_u32_le(base, l[1] + right[1] * 4),
+        read_u32_le(base, l[2] + right[2] * 4),
+        read_u32_le(base, l[3] + right[3] * 4),
+    ];
+    (
+        vld1q_u32(c00.as_ptr()),
+        vld1q_u32(c10.as_ptr()),
+        vld1q_u32(c01.as_ptr()),
+        vld1q_u32(c11.as_ptr()),
+    )
+}
+
+#[inline(always)]
+unsafe fn bilinear_argb8888_load4<const POT: bool>(
+    tex: &PreparedTexture<'_>,
+    x0: int32x4_t,
+    y0: int32x4_t,
+) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+    debug_assert!(tex.in_bounds);
+    let base = tex.bytes.as_ptr();
+    let pitch = tex.pitch;
+    let one_i = vdupq_n_s32(1);
+
+    if POT {
+        let mask_x = vdupq_n_s32(tex.pot_x_mask);
+        let left_v = vandq_s32(x0, mask_x);
+        if vmaxvq_u32(vceqq_s32(left_v, mask_x)) == 0 {
+            let mask_y = vdupq_n_s32(tex.pot_y_mask);
+            let upper_v = vandq_s32(y0, mask_y);
+            let lower_v = vandq_s32(vaddq_s32(y0, one_i), mask_y);
+            return load_argb8888_pairs(
+                base,
+                pitch,
+                extract_u32x4_as_usize(vreinterpretq_u32_s32(left_v)),
+                extract_u32x4_as_usize(vreinterpretq_u32_s32(upper_v)),
+                extract_u32x4_as_usize(vreinterpretq_u32_s32(lower_v)),
+            );
+        }
+        let (left, upper) = resolve_xy4::<true>(tex, x0, y0);
+        let (right, lower) = resolve_xy4::<true>(tex, vaddq_s32(x0, one_i), vaddq_s32(y0, one_i));
+        return load_argb8888_corners_scalar(base, pitch, left, right, upper, lower);
+    }
+
+    if let (AxisWrap::Clamp(max_x), AxisWrap::Clamp(max_y)) = (tex.x_wrap, tex.y_wrap) {
+        let zero_i = vdupq_n_s32(0);
+        let max_x_v = vdupq_n_s32(max_x);
+        let max_y_v = vdupq_n_s32(max_y);
+        let left_v = vminq_s32(vmaxq_s32(x0, zero_i), max_x_v);
+        let right_v = vminq_s32(vmaxq_s32(vaddq_s32(x0, one_i), zero_i), max_x_v);
+        let upper_v = vminq_s32(vmaxq_s32(y0, zero_i), max_y_v);
+        let lower_v = vminq_s32(vmaxq_s32(vaddq_s32(y0, one_i), zero_i), max_y_v);
+        let left = extract_u32x4_as_usize(vreinterpretq_u32_s32(left_v));
+        let upper = extract_u32x4_as_usize(vreinterpretq_u32_s32(upper_v));
+        let lower = extract_u32x4_as_usize(vreinterpretq_u32_s32(lower_v));
+        if vminvq_u32(vceqq_s32(right_v, vaddq_s32(left_v, one_i))) != 0 {
+            return load_argb8888_pairs(base, pitch, left, upper, lower);
+        }
+        let right = extract_u32x4_as_usize(vreinterpretq_u32_s32(right_v));
+        return load_argb8888_corners_scalar(base, pitch, left, right, upper, lower);
+    }
+
+    let (left, upper) = resolve_xy4::<false>(tex, x0, y0);
+    let (right, lower) = resolve_xy4::<false>(tex, vaddq_s32(x0, one_i), vaddq_s32(y0, one_i));
+    load_argb8888_corners_scalar(base, pitch, left, right, upper, lower)
+}
+
+#[inline(always)]
+unsafe fn bilinear_argb8888_channel(
+    c: [uint32x4_t; 4],
+    w: [float32x4_t; 4],
+    inv255: float32x4_t,
+) -> float32x4_t {
+    // Separate mul and add in exact (00, 10, 01, 11) order (ADR-0009: no FMA).
+    // `w[0] >= +0.0` and `c[0] >= +0.0` (or NaN), so `0.0 + t00 == t00` bit-for-bit.
+    let mut acc = vmulq_f32(w[0], vmulq_f32(vcvtq_f32_u32(c[0]), inv255));
+    acc = vaddq_f32(acc, vmulq_f32(w[1], vmulq_f32(vcvtq_f32_u32(c[1]), inv255)));
+    acc = vaddq_f32(acc, vmulq_f32(w[2], vmulq_f32(vcvtq_f32_u32(c[2]), inv255)));
+    vaddq_f32(acc, vmulq_f32(w[3], vmulq_f32(vcvtq_f32_u32(c[3]), inv255)))
+}
+
+fn span_xrgb8888_bilinear_argb8888_alpha<
+    const POT: bool,
+    const Z_LE: bool,
+    const ALPHA_GT: bool,
+    const COLOUR_MODULATE: bool,
+    const SPECULAR: bool,
+>(
+    plan: &DrawPlan<'_>,
+    depth: &mut [f32],
+    pixels: &mut [u8],
+    value: &mut [f32; PLANES],
+    step: &[f32; PLANES],
+    flat: ([f32; 4], [f32; 3]),
+    states: &States,
+) {
+    let n = depth.len().min(pixels.len() / 4);
+    if n < 4 {
+        if n != 0 {
+            rust::span_xrgb8888_bilinear_argb8888_alpha::<
+                POT,
+                Z_LE,
+                ALPHA_GT,
+                COLOUR_MODULATE,
+                SPECULAR,
+            >(
+                plan,
+                &mut depth[..n],
+                &mut pixels[..n * 4],
+                value,
+                step,
+                flat,
+                states,
+            );
+        }
+        return;
+    }
+    // SAFETY: `aarch64` desktop targets always enable baseline NEON, `n >= 4`
+    // guarantees `depth[..n]` and `pixels[..n * 4]` are valid for 4-pixel SIMD
+    // access, and `select_kernel` ensures `plan.texture` is in-bounds `Argb8888`.
+    unsafe {
+        span_xrgb8888_bilinear_argb8888_alpha_neon::<POT, Z_LE, ALPHA_GT, COLOUR_MODULATE, SPECULAR>(
+            plan, depth, pixels, value, step, flat, states,
+        );
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon")]
+unsafe fn span_xrgb8888_bilinear_argb8888_alpha_neon<
+    const POT: bool,
+    const Z_LE: bool,
+    const ALPHA_GT: bool,
+    const COLOUR_MODULATE: bool,
+    const SPECULAR: bool,
+>(
+    plan: &DrawPlan<'_>,
+    depth: &mut [f32],
+    pixels: &mut [u8],
+    value: &mut [f32; PLANES],
+    step: &[f32; PLANES],
+    flat: ([f32; 4], [f32; 3]),
+    states: &States,
+) {
+    let n = depth.len().min(pixels.len() / 4);
+    let n4 = n & !3;
+    let Some(tex) = plan.texture.as_ref() else {
+        debug_assert!(
+            false,
+            "Xrgb8888BilinearArgb8888Alpha requires a bound texture"
+        );
+        return;
+    };
+    let depth_write = states.depth_write;
+    let alpha_combine = states.alpha;
+    let need_diff_a = alpha_combine != Combine::Texture;
+    let alpha_ref = alpha_gt_ref(states);
+    let can_early_zero_alpha =
+        ALPHA_GT && matches!(alpha_combine, Combine::Texture | Combine::Modulate);
+
+    let half = vdupq_n_f32(0.5);
+    let one = vdupq_n_f32(1.0);
+    let inv255 = vdupq_n_f32(INV_255);
+    let width_f = vdupq_n_f32(tex.width_f);
+    let height_f = vdupq_n_f32(tex.height_f);
+    let mff = vdupq_n_u32(0xff);
+
+    let mut s0 = vld1q_f32(value.as_ptr());
+    let d0 = vld1q_f32(step.as_ptr());
+    let mut s1 = vld1q_f32(value.as_ptr().add(4));
+    let d1 = vld1q_f32(step.as_ptr().add(4));
+    let mut a_val = value[7];
+    let a_step = step[7];
+    let mut s2 = vld1q_f32(value.as_ptr().add(8));
+    let d2 = vld1q_f32(step.as_ptr().add(8));
+
+    let d_ptr = depth.as_mut_ptr();
+    let p_ptr = pixels.as_mut_ptr();
+    let mut i = 0;
+    while i < n4 {
+        let (p0, p1, p2, p3) = step4_raw(&mut s0, d0);
+        let q = if COLOUR_MODULATE {
+            step4_raw(&mut s1, d1)
+        } else {
+            (p0, p0, p0, p0)
+        };
+        let ca_only = if !COLOUR_MODULATE && need_diff_a {
+            let a0 = a_val;
+            a_val += a_step;
+            let a1 = a_val;
+            a_val += a_step;
+            let a2 = a_val;
+            a_val += a_step;
+            let a3 = a_val;
+            a_val += a_step;
+            pack_f32x4(a0, a1, a2, a3)
+        } else {
+            p0
+        };
+        let r2 = if SPECULAR {
+            step4_raw(&mut s2, d2)
+        } else {
+            (p0, p0, p0, p0)
+        };
+
+        let t0 = vtrn1q_f32(p0, p1);
+        let t2 = vtrn1q_f32(p2, p3);
+        let (zv, dv, mut write_mask) = if Z_LE {
+            let zv = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(t0),
+                vreinterpretq_f64_f32(t2),
+            ));
+            let dv = vld1q_f32(d_ptr.add(i));
+            let z_mask = vcleq_f32(zv, dv);
+            if vmaxvq_u32(z_mask) == 0 {
+                i += 4;
+                continue;
+            }
+            (zv, dv, z_mask)
+        } else {
+            (p0, p0, vdupq_n_u32(u32::MAX))
+        };
+
+        let t1 = vtrn2q_f32(p0, p1);
+        let t3 = vtrn2q_f32(p2, p3);
+        let wv = vreinterpretq_f32_f64(vtrn1q_f64(
+            vreinterpretq_f64_f32(t1),
+            vreinterpretq_f64_f32(t3),
+        ));
+        let uv = vreinterpretq_f32_f64(vtrn2q_f64(
+            vreinterpretq_f64_f32(t0),
+            vreinterpretq_f64_f32(t2),
+        ));
+        let vv = vreinterpretq_f32_f64(vtrn2q_f64(
+            vreinterpretq_f64_f32(t1),
+            vreinterpretq_f64_f32(t3),
+        ));
+
+        let near = persp4(wv);
+        let u = vmulq_f32(uv, near);
+        let v = vmulq_f32(vv, near);
+        let x = vsubq_f32(vmulq_f32(u, width_f), half);
+        let y = vsubq_f32(vmulq_f32(v, height_f), half);
+        let x0_f = vrndmq_f32(x);
+        let y0_f = vrndmq_f32(y);
+        let fx = vsubq_f32(x, x0_f);
+        let fy = vsubq_f32(y, y0_f);
+        let inv_fx = vsubq_f32(one, fx);
+        let inv_fy = vsubq_f32(one, fy);
+        let w00 = vmulq_f32(inv_fx, inv_fy);
+        let w10 = vmulq_f32(fx, inv_fy);
+        let w01 = vmulq_f32(inv_fx, fy);
+        let w11 = vmulq_f32(fx, fy);
+
+        let (c00, c10, c01, c11) =
+            bilinear_argb8888_load4::<POT>(tex, vcvtq_s32_f32(x0_f), vcvtq_s32_f32(y0_f));
+
+        if can_early_zero_alpha {
+            let any_a = vorrq_u32(vorrq_u32(c00, c10), vorrq_u32(c01, c11));
+            if vmaxvq_u32(vshrq_n_u32::<24>(any_a)) == 0 {
+                i += 4;
+                continue;
+            }
+        }
+
+        let ws = [w00, w10, w01, w11];
+        let ta = bilinear_argb8888_channel(
+            [
+                vshrq_n_u32::<24>(c00),
+                vshrq_n_u32::<24>(c10),
+                vshrq_n_u32::<24>(c01),
+                vshrq_n_u32::<24>(c11),
+            ],
+            ws,
+            inv255,
+        );
+
+        let diff_rgba = if COLOUR_MODULATE {
+            transpose4(q.0, q.1, q.2, q.3)
+        } else {
+            (p0, p0, p0, p0)
+        };
+        let sa = match alpha_combine {
+            Combine::Texture => ta,
+            Combine::Diffuse | Combine::Modulate | Combine::Add => {
+                let ca = if COLOUR_MODULATE {
+                    diff_rgba.3
+                } else {
+                    ca_only
+                };
+                combine_4(alpha_combine, ta, vmulq_f32(ca, near))
+            }
+        };
+
+        if ALPHA_GT {
+            let alpha_mask = alpha_gt_mask4(sa, alpha_ref);
+            write_mask = if Z_LE {
+                vandq_u32(write_mask, alpha_mask)
+            } else {
+                alpha_mask
+            };
+            if vmaxvq_u32(write_mask) == 0 {
+                i += 4;
+                continue;
+            }
+        }
+
+        let tr = bilinear_argb8888_channel(
+            [
+                vandq_u32(vshrq_n_u32::<16>(c00), mff),
+                vandq_u32(vshrq_n_u32::<16>(c10), mff),
+                vandq_u32(vshrq_n_u32::<16>(c01), mff),
+                vandq_u32(vshrq_n_u32::<16>(c11), mff),
+            ],
+            ws,
+            inv255,
+        );
+        let tg = bilinear_argb8888_channel(
+            [
+                vandq_u32(vshrq_n_u32::<8>(c00), mff),
+                vandq_u32(vshrq_n_u32::<8>(c10), mff),
+                vandq_u32(vshrq_n_u32::<8>(c01), mff),
+                vandq_u32(vshrq_n_u32::<8>(c11), mff),
+            ],
+            ws,
+            inv255,
+        );
+        let tb = bilinear_argb8888_channel(
+            [
+                vandq_u32(c00, mff),
+                vandq_u32(c10, mff),
+                vandq_u32(c01, mff),
+                vandq_u32(c11, mff),
+            ],
+            ws,
+            inv255,
+        );
+
+        let (mut r, mut g, mut b) = if COLOUR_MODULATE {
+            let (cr, cg, cb, _) = diff_rgba;
+            (
+                vmulq_f32(tr, vmulq_f32(cr, near)),
+                vmulq_f32(tg, vmulq_f32(cg, near)),
+                vmulq_f32(tb, vmulq_f32(cb, near)),
+            )
+        } else {
+            (tr, tg, tb)
+        };
+
+        if SPECULAR {
+            let (sr, sg, sb, _) = transpose4(r2.0, r2.1, r2.2, r2.3);
+            r = vminnmq_f32(vaddq_f32(r, vmulq_f32(sr, near)), one);
+            g = vminnmq_f32(vaddq_f32(g, vmulq_f32(sg, near)), one);
+            b = vminnmq_f32(vaddq_f32(b, vmulq_f32(sb, near)), one);
+        }
+
+        let px_at = p_ptr.add(i * 4);
+        let all_opaque = vminvq_u32(vceqq_f32(sa, one)) != 0;
+        if all_opaque {
+            let new_px = pack_xrgb8888_4(r, g, b);
+            if (Z_LE || ALPHA_GT) && vminvq_u32(write_mask) == 0 {
+                let old_px = load_u32x4(px_at);
+                store_u32x4(px_at, vbslq_u32(write_mask, new_px, old_px));
+                if Z_LE && depth_write {
+                    vst1q_f32(d_ptr.add(i), vbslq_f32(write_mask, zv, dv));
+                }
+            } else {
+                store_u32x4(px_at, new_px);
+                if Z_LE && depth_write {
+                    vst1q_f32(d_ptr.add(i), zv);
+                }
+            }
+        } else {
+            let old_px = load_u32x4(px_at);
+            let (ur, ug, ub) = unpack_xrgb8888_4(old_px);
+            let isa = vsubq_f32(one, sa);
+            let out_r = vaddq_f32(vmulq_f32(r, sa), vmulq_f32(ur, isa));
+            let out_g = vaddq_f32(vmulq_f32(g, sa), vmulq_f32(ug, isa));
+            let out_b = vaddq_f32(vmulq_f32(b, sa), vmulq_f32(ub, isa));
+            let new_px = pack_xrgb8888_4(out_r, out_g, out_b);
+            if Z_LE || ALPHA_GT {
+                store_u32x4(px_at, vbslq_u32(write_mask, new_px, old_px));
+                if Z_LE && depth_write {
+                    vst1q_f32(d_ptr.add(i), vbslq_f32(write_mask, zv, dv));
+                }
+            } else {
+                store_u32x4(px_at, new_px);
+            }
+        }
+        i += 4;
+    }
+
+    if n4 == n {
+        return;
+    }
+    vst1q_f32(value.as_mut_ptr(), s0);
+    if COLOUR_MODULATE {
+        vst1q_f32(value.as_mut_ptr().add(4), s1);
+    } else if need_diff_a {
+        value[7] = a_val;
+    }
+    if SPECULAR {
+        vst1q_f32(value.as_mut_ptr().add(8), s2);
+    }
+    rust::span_xrgb8888_bilinear_argb8888_alpha::<POT, Z_LE, ALPHA_GT, COLOUR_MODULATE, SPECULAR>(
+        plan,
+        &mut depth[n4..n],
+        &mut pixels[n4 * 4..n * 4],
+        value,
+        step,
+        flat,
+        states,
+    );
 }
 
 #[cfg(test)]

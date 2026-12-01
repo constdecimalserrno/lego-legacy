@@ -1,8 +1,9 @@
 //! Canonical pure-Rust interior-span kernels (oracle and universal fallback).
 
 use super::{
-    combine_channel, pack_rgb565_rgb, resolve_xy, unpack_rgb565, BlendMode, DrawPlan,
-    InteriorKernel, PreparedTexture, SpanFn, TexFormat, INV_15, INV_31, INV_63,
+    alpha_gt_ref, combine_channel, pack_rgb565_rgb, pack_xrgb8888_rgb, resolve_xy, unpack_rgb565,
+    unpack_xrgb8888, BlendMode, DrawPlan, InteriorKernel, PreparedTexture, SpanFn, TexFormat,
+    INV_15, INV_255, INV_31, INV_63,
 };
 use crate::raster::{Blend, Combine, Compare, States, PLANES};
 
@@ -342,6 +343,20 @@ pub(super) fn resolve_span_fn(kernel: InteriorKernel) -> SpanFn {
             flat,
             additive,
         } => resolve_paletted8_keyed_blend(linear, z_le, flat, additive),
+        InteriorKernel::Xrgb8888BilinearArgb8888Alpha {
+            pot_wrap,
+            z_le,
+            alpha_gt,
+            colour_modulate,
+            specular,
+        } => super::dispatch_xrgb8888_bilinear_argb8888_alpha!(
+            span_xrgb8888_bilinear_argb8888_alpha,
+            pot_wrap,
+            z_le,
+            alpha_gt,
+            colour_modulate,
+            specular;
+        ),
         InteriorKernel::FastRgb565 => span_fast_rgb565,
         InteriorKernel::General => span_general_in_bounds,
     }
@@ -451,7 +466,7 @@ pub(super) fn span_untextured_alpha<const Z_LE: bool, const ALPHA_GT: bool>(
     states: &States,
 ) {
     let depth_write = states.depth_write;
-    let alpha_ref = states.alpha_test.map_or(0, |(_, r)| r);
+    let alpha_ref = alpha_gt_ref(states);
     if states.flat {
         let sa = flat.0[3];
         if ALPHA_GT {
@@ -796,7 +811,7 @@ pub(super) fn span_textured_modulate_blend<
     let flat_diffuse = flat.0;
     let flat_specular = flat.1;
     let alpha_combine = states.alpha;
-    let alpha_ref = states.alpha_test.map_or(0, |(_, r)| r);
+    let alpha_ref = alpha_gt_ref(states);
     let depth_write = states.depth_write;
     let mut z_val = value[0];
     let mut rhw = value[1];
@@ -1054,6 +1069,148 @@ fn resolve_paletted8_keyed_blend(linear: bool, z_le: bool, flat: bool, additive:
         go!(BilinearPaletted8<true, true>)
     } else {
         go!(NearestPaletted8<true, true>)
+    }
+}
+
+#[inline(always)]
+fn sample_bilinear_argb8888<const POT: bool>(
+    tex: &PreparedTexture<'_>,
+    u: f32,
+    v: f32,
+) -> [f32; 4] {
+    let (x, y) = (u * tex.width_f - 0.5, v * tex.height_f - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let (x0, y0) = (x0 as i32, y0 as i32);
+    let (left, upper) = resolve_xy::<POT>(tex, x0, y0);
+    let (right, lower) = resolve_xy::<POT>(tex, x0.wrapping_add(1), y0.wrapping_add(1));
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    let mut out = [0.0f32; 4];
+    for (tx, ty, weight) in [
+        (left, upper, w00),
+        (right, upper, w10),
+        (left, lower, w01),
+        (right, lower, w11),
+    ] {
+        let v = tex.read_u32_in_bounds(tx, ty);
+        out[0] += weight * (((v >> 16) & 0xff) as f32 * INV_255);
+        out[1] += weight * (((v >> 8) & 0xff) as f32 * INV_255);
+        out[2] += weight * ((v & 0xff) as f32 * INV_255);
+        out[3] += weight * (((v >> 24) & 0xff) as f32 * INV_255);
+    }
+    out
+}
+
+#[inline(always)]
+pub(super) fn span_xrgb8888_bilinear_argb8888_alpha<
+    const POT: bool,
+    const Z_LE: bool,
+    const ALPHA_GT: bool,
+    const COLOUR_MODULATE: bool,
+    const SPECULAR: bool,
+>(
+    plan: &DrawPlan<'_>,
+    depth: &mut [f32],
+    pixels: &mut [u8],
+    value: &mut [f32; PLANES],
+    step: &[f32; PLANES],
+    _flat: ([f32; 4], [f32; 3]),
+    states: &States,
+) {
+    let Some(tex) = plan.texture.as_ref() else {
+        debug_assert!(
+            false,
+            "Xrgb8888BilinearArgb8888Alpha requires a bound texture"
+        );
+        return;
+    };
+    let depth_write = states.depth_write;
+    let alpha_combine = states.alpha;
+    let need_diff_a = alpha_combine != Combine::Texture;
+    let alpha_ref = alpha_gt_ref(states);
+
+    let mut z_val = value[0];
+    let mut rhw = value[1];
+    let mut u_w = value[2];
+    let mut v_w = value[3];
+    let mut r_w = value[4];
+    let mut g_w = value[5];
+    let mut b_w = value[6];
+    let mut a_w = value[7];
+    let mut sr_w = value[8];
+    let mut sg_w = value[9];
+    let mut sb_w = value[10];
+
+    for (d, px) in depth.iter_mut().zip(pixels.as_chunks_mut::<4>().0) {
+        let (z, w, u, v) = (z_val, rhw, u_w, v_w);
+        if Z_LE {
+            z_val += step[0];
+        }
+        rhw += step[1];
+        u_w += step[2];
+        v_w += step[3];
+        let (cr, cg, cb) = (r_w, g_w, b_w);
+        if COLOUR_MODULATE {
+            r_w += step[4];
+            g_w += step[5];
+            b_w += step[6];
+        }
+        let ca = a_w;
+        if need_diff_a {
+            a_w += step[7];
+        }
+        let (sr, sg, sb) = (sr_w, sg_w, sb_w);
+        if SPECULAR {
+            sr_w += step[8];
+            sg_w += step[9];
+            sb_w += step[10];
+        }
+        if !Z_LE || z <= *d {
+            let near = if w > 0.0 { 1.0 / w } else { 0.0 };
+            let texel = sample_bilinear_argb8888::<POT>(tex, u * near, v * near);
+            let sa = combine_channel(
+                alpha_combine,
+                texel[3],
+                if need_diff_a { ca * near } else { 0.0 },
+            );
+            if ALPHA_GT {
+                let alpha = (sa.clamp(0.0, 1.0) * 255.0).round() as u8;
+                if alpha <= alpha_ref {
+                    continue;
+                }
+            }
+            let (mut r, mut g, mut b) = if COLOUR_MODULATE {
+                (
+                    texel[0] * (cr * near),
+                    texel[1] * (cg * near),
+                    texel[2] * (cb * near),
+                )
+            } else {
+                (texel[0], texel[1], texel[2])
+            };
+            if SPECULAR {
+                r = (r + sr * near).min(1.0);
+                g = (g + sg * near).min(1.0);
+                b = (b + sb * near).min(1.0);
+            }
+            *px = if sa == 1.0 {
+                pack_xrgb8888_rgb(r, g, b)
+            } else {
+                let isa = 1.0 - sa;
+                let under = unpack_xrgb8888(*px);
+                pack_xrgb8888_rgb(
+                    r * sa + under[0] * isa,
+                    g * sa + under[1] * isa,
+                    b * sa + under[2] * isa,
+                )
+            };
+            if Z_LE && depth_write {
+                *d = z;
+            }
+        }
     }
 }
 
@@ -1329,6 +1486,12 @@ pub(super) fn span_general_in_bounds(
                 *lo = packed[0];
                 *hi = packed[1];
             }
+            [b0, b1, b2, b3] => {
+                *b0 = packed[0];
+                *b1 = packed[1];
+                *b2 = packed[2];
+                *b3 = packed[3];
+            }
             _ => pixel.copy_from_slice(&packed[..bytes]),
         }
         if states.depth_write {
@@ -1351,6 +1514,19 @@ mod tests {
                 pack_rgb565_rgb(c[0], c[1], c[2]),
                 bytes,
                 "RGB565 round-trip mismatch at {v:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn xrgb8888_unpack_pack_round_trips_all_channel_values() {
+        for c in 0u8..=255 {
+            let bytes = [c, 255 - c, c.wrapping_mul(37), 0];
+            let rgba = unpack_xrgb8888(bytes);
+            assert_eq!(
+                pack_xrgb8888_rgb(rgba[0], rgba[1], rgba[2]),
+                bytes,
+                "XRGB8888 round-trip mismatch at c={c}"
             );
         }
     }
