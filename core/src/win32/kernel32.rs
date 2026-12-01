@@ -1599,6 +1599,9 @@ fn create_mutex(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let name = ctx.string(args[2]).map_err(Stop::Fault)?;
     if let Some((existing, kind)) = ctx.state.find_named(&name) {
         if kind == "mutex" {
+            if let Some(Object::Named { refs, .. }) = ctx.state.object_mut(existing) {
+                *refs = refs.saturating_add(1);
+            }
             ctx.state.last_error = ERROR_ALREADY_EXISTS;
             return Ok(existing);
         }
@@ -1614,6 +1617,7 @@ fn create_mutex(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
         signalled: !mine,
         manual: false,
         held: mine.then_some((me, 1)),
+        refs: 1,
     }))
 }
 
@@ -1654,6 +1658,9 @@ fn create_event(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     let name = ctx.string(args[3]).map_err(Stop::Fault)?;
     if let Some((existing, kind)) = ctx.state.find_named(&name) {
         if kind == "event" {
+            if let Some(Object::Named { refs, .. }) = ctx.state.object_mut(existing) {
+                *refs = refs.saturating_add(1);
+            }
             ctx.state.last_error = ERROR_ALREADY_EXISTS;
             return Ok(existing);
         }
@@ -1667,6 +1674,7 @@ fn create_event(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
         signalled: args[2] != 0,
         manual: args[1] != 0,
         held: None,
+        refs: 1,
     }))
 }
 
@@ -2052,6 +2060,7 @@ fn park(ctx: &mut Ctx<'_>, handles: &[u32], until: u64) {
         thread.waiting_on.extend_from_slice(handles);
         thread.wake_at = if handles.is_empty() { 0 } else { until };
         thread.gives_up_at = thread.wake_at;
+        thread.pulsed_wake = None;
     }
 }
 
@@ -3472,6 +3481,7 @@ fn duplicate_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
                 signalled: false,
                 manual: true,
                 held: None,
+                refs: 1,
             },
             false,
         ),
@@ -3482,11 +3492,17 @@ fn duplicate_handle(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
                 signalled: false,
                 manual: true,
                 held: None,
+                refs: 1,
             },
             false,
         ),
         _ => match ctx.state.object(src).cloned() {
-            Some(obj) => (obj, opts & DUPLICATE_CLOSE_SOURCE != 0),
+            Some(mut obj) => {
+                if let Object::Named { refs, .. } = &mut obj {
+                    *refs = 1;
+                }
+                (obj, opts & DUPLICATE_CLOSE_SOURCE != 0)
+            }
             None => {
                 ctx.state.last_error = ERROR_INVALID_HANDLE;
                 return Ok(0);
@@ -3537,7 +3553,10 @@ fn load_library(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     // Microsoft system & redistributable DLLs implemented in core take
     // precedence over bundled redistributable copies inside a title's install
     // tree (e.g. `dsetup.dll`, ADR-0002, #447).
-    if !name.contains(['\\', '/']) && super::supplies(&file) {
+    if !name.contains(['\\', '/'])
+        && !file.eq_ignore_ascii_case("MSVCRT.DLL")
+        && super::supplies(&file)
+    {
         return Ok(ctx.state.give(Object::Module {
             name: file,
             base: 0,
@@ -3726,7 +3745,12 @@ fn find_first_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
         });
     }
     let mut matches = ctx.tree.matching(&dir, &glob);
-    if matches.is_empty() && !glob.contains(['*', '?']) && ctx.tree.has_directory(&full) {
+    if matches.is_empty()
+        && !glob.is_empty()
+        && !glob.ends_with(':')
+        && !glob.contains(['*', '?'])
+        && ctx.tree.has_directory(&full)
+    {
         matches.push((glob, FIND_DIRECTORY_SENTINEL));
     }
     ctx.log
@@ -4110,7 +4134,10 @@ fn format_message_a(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     };
     if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
         let len = text.len().max(size as usize);
-        let alloc_bytes = u32::try_from(len + 1).unwrap_or(1);
+        let Some(alloc_bytes) = len.checked_add(1).and_then(|n| u32::try_from(n).ok()) else {
+            ctx.state.last_error = 8;
+            return Ok(0);
+        };
         let ptr = ctx.state.heap.alloc(alloc_bytes);
         if ptr == 0 {
             ctx.state.last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
@@ -4207,6 +4234,7 @@ pub(super) fn spawn(
         signalled: false,
         manual: true,
         held: None,
+        refs: 1,
     });
     ctx.state.threads.push(crate::win32::GuestThread {
         cpu,
@@ -4476,6 +4504,7 @@ mod tests {
                 signalled: true,
                 manual: false,
                 held: None,
+                refs: 1,
             });
             let manual = ctx.state.give(Object::Named {
                 kind: "event",
@@ -4483,6 +4512,7 @@ mod tests {
                 signalled: true,
                 manual: true,
                 held: None,
+                refs: 1,
             });
             assert_eq!(wait_for_single_object(ctx, &[auto, 0]).unwrap(), 0);
             assert!(matches!(
@@ -4524,6 +4554,7 @@ mod tests {
                 signalled: true,
                 manual: false,
                 held: None,
+                refs: 1,
             });
             assert_eq!(wait_for_single_object(ctx, &[mtx, 0]).unwrap(), 0);
             assert_eq!(wait_for_single_object(ctx, &[mtx, 0]).unwrap(), 0);
@@ -4842,6 +4873,28 @@ mod tests {
             let m2 = super::create_mutex(ctx, &[0, 1, mtx_name]).unwrap();
             assert_eq!(m1, m2);
             assert_eq!(ctx.state.last_error, super::ERROR_ALREADY_EXISTS);
+
+            // Closing one duplicate named handle keeps the object live until the second close,
+            // and `Object::Named::refs` survives `Snap` round-trip.
+            let mut snap_obj = ctx.state.object(m1).unwrap().clone();
+            let mut w_obj = Writer::new();
+            snap_obj.snap(&mut w_obj);
+            let mut restored_obj = Object::Heap;
+            let mut r_obj = Reader::new(&w_obj.out);
+            restored_obj.snap(&mut r_obj);
+            assert!(!r_obj.failed());
+            assert_eq!(restored_obj, snap_obj);
+            assert_eq!(super::close_handle(ctx, &[m1]).unwrap(), 1);
+            assert!(
+                ctx.state.object(m2).is_some(),
+                "first CloseHandle must keep duplicate named mutex live"
+            );
+            assert_eq!(super::close_handle(ctx, &[m2]).unwrap(), 1);
+            assert!(
+                ctx.state.object(m2).is_none(),
+                "second CloseHandle must close named mutex"
+            );
+            assert_eq!(super::close_handle(ctx, &[m2]).unwrap(), 0);
 
             // spawn() writes matching thread ID into TIB fs:[0x24] (no off-by-one).
             let tid_out = ctx.state.heap.alloc(4);

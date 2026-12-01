@@ -400,42 +400,7 @@ fn enum_devices(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop>
         if out == 0 {
             return Ok(DIERR_INVALIDPARAM);
         }
-        let dev_type = if dx8 {
-            if keyboard {
-                0x0413
-            } else {
-                0x0212
-            }
-        } else if keyboard {
-            DEVTYPE_KEYBOARD
-        } else {
-            DEVTYPE_MOUSE
-        };
-        ctx.mem
-            .write(out, &[0u8; DIDEVICEINSTANCEA_DX5 as usize])
-            .map_err(Stop::Fault)?;
-        ctx.mem
-            .write_u32(out, DIDEVICEINSTANCEA_DX5)
-            .map_err(Stop::Fault)?;
-        let guid = if keyboard {
-            &GUID_SYS_KEYBOARD
-        } else {
-            &GUID_SYS_MOUSE
-        };
-        ctx.mem.write(out + 0x04, guid).map_err(Stop::Fault)?;
-        ctx.mem.write(out + 0x14, guid).map_err(Stop::Fault)?;
-        ctx.mem
-            .write_u32(out + 0x24, dev_type)
-            .map_err(Stop::Fault)?;
-        let name = if keyboard { "Keyboard" } else { "Mouse" };
-        ctx.write_string(out + 0x28, 260, name)
-            .map_err(Stop::Fault)?;
-        ctx.write_string(out + 0x12c, 260, name)
-            .map_err(Stop::Fault)?;
-        ctx.mem.write_u16(out + 0x240, 1).map_err(Stop::Fault)?;
-        ctx.mem
-            .write_u16(out + 0x242, if keyboard { 6 } else { 2 })
-            .map_err(Stop::Fault)?;
+        write_device_instance(ctx, out, DIDEVICEINSTANCEA_DX5, dx8, keyboard)?;
         calls.push(vec![out, context]);
     }
     super::call_each(ctx, callback, &calls, true)?;
@@ -482,8 +447,8 @@ fn unacquire(ctx: &mut Ctx<'_>, this: u32, _args: &[u32]) -> Result<u32, Stop> {
     Ok(DI_OK)
 }
 
-fn device_type_code(ctx: &Ctx<'_>, this: u32, keyboard: bool) -> u32 {
-    if ctx.state.com.interface_of(this) == Some(DIRECT_INPUT_DEVICE8.name) {
+fn dev_type_for(dx8: bool, keyboard: bool) -> u32 {
+    if dx8 {
         // DI8DEVTYPE_KEYBOARD (0x13) | DI8DEVTYPEKEYBOARD_PCENH (4 << 8),
         // DI8DEVTYPE_MOUSE (0x12) | DI8DEVTYPEMOUSE_TRADITIONAL (2 << 8).
         if keyboard {
@@ -496,6 +461,48 @@ fn device_type_code(ctx: &Ctx<'_>, this: u32, keyboard: bool) -> u32 {
     } else {
         DEVTYPE_MOUSE
     }
+}
+
+fn device_type_code(ctx: &Ctx<'_>, this: u32, keyboard: bool) -> u32 {
+    let dx8 = ctx.state.com.interface_of(this) == Some(DIRECT_INPUT_DEVICE8.name);
+    dev_type_for(dx8, keyboard)
+}
+
+fn write_device_instance(
+    ctx: &mut Ctx<'_>,
+    out: u32,
+    size: u32,
+    dx8: bool,
+    keyboard: bool,
+) -> Result<(), Stop> {
+    let dev_type = dev_type_for(dx8, keyboard);
+    let zeros = [0u8; DIDEVICEINSTANCEA_DX5 as usize];
+    ctx.mem
+        .write(out, &zeros[..size as usize])
+        .map_err(Stop::Fault)?;
+    ctx.mem.write_u32(out, size).map_err(Stop::Fault)?;
+    let guid = if keyboard {
+        &GUID_SYS_KEYBOARD
+    } else {
+        &GUID_SYS_MOUSE
+    };
+    ctx.mem.write(out + 0x04, guid).map_err(Stop::Fault)?;
+    ctx.mem.write(out + 0x14, guid).map_err(Stop::Fault)?;
+    ctx.mem
+        .write_u32(out + 0x24, dev_type)
+        .map_err(Stop::Fault)?;
+    let name = if keyboard { "Keyboard" } else { "Mouse" };
+    ctx.write_string(out + 0x28, 260, name)
+        .map_err(Stop::Fault)?;
+    ctx.write_string(out + 0x12c, 260, name)
+        .map_err(Stop::Fault)?;
+    if size >= DIDEVICEINSTANCEA_DX5 {
+        ctx.mem.write_u16(out + 0x240, 1).map_err(Stop::Fault)?;
+        ctx.mem
+            .write_u16(out + 0x242, if keyboard { 6 } else { 2 })
+            .map_err(Stop::Fault)?;
+    }
+    Ok(())
 }
 
 /// `IDirectInputDeviceA::GetCapabilities(lpDIDevCaps)`.
@@ -543,32 +550,8 @@ fn get_device_info(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, St
         return Ok(DIERR_INVALIDPARAM);
     }
     let keyboard = is_keyboard(ctx, this);
-    let dev_type = device_type_code(ctx, this, keyboard);
-    ctx.mem
-        .write(out, &vec![0u8; size as usize])
-        .map_err(Stop::Fault)?;
-    ctx.mem.write_u32(out, size).map_err(Stop::Fault)?;
-    let guid = if keyboard {
-        &GUID_SYS_KEYBOARD
-    } else {
-        &GUID_SYS_MOUSE
-    };
-    ctx.mem.write(out + 0x04, guid).map_err(Stop::Fault)?;
-    ctx.mem.write(out + 0x14, guid).map_err(Stop::Fault)?;
-    ctx.mem
-        .write_u32(out + 0x24, dev_type)
-        .map_err(Stop::Fault)?;
-    let name = if keyboard { "Keyboard" } else { "Mouse" };
-    ctx.write_string(out + 0x28, 260, name)
-        .map_err(Stop::Fault)?;
-    ctx.write_string(out + 0x12c, 260, name)
-        .map_err(Stop::Fault)?;
-    if size >= DIDEVICEINSTANCEA_DX5 {
-        ctx.mem.write_u16(out + 0x240, 1).map_err(Stop::Fault)?;
-        ctx.mem
-            .write_u16(out + 0x242, if keyboard { 6 } else { 2 })
-            .map_err(Stop::Fault)?;
-    }
+    let dx8 = ctx.state.com.interface_of(this) == Some(DIRECT_INPUT_DEVICE8.name);
+    write_device_instance(ctx, out, size, dx8, keyboard)?;
     Ok(DI_OK)
 }
 

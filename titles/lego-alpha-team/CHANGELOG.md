@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 1.0.1 — 2026-10-18
 
+Initializes `Title::default_guest_args` (`""`) for `core` 2.0.0 (#447). Strictly outside guest state; no route moved.
+
 Updates `Kept::Cabinet` / `Installed::Cabinet` to `Cabinet("")` for `core` 2.0.0's generalized subdirectory cabinet API (#427). No route moved.
 
 Takes `lego-legacy-core` `=2.0.0` (#407): folds `name`, `bank`, `image`, `red_book`, and `guide` inline onto `LEGO_ALPHA_TEAM`, drops the standalone `GUIDE` constant and `core::roster` import, and calls `run::main(&LEGO_ALPHA_TEAM)` / `ControlRig::in_process(&LEGO_ALPHA_TEAM, ...)`. Strictly outside guest state; no route moved.

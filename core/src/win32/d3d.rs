@@ -191,7 +191,6 @@ struct Device {
     viewport7: [u32; 6],
     /// DirectX 7's active 68-byte `D3DMATERIAL7` (#447).
     material7: [u8; 68],
-    material7_set: bool,
     /// DirectX 7's per-index 104-byte `D3DLIGHT7` entries and enabled set (#447).
     lights7: BTreeMap<u32, [u8; 104]>,
     lights7_enabled: std::collections::BTreeSet<u32>,
@@ -229,7 +228,6 @@ impl Default for Device {
             current_viewport: 0,
             viewport7: [0; 6],
             material7: [0; 68],
-            material7_set: false,
             lights7: BTreeMap::new(),
             lights7_enabled: std::collections::BTreeSet::new(),
             in_scene: false,
@@ -261,7 +259,6 @@ impl crate::snap::Snap for Device {
             current_viewport,
             viewport7,
             material7,
-            material7_set,
             lights7,
             lights7_enabled,
             in_scene,
@@ -326,7 +323,6 @@ impl crate::snap::Snap for Device {
             v.u32(w);
         }
         v.bytes(material7);
-        v.bool(material7_set);
         crate::snap::snap_btree_map_with(
             v,
             lights7,
@@ -2010,9 +2006,7 @@ fn set_material7(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32, Stop
     let slice = ctx.mem.slice(args[0], 68).map_err(Stop::Fault)?;
     let mut raw = [0u8; 68];
     raw.copy_from_slice(slice);
-    let dev = device(ctx, this);
-    dev.material7 = raw;
-    dev.material7_set = true;
+    device(ctx, this).material7 = raw;
     Ok(S_OK)
 }
 
@@ -3058,7 +3052,10 @@ fn draw(
     let dx7_material = dx7.then(|| pipeline::Material::read_dx7(&device.material7));
     let dx7_viewer = if dx7 && state(rs::SPECULARENABLE) != 0 {
         let view = matrix_of(device, VIEW);
-        super::scene::invert(&view).map(|inv| [inv[3][0], inv[3][1], inv[3][2]])
+        super::scene::invert(&view).map(|inv| {
+            super::scene::normalise(super::scene::direct(&inv, [0.0, 0.0, -1.0]))
+                .unwrap_or([0.0, 0.0, -1.0])
+        })
     } else {
         None
     };
@@ -4901,7 +4898,6 @@ mod tests {
             restored.snap(&mut r);
             assert!(!r.failed());
             let dev_restored = &restored.devices[0].1;
-            assert!(dev_restored.material7_set);
             assert_eq!(dev_restored.material7, mat_bytes);
             assert_eq!(dev_restored.lights7.get(&2), Some(&light_bytes));
             assert!(dev_restored.lights7_enabled.contains(&2));

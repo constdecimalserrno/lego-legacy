@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 1.0.1 — 2026-10-21
 
+Initializes `Title::default_guest_args` (`""`) for `core` 2.0.0 (#447). Strictly outside guest state; no route moved.
+
 Takes `lego-legacy-core` `=2.0.0` (#407): folds `name`, `bank`, `image`, `red_book`, and `guide` inline onto `LEGO_ISLAND`, drops the standalone `GUIDE` constant and `core::roster` import, and calls `run::main(&LEGO_ISLAND)` / `ControlRig::in_process(&LEGO_ISLAND, ...)`. Strictly outside guest state; no committed route moved.
 
 Migrates `tests/cursor_alignment.rs` onto `lego_legacy_core::testkit::spectator` (`ControlRig::in_process`, continuously draining `SpectatorClient`, `crosshair_center`, `count_diff_pixels`) and `lego_legacy_core::png::decode_to_bgra`, upgrading the suite to keep one live draining WebSocket v2 stream open from the flip 460 blank-cursor intro through Information Center moves, wide/narrow `/watch` Take Over clicks, Registration Book signing, Pepper portrait selection, and drag verification while deleting duplicated PNG/HTTP/WS/guard boilerplate with zero weakened assertions (#411). Strictly outside guest state; no committed route moved.

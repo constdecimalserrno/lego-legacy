@@ -156,6 +156,17 @@ pub struct PlayingSegment {
     pub almost_end_sent: bool,
 }
 
+impl PlayingSegment {
+    /// Active music tick on the declared clock at `now_nanos`.
+    #[must_use]
+    pub fn current_tick(&self, now_nanos: u64) -> u32 {
+        let elapsed_ns = now_nanos.saturating_sub(self.anchor_nanos);
+        self.anchor_tick.saturating_add(
+            nanos_to_ticks(elapsed_ns, self.millibpm).min(u64::from(u32::MAX)) as u32,
+        )
+    }
+}
+
 /// Full machine DirectMusic runtime state.
 #[derive(Default)]
 pub struct DirectMusic {
@@ -480,10 +491,7 @@ impl DirectMusic {
                 self.playing = None;
                 break;
             }
-            let elapsed_ns = now_nanos.saturating_sub(cur_ref.anchor_nanos);
-            let cur_tick = cur_ref.anchor_tick.saturating_add(
-                nanos_to_ticks(elapsed_ns, cur_ref.millibpm).min(u64::from(u32::MAX)) as u32,
-            );
+            let cur_tick = cur_ref.current_tick(now_nanos);
             if cur_ref.next_measure_tick > cur_tick && cur_ref.next_beat_tick > cur_tick {
                 break;
             }
@@ -1198,7 +1206,10 @@ fn perf_stop(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
         Some(ctx.state.com.identity(args[0]))
     } else if args[1] != 0 {
         let state_id = ctx.state.com.identity(args[1]);
-        ctx.state.dmusic.segment_states.get(&state_id).copied()
+        let Some(&seg_id) = ctx.state.dmusic.segment_states.get(&state_id) else {
+            return Ok(S_OK);
+        };
+        Some(seg_id)
     } else {
         None
     };
@@ -1222,13 +1233,14 @@ fn perf_free_pmsg(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, St
 
 fn perf_get_time(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, Stop> {
     // GetTime(REFERENCE_TIME *prtNow, MUSIC_TIME *pmtNow).
+    let now_nanos = ctx.declared_millis().saturating_mul(1_000_000);
     let rt_now = ctx.declared_millis().saturating_mul(10_000);
     let mt_now = ctx
         .state
         .dmusic
         .playing
         .as_ref()
-        .map_or(0, |p| p.anchor_tick);
+        .map_or(0, |p| p.current_tick(now_nanos));
     if args[0] != 0 {
         ctx.mem
             .write(args[0], &rt_now.to_le_bytes())
@@ -1267,15 +1279,31 @@ fn perf_send_pmsg(ctx: &mut Ctx<'_>, _this: u32, args: &[u32]) -> Result<u32, St
     if ptr == 0 {
         return Ok(E_POINTER);
     }
-    let msg_type = ctx.mem.read_u32(ptr + 0x24).map_err(Stop::Fault)?;
-    if msg_type == DMUS_PMSGT_TEMPO {
-        let raw = ctx.mem.slice(ptr + 0x38, 8).map_err(Stop::Fault)?;
+    let dw_size = ctx.mem.read_u32(ptr).map_err(Stop::Fault)?;
+    let Some(type_at) = ptr.checked_add(0x28) else {
+        return Ok(E_INVALIDARG);
+    };
+    let msg_type = ctx.mem.read_u32(type_at).map_err(Stop::Fault)?;
+    if msg_type != DMUS_PMSGT_TEMPO {
+        return Err(Stop::NotWritten {
+            what: format!("IDirectMusicPerformance::SendPMsg: dwType {msg_type}"),
+            caller: 0,
+        });
+    }
+    if dw_size >= 0x40 {
+        let Some(tempo_at) = ptr.checked_add(0x38) else {
+            return Ok(E_INVALIDARG);
+        };
+        let raw = ctx.mem.slice(tempo_at, 8).map_err(Stop::Fault)?;
         let tempo = f64::from_le_bytes([
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
         ]);
         if tempo.is_finite() && tempo > 0.0 {
             let millibpm = (tempo * 1000.0).clamp(1_000.0, 1_000_000.0) as u32;
+            let now_nanos = ctx.declared_millis().saturating_mul(1_000_000);
             if let Some(playing) = ctx.state.dmusic.playing.as_mut() {
+                playing.anchor_tick = playing.current_tick(now_nanos);
+                playing.anchor_nanos = now_nanos;
                 playing.millibpm = millibpm;
             }
         }
@@ -1979,13 +2007,14 @@ fn seg_state_get_seek(ctx: &mut Ctx<'_>, this: u32, args: &[u32]) -> Result<u32,
         .get(&state_id)
         .copied()
         .unwrap_or(0);
+    let now_nanos = ctx.declared_millis().saturating_mul(1_000_000);
     let seek = ctx
         .state
         .dmusic
         .playing
         .as_ref()
         .filter(|p| p.seg_id == seg_id)
-        .map_or(0, |p| p.anchor_tick);
+        .map_or(0, |p| p.current_tick(now_nanos));
     ctx.mem.write_u32(args[0], seek).map_err(Stop::Fault)?;
     Ok(S_OK)
 }
@@ -2883,6 +2912,152 @@ mod tests {
                 .advance(3_000_000_000, &mut ctx.state.mixer, &*ctx.mem);
             let back_to_a = ctx.state.mixer.due(3_000_000_000, &*ctx.mem);
             assert!(back_to_a.last().unwrap().iter().any(|&s| s > 0));
+        });
+    }
+
+    #[test]
+    fn loop_points_disable_tempo_segment_state_time_tempo_pmsg_and_stop_match_dx7() {
+        const G_TEMPO_PARAM: [u8; 16] = [
+            0xa5, 0x28, 0xac, 0xd2, 0x9b, 0xb3, 0xd1, 0x11, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93,
+            0xb1, 0xbd,
+        ];
+        const G_DISABLE_TEMPO: [u8; 16] = [
+            0x7d, 0x70, 0xfc, 0x45, 0xb4, 0x1d, 0xd2, 0x11, 0xbc, 0xac, 0x00, 0xa0, 0xc9, 0x22,
+            0xe6, 0xeb,
+        ];
+
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let perf =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_PERFORMANCE, ComState::None).unwrap();
+            let seg =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_SEGMENT, ComState::None).unwrap();
+            ctx.state.dmusic.segments.insert(
+                seg,
+                Segment {
+                    name: "TempoTest".to_owned(),
+                    length: 6144,
+                    repeats: u32::MAX,
+                    ..Segment::default()
+                },
+            );
+
+            // SetLoopPoints / GetLoopPoints round-trip.
+            let loop_start_out = ctx.state.heap.alloc(4);
+            let loop_end_out = ctx.state.heap.alloc(4);
+            assert_eq!(seg_set_loop_points(ctx, seg, &[768, 3072]).unwrap(), S_OK);
+            assert_eq!(
+                seg_get_loop_points(ctx, seg, &[loop_start_out, loop_end_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(loop_start_out).unwrap(), 768);
+            assert_eq!(ctx.mem.read_u32(loop_end_out).unwrap(), 3072);
+
+            // GUID_DisableTempo is accepted by IDirectMusicSegment::SetParam.
+            let g_disable = ctx.state.heap.alloc(16);
+            ctx.mem.write(g_disable, &G_DISABLE_TEMPO).unwrap();
+            assert_eq!(
+                seg_set_param(ctx, seg, &[g_disable, 0xffff_ffff, 0, 0, 0]).unwrap(),
+                S_OK
+            );
+
+            // PlaySegment writes ppSegmentState; GetSeek and GetTime advance with declared clock.
+            let state_out = ctx.state.heap.alloc(4);
+            assert_eq!(
+                perf_play_segment(ctx, perf, &[seg, 0, 0, 0, state_out]).unwrap(),
+                S_OK
+            );
+            let seg_state = ctx.mem.read_u32(state_out).unwrap();
+            assert_eq!(
+                ctx.state.com.interface_of(seg_state),
+                Some("IDirectMusicSegmentState")
+            );
+
+            let rt_out = ctx.state.heap.alloc(8);
+            let mt_out = ctx.state.heap.alloc(4);
+            let seek_out = ctx.state.heap.alloc(4);
+            assert_eq!(perf_get_time(ctx, perf, &[rt_out, mt_out]).unwrap(), S_OK);
+            assert_eq!(ctx.mem.read_u32(mt_out).unwrap(), 0);
+            assert_eq!(
+                seg_state_get_seek(ctx, seg_state, &[seek_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(seek_out).unwrap(), 0);
+
+            // At 120 BPM (768 ticks/beat, 2 beats/sec = 1536 ticks/sec), 500 ms -> 768 ticks.
+            ctx.clock_millis = 500;
+            assert_eq!(perf_get_time(ctx, perf, &[rt_out, mt_out]).unwrap(), S_OK);
+            let rt_bytes = ctx.mem.slice(rt_out, 8).unwrap();
+            let rt_val = u64::from_le_bytes(rt_bytes.try_into().unwrap());
+            assert_eq!(rt_val, 5_000_000);
+            assert_eq!(ctx.mem.read_u32(mt_out).unwrap(), 768);
+            assert_eq!(
+                seg_state_get_seek(ctx, seg_state, &[seek_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(seek_out).unwrap(), 768);
+
+            // AllocPMsg + SendPMsg(DMUS_PMSGT_TEMPO) at pack(8) +0x28/+0x38 re-anchors
+            // anchor_tick / anchor_nanos before updating tempo, and GetParam(GUID_TempoParam)
+            // reports the updated tempo.
+            let pmsg_out = ctx.state.heap.alloc(4);
+            assert_eq!(perf_alloc_pmsg(ctx, perf, &[0x40, pmsg_out]).unwrap(), S_OK);
+            let pmsg = ctx.mem.read_u32(pmsg_out).unwrap();
+            assert_eq!(ctx.mem.read_u32(pmsg).unwrap(), 0x40);
+            ctx.mem.write_u32(pmsg + 0x28, 4).unwrap(); // DMUS_PMSGT_TEMPO
+            ctx.mem.write(pmsg + 0x38, &240.0f64.to_le_bytes()).unwrap();
+            assert_eq!(perf_send_pmsg(ctx, perf, &[pmsg]).unwrap(), S_OK);
+
+            let playing = ctx.state.dmusic.playing.as_ref().expect("still playing");
+            assert_eq!(playing.anchor_tick, 768);
+            assert_eq!(playing.anchor_nanos, 500_000_000);
+            assert_eq!(playing.millibpm, 240_000);
+
+            // Advance another 250 ms at 240 BPM (3072 ticks/sec -> +768 ticks = 1536).
+            ctx.clock_millis = 750;
+            assert_eq!(
+                seg_state_get_seek(ctx, seg_state, &[seek_out]).unwrap(),
+                S_OK
+            );
+            assert_eq!(ctx.mem.read_u32(seek_out).unwrap(), 1536);
+
+            let g_tempo = ctx.state.heap.alloc(16);
+            ctx.mem.write(g_tempo, &G_TEMPO_PARAM).unwrap();
+            let next_out = ctx.state.heap.alloc(4);
+            let param_out = ctx.state.heap.alloc(16);
+            assert_eq!(
+                perf_get_param(
+                    ctx,
+                    perf,
+                    &[g_tempo, 0xffff_ffff, 0, 0, next_out, param_out]
+                )
+                .unwrap(),
+                S_OK
+            );
+            let tempo_bytes = ctx.mem.slice(param_out + 8, 8).unwrap();
+            let got_tempo = f64::from_le_bytes(tempo_bytes.try_into().unwrap());
+            assert_eq!(got_tempo, 240.0);
+
+            // Unknown dwType in SendPMsg hits a clean NotWritten wall.
+            assert_eq!(perf_alloc_pmsg(ctx, perf, &[0x40, pmsg_out]).unwrap(), S_OK);
+            let bad_pmsg = ctx.mem.read_u32(pmsg_out).unwrap();
+            ctx.mem.write_u32(bad_pmsg + 0x28, 99).unwrap();
+            let err = perf_send_pmsg(ctx, perf, &[bad_pmsg]).unwrap_err();
+            assert!(matches!(
+                err,
+                Stop::NotWritten { ref what, .. }
+                    if what.contains("IDirectMusicPerformance::SendPMsg: dwType 99")
+            ));
+
+            // Stop with an unknown/stale pSegmentState does NOT stop active playback.
+            let stale_state =
+                crate::com::create(ctx, &super::DIRECT_MUSIC_SEGMENT_STATE, ComState::None)
+                    .unwrap();
+            assert_eq!(perf_stop(ctx, perf, &[0, stale_state, 0, 0]).unwrap(), S_OK);
+            assert!(ctx.state.dmusic.playing.is_some());
+
+            // Stop with the live pSegmentState stops the matching segment.
+            assert_eq!(perf_stop(ctx, perf, &[0, seg_state, 0, 0]).unwrap(), S_OK);
+            assert!(ctx.state.dmusic.playing.is_none());
         });
     }
 }

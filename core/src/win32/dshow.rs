@@ -390,6 +390,7 @@ pub fn create(ctx: &mut Ctx<'_>, interface: &'static Interface) -> Result<u32, S
         signalled: false,
         manual: true,
         held: None,
+        refs: 1,
     });
     ctx.state.filter_graphs.insert(
         identity,

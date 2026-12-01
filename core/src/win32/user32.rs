@@ -2464,7 +2464,7 @@ fn enum_windows(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
 fn load_string(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
     const RT_STRING: u32 = 6;
     let (hinstance, uid, buf, max_chars) = (args[0], args[1], args[2], args[3]);
-    if buf == 0 || max_chars == 0 {
+    if buf == 0 || (max_chars as i32) <= 0 {
         return Ok(0);
     }
     // A shim-supplied module handle has base 0 and no PE resources.
@@ -3372,6 +3372,7 @@ mod tests {
                 signalled: false,
                 manual: true,
                 held: None,
+                refs: 1,
             });
             ctx.mem.write_u32(ev_at, h_ev).unwrap();
 
