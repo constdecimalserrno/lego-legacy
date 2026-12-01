@@ -2,18 +2,19 @@
 //!
 //! Consumes `lego_legacy_catalog::TITLES` and each title's single-source
 //! `Title` declaration. Covers:
-//! - all 8 titles' unique keys, unique display names, valid hashes, guides,
+//! - all 9 titles' unique keys, unique display names, valid hashes, guides,
 //!   `/api/meta`, `/api/controls`, `/api/goals` JSON serialization, and MIDI
 //!   bank declarations;
 //! - real-disc `roster::{look_for, find_bank}` checks (loose, cabinet, IS3,
 //!   SafeDisc wrappers, wrong digest, missing member);
-//! - real-disc InstallShield 5/6 cabinet tests (Rock Raiders & Alpha Team);
+//! - real-disc InstallShield 5/6 cabinet tests (Rock Raiders, Alpha Team &
+//!   LEGO Stunt Rally);
 //! - real-disc InstallShield 3 archive tests (LEGO Chess `MAIN.Z` & `_SETUP.LIB`);
 //! - real-disc Roland `GM16.DLS` parsing and synth determinism.
 
 use lego_legacy_catalog::{
-    GM16, HOT_WHEELS_STUNT_TRACK_DRIVER, LEGOLAND, LEGO_ALPHA_TEAM, LEGO_CHESS, ROCK_RAIDERS,
-    TITLES,
+    GM16, HOT_WHEELS_STUNT_TRACK_DRIVER, LEGOLAND, LEGO_ALPHA_TEAM, LEGO_CHESS, LEGO_STUNT_RALLY,
+    ROCK_RAIDERS, TITLES,
 };
 use lego_legacy_core::cabinet::Cabinet;
 use lego_legacy_core::control::json::parse_json;
@@ -36,7 +37,7 @@ const ROCK_RAIDERS_WRAPPED: Title = Title {
 
 #[test]
 fn every_title_in_the_catalog_has_unique_identity_valid_image_and_populated_guide() {
-    assert_eq!(TITLES.len(), 8);
+    assert_eq!(TITLES.len(), 9);
     let expected_order = [
         "lego-rock-raiders",
         "hotwheels-stunt-track-driver",
@@ -46,6 +47,7 @@ fn every_title_in_the_catalog_has_unique_identity_valid_image_and_populated_guid
         "lego-racers",
         "legoland",
         "lego-island-2",
+        "lego-stunt-rally",
     ];
     let actual_order: Vec<&str> = TITLES.iter().map(|t| t.key).collect();
     assert_eq!(actual_order, expected_order);
@@ -468,6 +470,28 @@ fn a_cabinet_of_an_unknown_version_is_refused_by_number() {
         why,
         lego_legacy_core::cabinet::CabinetError::UnknownVersion(7)
     );
+}
+
+#[test]
+fn a_single_file_version_50_cabinet_reads_its_embedded_header_and_skips_empty_placeholders() {
+    let Some(mut iso) = open_iso(&LEGO_STUNT_RALLY.image) else {
+        return;
+    };
+    assert!(iso.read_joliet().expect("read joliet"));
+    let header =
+        Cabinet::read_embedded_header(&mut iso, "DATA1.CAB").expect("embedded IS5.0 header reads");
+    let cabinet = Cabinet::open(&header).expect("IS5.0 single-file cabinet opens");
+    assert_eq!(cabinet.entries().len(), 186);
+    assert!(cabinet.entries().iter().all(|e| !e.name.is_empty()));
+
+    let exe = cabinet.find("_msr.exe").expect("the header names _msr.exe");
+    assert!(exe.in_cabinet());
+    assert_eq!(exe.expanded, 1_785_913);
+    let span = iso
+        .read_range("DATA1.CAB", exe.offset, exe.compressed as usize)
+        .expect("the entry span reads");
+    let bytes = cabinet.unpack(exe, &span).expect("_msr.exe unpacks");
+    assert_eq!(hash::sha256_hex(&bytes), LEGO_STUNT_RALLY.image.sha256);
 }
 
 // --- Migrated real-disc InstallShield 3 archive tests (from core/tests/is3.rs) ---

@@ -3,7 +3,9 @@
 One heading per version, newest first. What each part of a crate's version means is in
 [ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
 
-## 0.1.0 — 2026-11-28
+## 0.1.0 — 2026-12-01
+
+Adds `lego-stunt-rally` (`LEGO_STUNT_RALLY`) as the ninth title in `TITLES` (`crates/catalog/{Cargo.toml,src/lib.rs,tests/catalog.rs}`, #446).
 
 Adds `lego-island-2` (`LEGO_ISLAND_2`) as the eighth title in `TITLES` (`crates/catalog/{Cargo.toml,src/lib.rs,tests/catalog.rs}`, #427).
 

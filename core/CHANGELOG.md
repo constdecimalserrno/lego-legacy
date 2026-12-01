@@ -3,7 +3,13 @@
 One heading per version, newest first. What each part of core's version means is in
 [ADR-0007](../docs/adr/0007-every-crate-carries-its-own-version.md).
 
-## 2.0.0 — 2026-11-30
+## 2.0.0 — 2026-12-01
+
+Single-file InstallShield 5.0 cabinet support and Golden Rule 4 guard update (`core/src/{cabinet,title,install,control/meta}.rs`, `core/tests/install.rs`, #446), strictly generic with zero title keys in `core/src/`:
+
+- **InstallShield 5.0 (`0x0100_0004`) & embedded-header reading (`core/src/cabinet.rs`):** Treats IS5.0 version word `0x0100_0004` as `major = 5`, skips `FILE_INVALID` (`flags == 0x0008`) empty-name directory placeholders in the version 5 descriptor loop, adds overflow-checked descriptor offsets in `Cabinet::open`, and adds `Cabinet::read_embedded_header(iso, path)` to read only the embedded header prefix of a single-file `DATA1.CAB` via `Iso::read_range` without loading the full archive into memory.
+- **Explicit single-file cabinet variants (`core/src/title.rs`, `core/src/install.rs`):** Adds declared `Kept::SingleCabinet(&'static str)` and `Installed::SingleCabinet(&'static str)` variants (zero disc sniffing, sharing cabinet unpack logic with `Kept::Cabinet` / `Installed::Cabinet`), plus unit and integration tests for IS5.0 `0x0100_0004`, placeholder skipping, embedded header prefix reading, and damaged-cabinet refusal.
+- **Golden Rule 4 guard (`core/src/control/meta.rs`):** Adds `"lego-stunt-rally"` to `forbidden_keys`.
 
 ADR-0009 32-bit `XRGB8888` software rasteriser `BilinearArgb8888` pure-Rust + `aarch64` NEON / `x86_64` baseline SSE2 fast paths (`core/src/raster/{mod,span/{mod,rust,aarch64,x86_64}}.rs`, #434), driven by LEGO Island 2 empirical profiling and preserving Golden Rule 1 bit-for-bit across `aarch64`, `x86_64` (SysV + Win64), and pure Rust (`LEGO_LEGACY_ARCH=rust`) with zero `LLSNAP v2` schema changes, zero title keys in `core/src/`, zero FMA, zero `algebraic_*`, zero approximate `rcp`/`rsqrt`, and zero `x18`/`w18`:
 

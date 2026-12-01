@@ -458,6 +458,16 @@ impl Tree {
                     title.install_dir,
                 )?
             }
+            crate::title::Installed::SingleCabinet(dir) => {
+                let cab_path = crate::title::disc_join(dir, "DATA1.CAB");
+                let header = crate::cabinet::Cabinet::read_embedded_header(&mut iso, &cab_path)
+                    .map_err(|e| iso.wall().map_or(e, Into::into))?;
+                self.set_cabinet(
+                    &header,
+                    &crate::title::disc_join(dir, "DATA"),
+                    title.install_dir,
+                )?
+            }
             crate::title::Installed::Copied(from) => self
                 .set_copied(&mut iso, from, title.install_dir)
                 .map_err(|e| iso.wall().unwrap_or_else(|| e.to_string()))?,

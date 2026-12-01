@@ -43,6 +43,25 @@ pub(crate) fn disc_join(dir: &str, name: &str) -> String {
 }
 
 impl EntryImage {
+    fn read_from_cabinet(
+        &self,
+        iso: &mut crate::disc::Iso,
+        dir: &str,
+        header: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let cabinet = crate::cabinet::Cabinet::open(header)?;
+        let entry = cabinet
+            .find(self.path)
+            .ok_or_else(|| format!("the cabinet does not hold {}", self.path))?
+            .clone();
+        let span = iso.read_range(
+            &disc_join(dir, &format!("DATA{}.CAB", entry.volume)),
+            entry.offset,
+            entry.compressed as usize,
+        )?;
+        Ok(cabinet.unpack(&entry, &span)?)
+    }
+
     /// Read this image out of a pressing, wherever it is kept.
     ///
     /// # Errors
@@ -57,17 +76,14 @@ impl EntryImage {
             }
             Kept::Cabinet(dir) => {
                 let header = iso.read(&disc_join(dir, "DATA1.HDR"))?;
-                let cabinet = crate::cabinet::Cabinet::open(&header)?;
-                let entry = cabinet
-                    .find(self.path)
-                    .ok_or_else(|| format!("the cabinet does not hold {}", self.path))?
-                    .clone();
-                let span = iso.read_range(
-                    &disc_join(dir, &format!("DATA{}.CAB", entry.volume)),
-                    entry.offset,
-                    entry.compressed as usize,
+                self.read_from_cabinet(iso, dir, &header)
+            }
+            Kept::SingleCabinet(dir) => {
+                let header = crate::cabinet::Cabinet::read_embedded_header(
+                    iso,
+                    &disc_join(dir, "DATA1.CAB"),
                 )?;
-                Ok(cabinet.unpack(&entry, &span)?)
+                self.read_from_cabinet(iso, dir, &header)
             }
         }
     }
@@ -82,6 +98,10 @@ pub enum Kept {
     /// subdirectory (`""` for the disc root), by the name its header gives it
     /// (#53, #427).
     Cabinet(&'static str),
+    /// In a single-file InstallShield 5 cabinet (`DATA1.CAB`, header embedded
+    /// at offset 0 with no separate `DATA1.HDR`) under the given disc
+    /// subdirectory (`""` for the disc root) (#446).
+    SingleCabinet(&'static str),
     /// Imploded in the InstallShield 3 archive on the disc named here, by its
     /// path in it (#143).
     Imploded(&'static str),
@@ -179,9 +199,14 @@ pub const WINDOWS_95: Windows = Windows {
 /// other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installed {
-    /// Unpacked out of the pressing's InstallShield cabinet under the given
-    /// disc subdirectory (`""` for the disc root) (#16, #427).
+    /// Unpacked out of the pressing's InstallShield cabinet (`DATA1.HDR` +
+    /// `DATA{n}.CAB`) under the given disc subdirectory (`""` for the disc
+    /// root) (#16, #427).
     Cabinet(&'static str),
+    /// Unpacked out of a single-file InstallShield 5 cabinet (`DATA1.CAB` with
+    /// embedded header, no `DATA1.HDR`) under the given disc subdirectory (`""`
+    /// for the disc root) (#446).
+    SingleCabinet(&'static str),
     /// Copied whole out of a directory of the disc, which is what an
     /// installer does for a title that ships its files loose.
     Copied(&'static str),

@@ -1,0 +1,18 @@
+[package]
+name = "lego-stunt-rally"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lego-stunt-rally"
+path = "src/main.rs"
+
+[dependencies]
+lego-legacy-core = { path = "../../core", version = "=2.0.0" }
