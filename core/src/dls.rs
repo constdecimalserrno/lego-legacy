@@ -316,8 +316,11 @@ fn wsmp(b: &[u8]) -> Result<Sample, Error> {
     let size = word(b, 0)? as usize;
     let looped = match word(b, 16)? {
         0 => None,
-        1 => match word(b, size + 4)? {
-            0 => match (word(b, size + 8)?, word(b, size + 12)?) {
+        1 => match word(b, size.saturating_add(4))? {
+            0 => match (
+                word(b, size.saturating_add(8))?,
+                word(b, size.saturating_add(12))?,
+            ) {
                 // DirectMusic Producer writes a `(0, 0)` loop entry for unlooped waves.
                 (0, 0) => None,
                 (start, length) => Some((start, length)),
@@ -325,7 +328,10 @@ fn wsmp(b: &[u8]) -> Result<Sample, Error> {
             // DirectMusic Producer writes `ulType == 255` (`0xFF`) as a one-shot
             // unlooped sentinel (e.g. `yello.dlp`).
             255 => {
-                let _ = (word(b, size + 8)?, word(b, size + 12)?);
+                let _ = (
+                    word(b, size.saturating_add(8))?,
+                    word(b, size.saturating_add(12))?,
+                );
                 None
             }
             _ => {

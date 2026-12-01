@@ -21,7 +21,7 @@ use lego_stunt_rally::LEGO_STUNT_RALLY;
 
 const ROOT: &str = LEGO_STUNT_RALLY.install_dir;
 const FIRST_LIGHT_BUDGET: u64 = 1_500_000_000;
-const FIRST_LIGHT_SNAP_FLIP: u64 = 20;
+const FIRST_LIGHT_SNAP_FLIP: u64 = 570;
 
 struct TempDir(PathBuf);
 
@@ -64,7 +64,6 @@ fn first_light_cli(data_root: &std::path::Path) -> Cli {
     Cli {
         route: Some(route_path("first-light.route")),
         data_root: Some(data_root.to_path_buf()),
-        guest_args: Some("/NOINTROVIDEO".to_owned()),
         trace: Trace::Off,
         ..Cli::default()
     }
@@ -289,7 +288,8 @@ fn first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_sn
         return;
     }
 
-    // 1. Mid-run inspection at flip 20 (animated Main Menu, before exit teardown):
+    // 1. Mid-run inspection at flip 570 (animated Main Menu on unflagged first-light.route,
+    //    after legospin.avi -> splash -> intro.avi and before exit teardown):
     //    proves unmodified guest QMDX.dll initialized DirectSound cleanly (no waveOut
     //    fallback, live primary + secondary DirectSound buffers) and DirectMusic
     //    loaded moto.dlp and is actively playing frontend.sgp with seqt.curl curves.
@@ -300,7 +300,6 @@ fn first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_sn
     mid_machine
         .load_title(&LEGO_STUNT_RALLY)
         .expect("load title");
-    mid_machine.state.guest_args = "/FROMLAUNCHER /NOINTROVIDEO".to_owned();
     mid_machine.route = Some(route.clone());
     mid_machine
         .tree
@@ -360,6 +359,10 @@ fn first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_sn
         "QMDX.dll configured DirectSound primary buffer format"
     );
     assert!(
+        !mid_log_text.contains("/NOINTROVIDEO"),
+        "first-light must run completely unflagged without /NOINTROVIDEO"
+    );
+    assert!(
         !mid_log_text.contains("waveOutOpen"),
         "QMDX.dll must not fall back to waveOut"
     );
@@ -372,35 +375,44 @@ fn first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_sn
         "DirectMusic started frontend.sgp"
     );
 
-    // 2. Full cold run of first-light.route: verify audible DirectMusic menu music
-    //    AND audible QMDX.dll DirectSound UI click SFX on Exit & Confirm clicks.
+    // 2. Full unflagged cold run of first-light.route: verify audible DirectMusic menu music
+    //    (flips 555..=574) AND audible QMDX.dll DirectSound UI click SFX on Exit & Confirm clicks
+    //    (flips 575..=605).
     let data_first = TempDir::new("fl-first");
     let first = testkit::run_headless(
         &LEGO_STUNT_RALLY,
         &first_light_cli(data_first.path()),
         FIRST_LIGHT_BUDGET,
     );
-    first.assert_exited(0).assert_flips(52);
+    first.assert_exited(0).assert_flips(605);
+    assert!(
+        !first.log.contains("/NOINTROVIDEO"),
+        "first-light must run completely unflagged without /NOINTROVIDEO"
+    );
+    assert!(
+        !first.log.contains("waveOutOpen"),
+        "QMDX.dll must not fall back to waveOut"
+    );
     assert!(
         !first.host.audio_blocks.is_empty(),
         "first-light.route must mix stereo PCM blocks"
     );
 
-    let music_pcm = pcm_in_flip_window(&first.host, 0, 21);
+    let music_pcm = pcm_in_flip_window(&first.host, 555, 574);
     let (music_rms, music_peak) = pcm_rms_peak(&music_pcm);
     assert!(
         music_rms > 40.0 && music_peak > 800,
         "DirectMusic moto.dlp + frontend.sgp must be audible on Main Menu (rms={music_rms:.2}, peak={music_peak})"
     );
 
-    let exit_sfx_pcm = pcm_in_flip_window(&first.host, 22, 43);
+    let exit_sfx_pcm = pcm_in_flip_window(&first.host, 575, 596);
     let (exit_rms, exit_peak) = pcm_rms_peak(&exit_sfx_pcm);
     assert!(
         exit_rms > 500.0 && exit_peak > 5_000,
         "QMDX.dll DirectSound Exit-button SFX must be audible (rms={exit_rms:.2}, peak={exit_peak})"
     );
 
-    let confirm_sfx_pcm = pcm_in_flip_window(&first.host, 44, 52);
+    let confirm_sfx_pcm = pcm_in_flip_window(&first.host, 597, 605);
     let (confirm_rms, confirm_peak) = pcm_rms_peak(&confirm_sfx_pcm);
     assert!(
         confirm_rms > 100.0 && confirm_peak > 8_000,
@@ -440,12 +452,11 @@ fn first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_sn
         "audio block flip schedule must be bit-exact across replays"
     );
 
-    // 4. Bit-exact LLSNAP v2 cold snapshot/restore parity at flip 20 including PCM audio.
+    // 4. Bit-exact LLSNAP v2 cold snapshot/restore parity at Main Menu flip 570 including PCM audio.
     let snap_capture_root = TempDir::new("snap-capture");
     let mut host_a = Headless::new();
     let mut machine_a = Machine::new(&LEGO_STUNT_RALLY, &mut host_a).expect("machine");
     machine_a.load_title(&LEGO_STUNT_RALLY).expect("load title");
-    machine_a.state.guest_args = "/FROMLAUNCHER /NOINTROVIDEO".to_owned();
     machine_a.route = Some(route.clone());
     machine_a.snapshot_every = Some(FIRST_LIGHT_SNAP_FLIP);
     machine_a
@@ -465,7 +476,7 @@ fn first_light_mixes_audible_qmdx_directsound_and_directmusic_with_replay_and_sn
             .path()
             .join(format!("flip-{FIRST_LIGHT_SNAP_FLIP}.snapshot")),
     )
-    .expect("read flip-20.snapshot");
+    .expect("read flip-570.snapshot");
 
     let snap_restore_root = TempDir::new("snap-restore");
     let mut host_b = Headless::new();

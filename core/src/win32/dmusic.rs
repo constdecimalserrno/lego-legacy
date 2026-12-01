@@ -407,13 +407,7 @@ impl DirectMusic {
             if tick >= seg_len {
                 break;
             }
-            let bpm = if seg.tempo_disabled {
-                self.playing
-                    .as_ref()
-                    .map_or(DEFAULT_MILLIBPM, |p| p.millibpm)
-            } else {
-                active_millibpm(&seg, tick, self.active_style(&seg, tick))
-            };
+            let bpm = self.segment_millibpm(&seg, tick);
             let mut raw = Vec::new();
             render_measure(
                 &seg,
@@ -470,13 +464,7 @@ impl DirectMusic {
             return;
         };
         let start_tick = seg.play_start;
-        let millibpm = if seg.tempo_disabled {
-            self.playing
-                .as_ref()
-                .map_or(DEFAULT_MILLIBPM, |p| p.millibpm)
-        } else {
-            active_millibpm(seg, start_tick, self.active_style(seg, start_tick))
-        };
+        let millibpm = self.segment_millibpm(seg, start_tick);
         let repeats = seg.repeats;
         self.channel_transpose = [0; 16];
         self.playing = Some(PlayingSegment {
@@ -565,15 +553,7 @@ impl DirectMusic {
                             cur.repeats_left - 1
                         };
                         let restart_tick = if has_explicit_loop { seg.loop_start } else { 0 };
-                        let next_bpm = if seg.tempo_disabled {
-                            cur.millibpm
-                        } else {
-                            active_millibpm(
-                                &seg,
-                                restart_tick,
-                                self.active_style(&seg, restart_tick),
-                            )
-                        };
+                        let next_bpm = self.segment_millibpm(&seg, restart_tick);
                         self.push_segment_notif(
                             DMUS_NOTIFICATION_SEGLOOP,
                             restart_tick,
@@ -615,15 +595,7 @@ impl DirectMusic {
                     }
                 }
 
-                let measure_bpm = if seg.tempo_disabled {
-                    cur.millibpm
-                } else {
-                    active_millibpm(
-                        &seg,
-                        cur.next_measure_tick,
-                        self.active_style(&seg, cur.next_measure_tick),
-                    )
-                };
+                let measure_bpm = self.segment_millibpm(&seg, cur.next_measure_tick);
                 let mut transpose = self.channel_transpose;
                 let mut raw_events = Vec::new();
                 render_measure(
@@ -759,6 +731,16 @@ impl DirectMusic {
                 music_time,
                 ref_time: now_nanos / 100,
             });
+        }
+    }
+
+    fn segment_millibpm(&self, seg: &Segment, tick: u32) -> u32 {
+        if seg.tempo_disabled {
+            self.playing
+                .as_ref()
+                .map_or(DEFAULT_MILLIBPM, |p| p.millibpm)
+        } else {
+            active_millibpm(seg, tick, self.active_style(seg, tick))
         }
     }
 
