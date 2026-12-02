@@ -353,6 +353,7 @@ fn compiled_tv_wasm_and_tv_html_script_execute_in_js_vm() -> Result<(), String> 
     let rgba1 = bgra_to_rgba(&bgra1);
     let rgba2 = bgra_to_rgba(&bgra2);
 
+    let kf_png = lego_legacy_core::png::encode(w, h, &bgra1);
     let kf_wire = encode_binary_frame_with_pointer_state(
         FRAME_FLAG_PNG_KEYFRAME,
         10,
@@ -361,7 +362,7 @@ fn compiled_tv_wasm_and_tv_html_script_execute_in_js_vm() -> Result<(), String> 
         (12, 18),
         true,
         false,
-        b"png-bytes",
+        &kf_png,
     );
     let delta_payload = encode_xor_rle(&bgra1, &bgra2)?;
     let delta_wire = encode_binary_frame_with_pointer_state(
@@ -420,6 +421,11 @@ fn compiled_tv_wasm_and_tv_html_script_execute_in_js_vm() -> Result<(), String> 
     );
     let _ = writeln!(
         js,
+        "const KF_PNG = decodeBase64('{}');",
+        encode_base64(&kf_png)
+    );
+    let _ = writeln!(
+        js,
         "const KF_WIRE = decodeBase64('{}');",
         encode_base64(&kf_wire)
     );
@@ -457,18 +463,30 @@ const mod = new WebAssembly.Module(WASM_BYTES);
 const inst = new WebAssembly.Instance(mod, {});
 const wasm = inst.exports;
 
-// 3. Video keyframe -> RGBA commit -> XOR-RLE delta -> pointer & cursor round-trip.
+// 3. Video synchronous PNG keyframe -> framebuffer parity -> XOR-RLE delta -> video_decode_png_raw.
 const kfInPtr = wasm.video_input_reserve(KF_WIRE.length) >>> 0;
 new Uint8Array(wasm.memory.buffer, kfInPtr, KF_WIRE.length).set(KF_WIRE);
 assertEq(wasm.video_process_frame(KF_WIRE.length, 1000.0), 0, 'keyframe rc');
 assertEq(wasm.video_pending_width(), FRAME_W, 'pending width');
 assertEq(wasm.video_pending_height(), FRAME_H, 'pending height');
-assertEq(wasm.video_payload_len(), 9, 'keyframe payload len');
+assertEq(wasm.video_frame_width(), FRAME_W, 'sync keyframe width');
+assertEq(wasm.video_frame_height(), FRAME_H, 'sync keyframe height');
+assertEq(wasm.video_payload_len(), KF_PNG.length, 'keyframe payload len');
 const payloadPtr = wasm.video_payload_ptr() >>> 0;
-const payloadBytes = new Uint8Array(wasm.memory.buffer, payloadPtr, 9);
-let payloadText = '';
-for (let i = 0; i < payloadBytes.length; i++) payloadText += String.fromCharCode(payloadBytes[i]);
-assertEq(payloadText, 'png-bytes', 'keyframe payload bytes');
+const payloadBytes = new Uint8Array(wasm.memory.buffer, payloadPtr, KF_PNG.length);
+for (let i = 0; i < KF_PNG.length; i++) {
+  if (payloadBytes[i] !== KF_PNG[i]) {
+    throw new Error('keyframe payload mismatch at byte ' + i);
+  }
+}
+// Synchronous WASM PNG decode populated the framebuffer immediately (no commit_keyframe needed).
+assertEq(wasm.video_framebuffer_len(), RGBA1.length, 'sync keyframe fb byte len');
+const kfFbActual = new Uint8Array(wasm.memory.buffer, wasm.video_framebuffer_ptr() >>> 0, RGBA1.length);
+for (let i = 0; i < RGBA1.length; i++) {
+  if (kfFbActual[i] !== RGBA1[i]) {
+    throw new Error('sync keyframe fb mismatch at byte ' + i + ': expected ' + RGBA1[i] + ', got ' + kfFbActual[i]);
+  }
+}
 assertEq(wasm.video_last_flip(), 10, 'keyframe flip');
 assertEq(wasm.video_has_pointer(), 1, 'keyframe has_pointer');
 assertEq(wasm.video_pointer_x(), 12, 'keyframe pointer_x');
@@ -477,11 +495,7 @@ assertEq(wasm.video_pointer_shown(), 1, 'keyframe pointer_shown');
 assertEq(wasm.video_cursor_blank(), 0, 'keyframe cursor_blank');
 assertEq(wasm.video_cursor_visible(), 1, 'keyframe cursor_visible');
 
-const fbReservePtr = wasm.video_framebuffer_reserve(FRAME_W, FRAME_H) >>> 0;
-if (fbReservePtr === 0) throw new Error('video_framebuffer_reserve returned null');
-new Uint8Array(wasm.memory.buffer, fbReservePtr, RGBA1.length).set(RGBA1);
-assertEq(wasm.video_commit_keyframe(FRAME_W, FRAME_H), 0, 'commit_keyframe rc');
-
+// Apply XOR-RLE delta directly onto the synchronously decoded PNG keyframe.
 const deltaInPtr = wasm.video_input_reserve(DELTA_WIRE.length) >>> 0;
 new Uint8Array(wasm.memory.buffer, deltaInPtr, DELTA_WIRE.length).set(DELTA_WIRE);
 assertEq(wasm.video_process_frame(DELTA_WIRE.length, 1016.0), 1, 'delta rc');
@@ -501,6 +515,28 @@ assertEq(wasm.video_pointer_y(), 20, 'delta pointer_y');
 assertEq(wasm.video_pointer_shown(), 1, 'delta pointer_shown');
 assertEq(wasm.video_cursor_blank(), 1, 'delta cursor_blank');
 assertEq(wasm.video_cursor_visible(), 0, 'delta cursor_visible');
+
+// Standalone video_decode_png_raw round-trip (valid PNG then malformed PNG).
+const rawInPtr = wasm.video_input_reserve(KF_PNG.length) >>> 0;
+new Uint8Array(wasm.memory.buffer, rawInPtr, KF_PNG.length).set(KF_PNG);
+assertEq(wasm.video_decode_png_raw(KF_PNG.length), 0, 'video_decode_png_raw rc');
+assertEq(wasm.video_frame_width(), FRAME_W, 'raw png width');
+assertEq(wasm.video_frame_height(), FRAME_H, 'raw png height');
+const rawFbActual = new Uint8Array(wasm.memory.buffer, wasm.video_framebuffer_ptr() >>> 0, RGBA1.length);
+for (let i = 0; i < RGBA1.length; i++) {
+  if (rawFbActual[i] !== RGBA1[i]) {
+    throw new Error('raw png fb mismatch at byte ' + i);
+  }
+}
+new Uint8Array(wasm.memory.buffer, wasm.video_input_reserve(4) >>> 0, 4).set([1, 2, 3, 4]);
+assertEq(wasm.video_decode_png_raw(4), -6, 'video_decode_png_raw bad rc');
+
+// Backwards-compatible reserve_framebuffer + commit_keyframe path still works for tv.html.
+const fbReservePtr = wasm.video_framebuffer_reserve(FRAME_W, FRAME_H) >>> 0;
+if (fbReservePtr === 0) throw new Error('video_framebuffer_reserve returned null');
+new Uint8Array(wasm.memory.buffer, fbReservePtr, RGBA1.length).set(RGBA1);
+assertEq(wasm.video_commit_keyframe(FRAME_W, FRAME_H), 0, 'commit_keyframe rc');
+
 assertEq(wasm.cursor_is_overlay_visible(1, 0), 1, 'cursor_is_overlay_visible shown+nonblank');
 assertEq(wasm.cursor_is_overlay_visible(1, 1), 0, 'cursor_is_overlay_visible shown+blank');
 assertEq(wasm.cursor_should_hide_native(1, 1, 0), 1, 'cursor_should_hide_native takeover+hidden');

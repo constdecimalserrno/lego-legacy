@@ -1,12 +1,14 @@
-//! Zero-crate Rust-to-WASM media & coordinate engine for LEGO TV (`/tv`, #462).
+//! Zero-crate Rust-to-WASM media & coordinate engine for LEGO TV (`/tv`, #462, #487).
 //!
-//! Pure-Rust modules (`video`, `audio`, `cursor`) are tested natively with
-//! `cargo test -p lego-tv-wasm`, while thin `#[no_mangle] pub extern "C"`
-//! functions expose linear-memory buffers directly to browser JS with zero
-//! per-frame allocations.
+//! Pure-Rust modules (`inflate`, `png`, `video`, `audio`, `cursor`) are tested
+//! natively with `cargo test -p lego-tv-wasm`, while thin
+//! `#[no_mangle] pub extern "C"` functions expose linear-memory buffers
+//! directly to browser JS with zero per-frame allocations.
 
 pub mod audio;
 pub mod cursor;
+pub mod inflate;
+pub mod png;
 pub mod video;
 
 use audio::AudioDecoder;
@@ -55,6 +57,23 @@ pub extern "C" fn video_input_reserve(len: usize) -> *mut u8 {
 pub extern "C" fn video_process_frame(input_len: usize, now_ms: f64) -> i32 {
     with_engine(|e| match e.video.process_input(input_len, now_ms) {
         Ok(outcome) => outcome.as_code(),
+        Err(err) => err.as_code(),
+    })
+}
+
+/// Decode a standalone PNG file placed in the first `len` bytes of the video
+/// input buffer directly into the linear-memory `RGBA8888` framebuffer.
+///
+/// Returns `0` on success (updating `video_frame_width`, `video_frame_height`,
+/// and `video_framebuffer_*`) or a negative [`video::VideoError`] code on
+/// failure (clearing `has_keyframe` without mutating the framebuffer).
+#[no_mangle]
+pub extern "C" fn video_decode_png_raw(len: u32) -> i32 {
+    let Ok(input_len) = usize::try_from(len) else {
+        return video::VideoError::MalformedPng.as_code();
+    };
+    with_engine(|e| match e.video.decode_png_raw_input(input_len) {
+        Ok(_) => 0,
         Err(err) => err.as_code(),
     })
 }

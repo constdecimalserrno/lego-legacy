@@ -9,6 +9,7 @@
 //!   where `ptr_flags & 0x01` = `POINTER_FLAG_SHOWN` and `ptr_flags & 0x02` = `POINTER_FLAG_BLANK`.
 
 use crate::cursor::cursor_overlay_visible;
+use crate::png::{decode_to_rgba_into, PngError, PngScratch};
 
 /// Binary video frame v1 header size in bytes.
 pub const FRAME_HEADER_LEN: usize = 9;
@@ -33,12 +34,11 @@ const MAX_FRAME_DIM: u32 = 4096;
 /// Outcome of processing one binary WS video frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessOutcome {
-    /// Keyframe header parsed; JS should decode PNG payload from
-    /// `(payload_ptr, payload_len)`, write RGBA into `reserve_framebuffer(w, h)`,
-    /// and call `commit_keyframe(w, h)`.
+    /// PNG keyframe decoded synchronously into the persistent linear-memory
+    /// `RGBA8888` framebuffer; ready for immediate GPU/canvas upload.
     Keyframe { width: u32, height: u32 },
     /// XOR-RLE delta applied in-place onto the persistent linear-memory RGBA
-    /// framebuffer; JS can call `ctx.putImageData` immediately.
+    /// framebuffer; ready for immediate GPU/canvas upload.
     DeltaApplied,
     /// Delta arrived before a keyframe (or with different dimensions after a
     /// channel switch / resize); safely ignored until the next keyframe.
@@ -56,7 +56,7 @@ impl ProcessOutcome {
     }
 }
 
-/// Errors returned by video frame parsing or PackBits-RLE delta decoding.
+/// Errors returned by video frame parsing, PNG decoding, or PackBits-RLE delta decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoError {
     TruncatedHeader,
@@ -64,6 +64,8 @@ pub enum VideoError {
     UnknownFrameKind,
     MalformedDelta,
     FramebufferSizeMismatch,
+    MalformedPng,
+    PngDimensionMismatch,
 }
 
 impl VideoError {
@@ -75,6 +77,8 @@ impl VideoError {
             Self::UnknownFrameKind => -3,
             Self::MalformedDelta => -4,
             Self::FramebufferSizeMismatch => -5,
+            Self::MalformedPng => -6,
+            Self::PngDimensionMismatch => -7,
         }
     }
 }
@@ -356,11 +360,30 @@ pub fn apply_bgra_xor_rle_to_rgba(
     Ok(())
 }
 
+/// Force every pixel's alpha byte in an `RGBA8888` framebuffer to `255` so
+/// subsequent zero-run XOR-RLE skips preserve the opaque-framebuffer invariant.
+fn normalize_framebuffer_alpha(framebuffer: &mut [u8]) {
+    let (pxs, _) = framebuffer.as_chunks_mut::<4>();
+    for [_, _, _, a] in pxs {
+        *a = 255;
+    }
+}
+
+/// Map a low-level [`PngError`] to the stable C-ABI [`VideoError`] code.
+const fn map_png_error(err: PngError) -> VideoError {
+    match err {
+        PngError::DimensionMismatch => VideoError::PngDimensionMismatch,
+        PngError::DimensionsOutOfBounds => VideoError::InvalidDimensions,
+        _ => VideoError::MalformedPng,
+    }
+}
+
 /// Persistent linear-memory video frame decoder with rolling telemetry.
 #[derive(Debug)]
 pub struct VideoDecoder {
     input: Vec<u8>,
     framebuffer: Vec<u8>,
+    png_scratch: PngScratch,
     width: u32,
     height: u32,
     has_keyframe: bool,
@@ -399,6 +422,7 @@ impl VideoDecoder {
         Self {
             input: Vec::new(),
             framebuffer: Vec::new(),
+            png_scratch: PngScratch::new(),
             width: 0,
             height: 0,
             has_keyframe: false,
@@ -513,7 +537,9 @@ impl VideoDecoder {
     /// Parse and process `input_len` bytes from the linear-memory input buffer.
     ///
     /// # Errors
-    /// Returns [`VideoError`] if the frame header or XOR-RLE payload is invalid.
+    /// Returns [`VideoError`] if the frame header, PNG keyframe payload
+    /// (`MalformedPng`, `PngDimensionMismatch`, `InvalidDimensions`), or
+    /// XOR-RLE delta payload is invalid.
     pub fn process_input(
         &mut self,
         input_len: usize,
@@ -527,15 +553,41 @@ impl VideoDecoder {
 
         match hdr.kind {
             FRAME_KIND_PNG_KEYFRAME => {
-                // Invalidate the prior delta base until this keyframe is decoded and committed.
+                // Invalidate the prior delta base immediately so a failed PNG decode
+                // forces subsequent deltas to return NeedsKeyframe instead of XORing a stale frame.
                 self.has_keyframe = false;
+                let payload_end = hdr
+                    .payload_offset
+                    .checked_add(hdr.payload_len)
+                    .ok_or(VideoError::MalformedPng)?;
+                let payload = slice
+                    .get(hdr.payload_offset..payload_end)
+                    .ok_or(VideoError::MalformedPng)?;
+                let expected_w = u32::from(hdr.width);
+                let expected_h = u32::from(hdr.height);
+                let info = decode_to_rgba_into(
+                    payload,
+                    Some((expected_w, expected_h)),
+                    &mut self.framebuffer,
+                    &mut self.png_scratch,
+                    MAX_FRAME_DIM,
+                )
+                .map_err(map_png_error)?;
+                if info.has_alpha {
+                    normalize_framebuffer_alpha(&mut self.framebuffer);
+                }
                 self.apply_header_metadata(&hdr);
-                self.pending_width = u32::from(hdr.width);
-                self.pending_height = u32::from(hdr.height);
+                self.width = info.width;
+                self.height = info.height;
+                self.pending_width = info.width;
+                self.pending_height = info.height;
+                self.has_keyframe = true;
+                self.keyframes = self.keyframes.saturating_add(1);
+                self.total_frames = self.total_frames.saturating_add(1);
                 self.record_telemetry(input_len, now_ms);
                 Ok(ProcessOutcome::Keyframe {
-                    width: u32::from(hdr.width),
-                    height: u32::from(hdr.height),
+                    width: info.width,
+                    height: info.height,
                 })
             }
             FRAME_KIND_XOR_RLE_DELTA => {
@@ -544,8 +596,12 @@ impl VideoDecoder {
                 if !self.has_keyframe || w != self.width || h != self.height {
                     return Ok(ProcessOutcome::NeedsKeyframe);
                 }
+                let payload_end = hdr
+                    .payload_offset
+                    .checked_add(hdr.payload_len)
+                    .ok_or(VideoError::MalformedDelta)?;
                 let payload = slice
-                    .get(hdr.payload_offset..hdr.payload_offset + hdr.payload_len)
+                    .get(hdr.payload_offset..payload_end)
                     .ok_or(VideoError::MalformedDelta)?;
                 apply_bgra_xor_rle_to_rgba(&mut self.framebuffer, payload)?;
                 self.apply_header_metadata(&hdr);
@@ -579,10 +635,7 @@ impl VideoDecoder {
         if self.framebuffer.len() != expected {
             return Err(VideoError::FramebufferSizeMismatch);
         }
-        let (pxs, _) = self.framebuffer.as_chunks_mut::<4>();
-        for [_, _, _, a] in pxs {
-            *a = 255;
-        }
+        normalize_framebuffer_alpha(&mut self.framebuffer);
         self.width = width;
         self.height = height;
         self.has_keyframe = true;
@@ -591,10 +644,57 @@ impl VideoDecoder {
         Ok(())
     }
 
+    /// Decode a standalone PNG file already placed in the first `input_len`
+    /// bytes of the input buffer directly into the linear-memory RGBA8888
+    /// framebuffer.
+    ///
+    /// # Errors
+    /// Returns [`VideoError::MalformedPng`] or [`VideoError::InvalidDimensions`]
+    /// on malformed or out-of-bounds PNG input, leaving `has_keyframe = false`.
+    pub fn decode_png_raw_input(&mut self, input_len: usize) -> Result<(u32, u32), VideoError> {
+        self.has_keyframe = false;
+        let png_bytes = self
+            .input
+            .get(..input_len)
+            .ok_or(VideoError::MalformedPng)?;
+        let info = decode_to_rgba_into(
+            png_bytes,
+            None,
+            &mut self.framebuffer,
+            &mut self.png_scratch,
+            MAX_FRAME_DIM,
+        )
+        .map_err(map_png_error)?;
+        if info.has_alpha {
+            normalize_framebuffer_alpha(&mut self.framebuffer);
+        }
+        self.payload_offset = 0;
+        self.payload_len = input_len;
+        self.width = info.width;
+        self.height = info.height;
+        self.pending_width = info.width;
+        self.pending_height = info.height;
+        self.has_keyframe = true;
+        self.keyframes = self.keyframes.saturating_add(1);
+        self.total_frames = self.total_frames.saturating_add(1);
+        Ok((info.width, info.height))
+    }
+
+    /// Convenience helper for native unit tests: copy standalone PNG bytes into
+    /// `input` and decode via [`Self::decode_png_raw_input`].
+    ///
+    /// # Errors
+    /// Returns [`VideoError`] on malformed or out-of-bounds PNG input.
+    pub fn decode_png_raw_slice(&mut self, png_bytes: &[u8]) -> Result<(u32, u32), VideoError> {
+        self.input.clear();
+        self.input.extend_from_slice(png_bytes);
+        self.decode_png_raw_input(png_bytes.len())
+    }
+
     /// Convenience helper for native unit tests: copy `bytes` into input and process.
     ///
     /// # Errors
-    /// Returns [`VideoError`] on invalid header or delta.
+    /// Returns [`VideoError`] on invalid header, PNG keyframe, or delta.
     pub fn process_slice(
         &mut self,
         bytes: &[u8],
@@ -736,11 +836,17 @@ impl VideoDecoder {
     pub const fn total_frames(&self) -> u64 {
         self.total_frames
     }
+
+    #[must_use]
+    pub const fn keyframes(&self) -> u64 {
+        self.keyframes
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lego_legacy_core::png as core_png;
 
     /// Local PackBits-RLE encoder matching `core/src/control/ws.rs` for zero-crate unit tests.
     fn packbits_xor_bgra(prev_bgra: &[u8], curr_bgra: &[u8]) -> Vec<u8> {
@@ -926,7 +1032,8 @@ mod tests {
             ProcessOutcome::NeedsKeyframe
         );
 
-        // Parse and commit keyframe 1.
+        // Decode keyframe 1 synchronously straight into the RGBA8888 framebuffer.
+        let kf_png = core_png::encode(u32::from(w), u32::from(h), &bgra1);
         let kf_frame = build_v2_frame(
             FRAME_KIND_PNG_KEYFRAME,
             1,
@@ -935,7 +1042,7 @@ mod tests {
             5,
             6,
             POINTER_FLAG_SHOWN,
-            b"fake-png",
+            &kf_png,
         );
         assert_eq!(
             dec.process_slice(&kf_frame, 110.0)?,
@@ -944,7 +1051,11 @@ mod tests {
                 height: u32::from(h),
             }
         );
-        dec.commit_keyframe_rgba(u32::from(w), u32::from(h), &bgra_to_rgba_opaque(&bgra1))?;
+        assert!(dec.has_keyframe());
+        assert_eq!((dec.width(), dec.height()), (u32::from(w), u32::from(h)));
+        assert_eq!(dec.keyframes(), 1);
+        assert_eq!(dec.total_frames(), 1);
+        assert_eq!(dec.framebuffer(), bgra_to_rgba_opaque(&bgra1).as_slice());
 
         // Apply delta -> must equal bgra2 converted to opaque RGBA bit-for-bit!
         assert_eq!(
@@ -985,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn uncommitted_keyframe_and_reserve_framebuffer_reject_subsequent_deltas(
+    fn malformed_or_mismatched_png_keyframe_and_reserve_framebuffer_reject_deltas(
     ) -> Result<(), VideoError> {
         let mut dec = VideoDecoder::new();
         let (w, h) = (4u16, 4u16);
@@ -993,7 +1104,8 @@ mod tests {
         let bgra2 = vec![0x20u8; 4 * 4 * 4];
         let rle = packbits_xor_bgra(&bgra1, &bgra2);
 
-        let kf1 = build_v2_frame(FRAME_KIND_PNG_KEYFRAME, 1, w, h, 0, 0, 0, b"png1");
+        let kf1_png = core_png::encode(4, 4, &bgra1);
+        let kf1 = build_v2_frame(FRAME_KIND_PNG_KEYFRAME, 1, w, h, 0, 0, 0, &kf1_png);
         assert_eq!(
             dec.process_slice(&kf1, 10.0)?,
             ProcessOutcome::Keyframe {
@@ -1001,20 +1113,13 @@ mod tests {
                 height: 4
             }
         );
-        dec.commit_keyframe_rgba(4, 4, &bgra_to_rgba_opaque(&bgra1))?;
         assert!(dec.has_keyframe());
         let saved_fb = dec.framebuffer().to_vec();
 
-        // (a) A new keyframe arrives, but its async PNG decode fails (commit_keyframe is never called).
-        // Subsequent delta must be rejected as NeedsKeyframe instead of XORing onto the old frame!
+        // (a) A malformed PNG keyframe fails cleanly, clears has_keyframe, leaves
+        // framebuffer intact, and forces subsequent deltas to return NeedsKeyframe.
         let kf2 = build_v2_frame(FRAME_KIND_PNG_KEYFRAME, 2, w, h, 0, 0, 0, b"bad-png");
-        assert_eq!(
-            dec.process_slice(&kf2, 20.0)?,
-            ProcessOutcome::Keyframe {
-                width: 4,
-                height: 4
-            }
-        );
+        assert_eq!(dec.process_slice(&kf2, 20.0), Err(VideoError::MalformedPng));
         assert!(!dec.has_keyframe());
         let delta = build_v2_frame(FRAME_KIND_XOR_RLE_DELTA, 3, w, h, 0, 0, 0, &rle);
         assert_eq!(
@@ -1023,7 +1128,26 @@ mod tests {
         );
         assert_eq!(dec.framebuffer(), saved_fb.as_slice());
 
-        // (b) After committing again, calling reserve_framebuffer clears has_keyframe until commit.
+        // (b) A valid PNG whose dimensions disagree with the WS header fails with
+        // PngDimensionMismatch and clears has_keyframe.
+        assert_eq!(
+            dec.process_slice(&kf1, 35.0)?,
+            ProcessOutcome::Keyframe {
+                width: 4,
+                height: 4
+            }
+        );
+        assert!(dec.has_keyframe());
+        let wrong_dim_png = core_png::encode(8, 4, &[0x33u8; 8 * 4 * 4]);
+        let kf_mismatch = build_v2_frame(FRAME_KIND_PNG_KEYFRAME, 4, w, h, 0, 0, 0, &wrong_dim_png);
+        assert_eq!(
+            dec.process_slice(&kf_mismatch, 38.0),
+            Err(VideoError::PngDimensionMismatch)
+        );
+        assert!(!dec.has_keyframe());
+        assert_eq!(dec.framebuffer(), saved_fb.as_slice());
+
+        // (c) Calling reserve_framebuffer clears has_keyframe until commit_keyframe.
         dec.commit_keyframe_rgba(4, 4, &bgra_to_rgba_opaque(&bgra1))?;
         assert!(dec.has_keyframe());
         assert!(dec.reserve_framebuffer(4, 4).is_some());
@@ -1042,8 +1166,116 @@ mod tests {
     }
 
     #[test]
+    fn decode_png_raw_decodes_standalone_frames_and_invalidates_on_error() -> Result<(), VideoError>
+    {
+        let mut dec = VideoDecoder::new();
+        for (w, h) in [(1u32, 1u32), (300, 150), (640, 480)] {
+            let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+            for i in 0..(w * h) as usize {
+                bgra.extend_from_slice(&[
+                    (i as u8).wrapping_mul(5),
+                    (i as u8).wrapping_mul(9),
+                    (i as u8).wrapping_mul(13),
+                    0x55,
+                ]);
+            }
+            let png = core_png::encode(w, h, &bgra);
+            assert_eq!(dec.decode_png_raw_slice(&png)?, (w, h));
+            assert!(dec.has_keyframe());
+            assert_eq!((dec.width(), dec.height()), (w, h));
+            assert_eq!(dec.framebuffer(), bgra_to_rgba_opaque(&bgra).as_slice());
+        }
+
+        let snapshot = dec.framebuffer().to_vec();
+        assert_eq!(
+            dec.decode_png_raw_slice(b"corrupt"),
+            Err(VideoError::MalformedPng)
+        );
+        assert!(!dec.has_keyframe());
+        assert_eq!(dec.framebuffer(), snapshot.as_slice());
+        assert_eq!(
+            dec.decode_png_raw_input(usize::MAX),
+            Err(VideoError::MalformedPng)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rgba32_png_normalizes_alpha_to_opaque_in_both_keyframe_and_raw_paths(
+    ) -> Result<(), VideoError> {
+        // Minimal 1x1 RGBA32 (color_type=6) PNG with pixel [0x11, 0x22, 0x33, 0x44]
+        // (filter=0, stored DEFLATE block, valid CRC-32 and Adler-32).
+        const CRC_TABLE: [u32; 256] = {
+            let mut table = [0u32; 256];
+            let mut n = 0usize;
+            while n < 256 {
+                let mut c = n as u32;
+                let mut k = 0;
+                while k < 8 {
+                    c = (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
+                    k += 1;
+                }
+                table[n] = c;
+                n += 1;
+            }
+            table
+        };
+        let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = !0u32;
+            for &b in kind.iter().chain(data) {
+                crc = CRC_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
+
+        let raw = [0u8, 0x11, 0x22, 0x33, 0x44];
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &raw {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        let adler = (b << 16) | a;
+        let mut zlib = vec![0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut rgba_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        push_chunk(
+            &mut rgba_png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        push_chunk(&mut rgba_png, b"IDAT", &zlib);
+        push_chunk(&mut rgba_png, b"IEND", &[]);
+
+        let mut dec = VideoDecoder::new();
+        // 1. Standalone raw PNG path normalizes alpha to 255 and updates payload_len.
+        assert_eq!(dec.decode_png_raw_slice(&rgba_png)?, (1, 1));
+        assert!(dec.has_keyframe());
+        assert_eq!(dec.payload_len(), rgba_png.len());
+        assert_eq!(dec.framebuffer(), &[0x11, 0x22, 0x33, 255]);
+
+        // 2. WS keyframe path normalizes alpha to 255 as well.
+        let kf_wire = build_v2_frame(FRAME_KIND_PNG_KEYFRAME, 9, 1, 1, 0, 0, 0, &rgba_png);
+        assert_eq!(
+            dec.process_slice(&kf_wire, 50.0)?,
+            ProcessOutcome::Keyframe {
+                width: 1,
+                height: 1
+            }
+        );
+        assert!(dec.has_keyframe());
+        assert_eq!(dec.framebuffer(), &[0x11, 0x22, 0x33, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn v1_frame_after_v2_clears_stale_pointer_shown_and_blank_flags() -> Result<(), VideoError> {
         let mut dec = VideoDecoder::new();
+        let png8 = core_png::encode(8, 8, &[0x42u8; 8 * 8 * 4]);
         let v2_blank = build_v2_frame(
             FRAME_KIND_PNG_KEYFRAME,
             1,
@@ -1052,7 +1284,7 @@ mod tests {
             4,
             4,
             POINTER_FLAG_SHOWN | POINTER_FLAG_BLANK,
-            b"v2",
+            &png8,
         );
         dec.process_slice(&v2_blank, 10.0)?;
         assert!(dec.has_pointer());
@@ -1068,7 +1300,7 @@ mod tests {
         v1.extend_from_slice(&2u32.to_le_bytes());
         v1.extend_from_slice(&8u16.to_le_bytes());
         v1.extend_from_slice(&8u16.to_le_bytes());
-        v1.extend_from_slice(b"v1");
+        v1.extend_from_slice(&png8);
         dec.process_slice(&v1, 20.0)?;
         assert!(!dec.has_pointer());
         assert_eq!(dec.pointer_flags(), 0);
