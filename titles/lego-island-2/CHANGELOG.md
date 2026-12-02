@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a title's version means
 
 ## 0.1.0 — 2026-12-01
 
+Updates the `"MP3DEC.ASI"` run-log assertion in `titles/lego-island-2/tests/lego_island_2.rs` to match case-insensitively after core #450's original-case `FindFirstFileA` enumeration (zero guest or route drift).
+
 Re-pins LEGO Island 2 `first-light`'s memory digest for core #447's `kernel32::spawn` TIB `fs:[0x24]` thread-ID off-by-one fix (`titles/lego-island-2/tests/lego_island_2.rs`): `cursor` (`1,423,625,458`), `flips` (`2,218`), `declared_millis` (`53,397`), every frame, every PCM audio block, and every other test stay bit-exact, while the spawned worker thread's TIB `fs:[0x24]` word in guest RAM now carries its true thread ID (`2`) instead of colliding with the main thread (`1`). Also initializes `Title::default_guest_args` (`""`). Untagged until its release.
 
 Live `/watch` autonomous TAS playtest, bringup documentation, and full 6-target gate verification (#435), running on `lego-legacy-core` `=2.0.0`:

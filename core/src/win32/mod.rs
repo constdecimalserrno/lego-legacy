@@ -898,26 +898,6 @@ impl State {
             .insert(value_name, Some((kind, bytes)));
     }
 
-    /// Remove a registry value written or declared under `path`, recording a
-    /// tombstone in `registry_overrides` so the deletion persists across cold
-    /// restarts (#450). Returns `true` when the value existed.
-    pub fn delete_registry_value(&mut self, path: &str, name: &str) -> bool {
-        let key = folded(path);
-        let value_name = folded(name);
-        let removed = self
-            .registry
-            .get_mut(&key)
-            .and_then(|values| values.remove(&value_name))
-            .is_some();
-        if removed {
-            self.registry_overrides
-                .entry(key)
-                .or_default()
-                .insert(value_name, None);
-        }
-        removed
-    }
-
     /// Guest-mutated registry overrides accumulated in this run and any prior
     /// runs on the same profile.
     #[must_use]
@@ -958,12 +938,22 @@ impl State {
     }
 
     /// Seed a declared key, as a title's installer would have left it. Does
-    /// not mark the value as a guest-written override.
+    /// not mark the value as a guest-written override, and never clobbers an
+    /// already-loaded profile override for the same `(key, name)`.
     pub fn declare_registry(&mut self, path: &str, name: &str, kind: u32, bytes: Vec<u8>) {
+        let key = folded(path);
+        let value_name = folded(name);
+        if self
+            .registry_overrides
+            .get(&key)
+            .is_some_and(|values| values.contains_key(&value_name))
+        {
+            return;
+        }
         self.registry
-            .entry(folded(path))
+            .entry(key)
             .or_default()
-            .insert(folded(name), (kind, bytes));
+            .insert(value_name, (kind, bytes));
     }
 
     /// Whether one of this title's own movies is playing right now.
