@@ -1,7 +1,7 @@
 //! Tier 3 seeded deterministic fault-injection simulation suite for `tools/tv`
-//! (`PROG-007`, `PROG-012`, `PROG-043`, `PROG-045`, `PROG-075`, issue #476).
+//! (`PROG-007`, `PROG-012`, `PROG-043`, `PROG-045`, `PROG-075`, issues #476, #477).
 //!
-//! Pure-`std` + workspace-only (`lego-legacy-core` JSON parser); zero external
+//! Pure-`std` + workspace-only (`lego-legacy-core` JSON/WS codecs); zero external
 //! crates, zero `.unwrap()` / `.expect()` (`RULE-025`), and zero `Sim*` adapters
 //! or runtime fault flags in `tools/tv/src/` (`PROG-045`).
 //!
@@ -10,12 +10,22 @@
 //! - `LEGO_TV_SIM_SEEDS`: number of deterministic seeds to run when
 //!   `LEGO_TV_SIM_SEED` is unset (default: `32`).
 
+mod common;
+
+use common::{drain_sim_http_headers, read_sim_ws_frame_raw, SimWsFrame, SimWsStream};
 use lego_legacy_core::control::json::{parse_json, JsonValue};
+use lego_legacy_core::control::ws::{
+    websocket_accept_key, write_handshake_response, write_ws_frame, OPCODE_BINARY, OPCODE_CLOSE,
+    OPCODE_PING, OPCODE_PONG, OPCODE_TEXT,
+};
 use lego_tv::playlist::{
     build_playlist_with, parse_route_stats, BuiltPlaylist, ChannelMode, PlaylistConfig,
     RouteSource, RunnableTitle,
 };
-use lego_tv::proxy::ChildHttpTransport;
+use lego_tv::proxy::{
+    write_masked_ws_frame, ChildHttpTransport, WsRelaySession, WsStepOutcome, WsUpstreamTransport,
+    KEEPALIVE_INTERVAL_MS, MAX_MID_FRAME_RETRIES, MAX_WS_PAYLOAD_BYTES, UPSTREAM_WS_KEY,
+};
 use lego_tv::runner::{ChildHandle, SupervisorBackend, SupervisorEngine};
 use lego_tv::server::{dispatch_tv_api_with, handle_proxy_http_with, read_http_request};
 use lego_tv::state::{SharedState, TvMode, TvState};
@@ -156,6 +166,8 @@ struct SimSummary {
     calm_steps: u64,
     generations: u64,
     faults_injected: u64,
+    ws_frames_relayed: u64,
+    ws_faults_injected: u64,
     calm_converged: bool,
     trace_digest: u64,
     ok: bool,
@@ -166,14 +178,16 @@ impl SimSummary {
         format!(
             concat!(
                 "{{\"seed\":\"0x{:016x}\",\"steps\":{},\"calm_steps\":{},\"generations\":{},",
-                "\"faults_injected\":{},\"calm_converged\":{},",
-                "\"trace_digest\":\"0x{:016x}\",\"ok\":{}}}"
+                "\"faults_injected\":{},\"ws_frames_relayed\":{},\"ws_faults_injected\":{},",
+                "\"calm_converged\":{},\"trace_digest\":\"0x{:016x}\",\"ok\":{}}}"
             ),
             self.seed,
             self.steps,
             self.calm_steps,
             self.generations,
             self.faults_injected,
+            self.ws_frames_relayed,
+            self.ws_faults_injected,
             self.calm_converged,
             self.trace_digest,
             self.ok
@@ -185,14 +199,16 @@ impl SimSummary {
         format!(
             concat!(
                 "{{\"seed\":\"0x{:016x}\",\"steps\":{},\"calm_steps\":{},\"generations\":{},",
-                "\"faults_injected\":{},\"calm_converged\":{},",
-                "\"trace_digest\":\"0x{:016x}\",\"ok\":false,\"error\":\"{}\"}}"
+                "\"faults_injected\":{},\"ws_frames_relayed\":{},\"ws_faults_injected\":{},",
+                "\"calm_converged\":{},\"trace_digest\":\"0x{:016x}\",\"ok\":false,\"error\":\"{}\"}}"
             ),
             self.seed,
             self.steps,
             self.calm_steps,
             self.generations,
             self.faults_injected,
+            self.ws_frames_relayed,
+            self.ws_faults_injected,
             self.calm_converged,
             self.trace_digest,
             escaped
@@ -973,6 +989,303 @@ impl SupervisorBackend for SimBackend {
 }
 
 // ---------------------------------------------------------------------------
+// In-memory WebSocket relay transport & fault injection (`PROG-043`, #477)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimWsConnectFault {
+    None,
+    Http503,
+    BadAcceptKey,
+    TruncatedHandshake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimWsFrameFault {
+    MidFrameEof,
+    FragmentedFinZero,
+    MaskedServerFrame,
+    OversizedPayload,
+    WouldBlockExhausted,
+    UpstreamClose,
+}
+
+struct SimWsConnection {
+    addr: SocketAddr,
+    raw_target: String,
+    peer: SimWsStream,
+    headers_drained: bool,
+}
+
+impl SimWsConnection {
+    fn ensure_upgrade_request_verified(&mut self) -> Result<(), String> {
+        if self.headers_drained {
+            return Ok(());
+        }
+        let req = drain_sim_http_headers(&mut self.peer)?;
+        let expected_first = format!("GET {} HTTP/1.1\r\n", self.raw_target);
+        if !req.starts_with(&expected_first) {
+            return Err(format!(
+                "upstream WS upgrade request line mismatch: expected `{expected_first}`, got `{req}`"
+            ));
+        }
+        if !req.contains(&format!("Sec-WebSocket-Key: {UPSTREAM_WS_KEY}\r\n")) {
+            return Err(format!(
+                "upstream WS upgrade request missing expected key: {req}"
+            ));
+        }
+        self.headers_drained = true;
+        Ok(())
+    }
+
+    fn read_upstream_frame(&mut self) -> Result<Option<SimWsFrame>, String> {
+        self.ensure_upgrade_request_verified()?;
+        match read_sim_ws_frame_raw(&mut self.peer) {
+            Ok(frame) => Ok(frame),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(format!("read upstream WS frame from {}: {e}", self.addr)),
+        }
+    }
+}
+
+struct SimWsTransport {
+    world: Rc<RefCell<SimWorld>>,
+    next_connect_fault: SimWsConnectFault,
+    active: Option<SimWsConnection>,
+    closed_peers: Vec<SimWsConnection>,
+    ws_faults_injected: u64,
+}
+
+impl SimWsTransport {
+    fn new(world: Rc<RefCell<SimWorld>>) -> Self {
+        Self {
+            world,
+            next_connect_fault: SimWsConnectFault::None,
+            active: None,
+            closed_peers: Vec::new(),
+            ws_faults_injected: 0,
+        }
+    }
+
+    fn arm_connect_fault(&mut self, fault: SimWsConnectFault) {
+        self.next_connect_fault = fault;
+    }
+
+    fn active_mut(&mut self) -> Option<&mut SimWsConnection> {
+        self.active.as_mut()
+    }
+
+    fn take_closed_peers(&mut self) -> Vec<SimWsConnection> {
+        std::mem::take(&mut self.closed_peers)
+    }
+
+    fn note_ws_fault(&mut self) {
+        self.ws_faults_injected = self.ws_faults_injected.saturating_add(1);
+        let mut w = self.world.borrow_mut();
+        w.faults_injected = w.faults_injected.saturating_add(1);
+    }
+}
+
+impl WsUpstreamTransport for SimWsTransport {
+    type Stream = SimWsStream;
+
+    fn connect(&mut self, addr: SocketAddr, raw_target: &str) -> io::Result<Self::Stream> {
+        let mut world = self.world.borrow_mut();
+
+        // PROG-043: fail immediately on any destination not registered in `live_children`.
+        if !world.registry.live_children.contains_key(&addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("connection refused: unknown child addr {addr}"),
+            ));
+        }
+
+        let fault = if world.faults_enabled {
+            let f = self.next_connect_fault;
+            self.next_connect_fault = SimWsConnectFault::None;
+            f
+        } else {
+            self.next_connect_fault = SimWsConnectFault::None;
+            SimWsConnectFault::None
+        };
+
+        let (client_end, mut server_end) = SimWsStream::pair();
+        match fault {
+            SimWsConnectFault::Http503 => {
+                world.faults_injected = world.faults_injected.saturating_add(1);
+                drop(world);
+                self.ws_faults_injected = self.ws_faults_injected.saturating_add(1);
+                server_end
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")?;
+                server_end.close_write();
+                return Ok(client_end);
+            }
+            SimWsConnectFault::BadAcceptKey => {
+                world.faults_injected = world.faults_injected.saturating_add(1);
+                drop(world);
+                self.ws_faults_injected = self.ws_faults_injected.saturating_add(1);
+                server_end.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid-accept-key==\r\n\r\n",
+                )?;
+                server_end.close_write();
+                return Ok(client_end);
+            }
+            SimWsConnectFault::TruncatedHandshake => {
+                world.faults_injected = world.faults_injected.saturating_add(1);
+                drop(world);
+                self.ws_faults_injected = self.ws_faults_injected.saturating_add(1);
+                server_end
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n")?;
+                server_end.close_write();
+                return Ok(client_end);
+            }
+            SimWsConnectFault::None => {}
+        }
+        drop(world);
+
+        let accept = websocket_accept_key(UPSTREAM_WS_KEY);
+        write!(
+            server_end,
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )?;
+
+        if let Some(prev) = self.active.replace(SimWsConnection {
+            addr,
+            raw_target: raw_target.to_owned(),
+            peer: server_end,
+            headers_drained: false,
+        }) {
+            self.closed_peers.push(prev);
+        }
+
+        Ok(client_end)
+    }
+}
+
+fn inject_upstream_ws_frame_fault(
+    peer: &mut SimWsStream,
+    fault: SimWsFrameFault,
+) -> Result<(), String> {
+    match fault {
+        SimWsFrameFault::MidFrameEof => {
+            peer.write_all(&[0x80 | OPCODE_BINARY, 16, 0xaa, 0xbb, 0xcc])
+                .map_err(|e| format!("write MidFrameEof: {e}"))?;
+            peer.close_write();
+        }
+        SimWsFrameFault::FragmentedFinZero => {
+            peer.write_all(&[OPCODE_BINARY, 4, 1, 2, 3, 4])
+                .map_err(|e| format!("write FIN=0 frame: {e}"))?;
+        }
+        SimWsFrameFault::MaskedServerFrame => {
+            peer.write_all(&[
+                0x80 | OPCODE_BINARY,
+                0x80 | 4,
+                0x11,
+                0x22,
+                0x33,
+                0x44,
+                0xaa,
+                0xbb,
+                0xcc,
+                0xdd,
+            ])
+            .map_err(|e| format!("write masked server frame: {e}"))?;
+        }
+        SimWsFrameFault::OversizedPayload => {
+            let over_len = (MAX_WS_PAYLOAD_BYTES as u64).saturating_add(1);
+            let mut hdr = Vec::with_capacity(10);
+            hdr.push(0x80 | OPCODE_BINARY);
+            hdr.push(127);
+            hdr.extend_from_slice(&over_len.to_be_bytes());
+            peer.write_all(&hdr)
+                .map_err(|e| format!("write oversized frame header: {e}"))?;
+        }
+        SimWsFrameFault::WouldBlockExhausted => {
+            peer.write_all(&[0x80 | OPCODE_BINARY, 4])
+                .map_err(|e| format!("write WouldBlock header: {e}"))?;
+            peer.inject_would_blocks(MAX_MID_FRAME_RETRIES.saturating_add(1));
+            peer.write_all(&[0xde, 0xad, 0xbe, 0xef])
+                .map_err(|e| format!("write WouldBlock tail: {e}"))?;
+        }
+        SimWsFrameFault::UpstreamClose => {
+            write_ws_frame(peer, OPCODE_CLOSE, &[])
+                .map_err(|e| format!("write upstream OPCODE_CLOSE: {e}"))?;
+            peer.close_write();
+        }
+    }
+    Ok(())
+}
+
+fn drain_downstream_expect_open(
+    browser_end: &mut SimWsStream,
+    digest: &mut Fnv1a64,
+    ws_frames_relayed: &mut u64,
+) -> Result<Vec<SimWsFrame>, String> {
+    let mut frames = Vec::new();
+    loop {
+        match read_sim_ws_frame_raw(browser_end) {
+            Ok(Some(frame)) => {
+                if !frame.fin {
+                    return Err(
+                        "downstream WS received unexpected fragmented FIN=0 frame".to_owned()
+                    );
+                }
+                if frame.masked {
+                    return Err("downstream WS received unexpected masked server frame".to_owned());
+                }
+                if frame.opcode == OPCODE_CLOSE {
+                    return Err(
+                        "downstream WS received forbidden OPCODE_CLOSE while relay must stay open"
+                            .to_owned(),
+                    );
+                }
+                if matches!(frame.opcode, OPCODE_BINARY | OPCODE_TEXT) {
+                    *ws_frames_relayed = ws_frames_relayed.saturating_add(1);
+                }
+                digest.write_u8(frame.opcode);
+                digest.write_u64(frame.payload.len() as u64);
+                if let Some(&first) = frame.payload.first() {
+                    digest.write_u8(first);
+                }
+                if let Some(&last) = frame.payload.last() {
+                    digest.write_u8(last);
+                }
+                frames.push(frame);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return Err(format!(
+                    "downstream WS stream closed or corrupted unexpectedly: {e}"
+                ));
+            }
+        }
+    }
+    Ok(frames)
+}
+
+fn random_ws_connect_fault(rng: &mut SimRng) -> SimWsConnectFault {
+    match rng.gen_range_usize(0, 3) {
+        0 => SimWsConnectFault::Http503,
+        1 => SimWsConnectFault::BadAcceptKey,
+        _ => SimWsConnectFault::TruncatedHandshake,
+    }
+}
+
+fn random_ws_frame_fault(rng: &mut SimRng) -> SimWsFrameFault {
+    match rng.gen_range_usize(0, 6) {
+        0 => SimWsFrameFault::MidFrameEof,
+        1 => SimWsFrameFault::FragmentedFinZero,
+        2 => SimWsFrameFault::MaskedServerFrame,
+        3 => SimWsFrameFault::OversizedPayload,
+        4 => SimWsFrameFault::WouldBlockExhausted,
+        _ => SimWsFrameFault::UpstreamClose,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Wire HTTP helpers & invariant checker
 // ---------------------------------------------------------------------------
 
@@ -1321,6 +1634,8 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
     let mut mono = MonotonicTracker::new(&state);
     let mut steps = 0u64;
     let mut calm_steps = 0u64;
+    let mut ws_frames_relayed = 0u64;
+    let mut ws_faults_injected = 0u64;
 
     let run_result = (|| -> Result<(), String> {
         // -------------------------------------------------------------------
@@ -1944,13 +2259,498 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
         }
 
         // -------------------------------------------------------------------
-        // Phase 2: Randomized fault-injection chaos loop
+        // Phase 1w: Targeted RFC 6455 WS relay protocol, fault-injection,
+        //           WouldBlock retry boundary (80 vs 81), keepalive boundary
+        //           (9_999ms vs 10_000ms), and idle generation switch (#477)
+        // -------------------------------------------------------------------
+        let mut ws_transport = SimWsTransport::new(Rc::clone(&world));
+        let ws_bogus_res = ws_transport.connect(bogus_addr, "/api/stream?fps=30");
+        match ws_bogus_res {
+            Ok(_) => {
+                return Err(
+                    "PROG-043 violation: SimWsTransport allowed unknown SocketAddr".to_owned(),
+                );
+            }
+            Err(err)
+                if !err
+                    .to_string()
+                    .contains("connection refused: unknown child addr") =>
+            {
+                return Err(format!(
+                    "PROG-019 violation: unexpected WS unknown-addr error `{err}`"
+                ));
+            }
+            Err(_) => {}
+        }
+
+        let (mut ws_relay_client, mut ws_browser_client) = SimWsStream::pair();
+        let ws_test_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        write_handshake_response(&mut ws_relay_client, ws_test_key)
+            .map_err(|e| format!("write downstream WS 101 handshake: {e}"))?;
+        let ds_handshake = drain_sim_http_headers(&mut ws_browser_client)?;
+        if !ds_handshake.contains(" 101 ")
+            || !ds_handshake.contains(&format!(
+                "Sec-WebSocket-Accept: {}",
+                websocket_accept_key(ws_test_key)
+            ))
+        {
+            return Err(format!("downstream WS handshake invalid: {ds_handshake}"));
+        }
+
+        let ws_init_ms = world.borrow().clock.now_ms();
+        let mut ws_session =
+            WsRelaySession::new(ws_transport, "/api/stream?fps=30".to_owned(), ws_init_ms);
+
+        // Ensure an active child is running before WS protocol checks.
+        if state.active_child().1.is_none() {
+            world.borrow_mut().clock.advance(SIM_SPAWN_BACKOFF_MS + 100);
+            let t = world.borrow().clock.now_ms();
+            engine.tick(t);
+            steps += 1;
+        }
+        if state.active_child().1.is_none() {
+            return Err("phase1w: expected active child before WS relay checks".to_owned());
+        }
+
+        // 1w-a. Handshake faults: HTTP 503, bad Sec-WebSocket-Accept, truncated headers.
+        for connect_fault in [
+            SimWsConnectFault::Http503,
+            SimWsConnectFault::BadAcceptKey,
+            SimWsConnectFault::TruncatedHandshake,
+        ] {
+            ws_session.transport_mut().arm_connect_fault(connect_fault);
+            let now_ms = world.borrow().clock.now_ms();
+            let outcome = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w connect fault {connect_fault:?} errored: {e}"))?;
+            if outcome != WsStepOutcome::Wait || ws_session.is_connected() {
+                return Err(format!(
+                    "phase1w connect fault {connect_fault:?} expected Wait+disconnected, got {outcome:?} connected={}",
+                    ws_session.is_connected()
+                ));
+            }
+            let _ = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            steps += 1;
+        }
+
+        // Connect cleanly and verify binary + text relay.
+        {
+            let now_ms = world.borrow().clock.now_ms();
+            let outcome = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w initial WS connect failed: {e}"))?;
+            if outcome != WsStepOutcome::Continue || !ws_session.is_connected() {
+                return Err(format!(
+                    "phase1w expected initial WS connect Continue, got {outcome:?}"
+                ));
+            }
+            let seed_tag = world.borrow_mut().rng.next_u64();
+            let bin_payload = seed_tag.to_le_bytes().to_vec();
+            let txt_payload = format!("tv-seed-{seed_tag:016x}").into_bytes();
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| "phase1w missing active WS connection".to_owned())?;
+                write_ws_frame(&mut conn.peer, OPCODE_BINARY, &bin_payload)
+                    .map_err(|e| format!("write upstream binary: {e}"))?;
+                write_ws_frame(&mut conn.peer, OPCODE_TEXT, &txt_payload)
+                    .map_err(|e| format!("write upstream text: {e}"))?;
+            }
+            let o1 = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w binary relay step: {e}"))?;
+            let o2 = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w text relay step: {e}"))?;
+            if o1 != WsStepOutcome::Continue || o2 != WsStepOutcome::Continue {
+                return Err(format!(
+                    "phase1w expected Continue for data frames, got {o1:?}/{o2:?}"
+                ));
+            }
+            let got = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            if got.len() != 2
+                || got.first().map(|f| (f.opcode, f.payload.as_slice()))
+                    != Some((OPCODE_BINARY, bin_payload.as_slice()))
+                || got.get(1).map(|f| (f.opcode, f.payload.as_slice()))
+                    != Some((OPCODE_TEXT, txt_payload.as_slice()))
+            {
+                return Err(format!("phase1w binary/text relay mismatch: {got:?}"));
+            }
+            steps += 3;
+        }
+
+        // 1w-b. Upstream PING -> masked PONG with identical payload; downstream PING -> unmasked PONG.
+        {
+            let now_ms = world.borrow().clock.now_ms();
+            let up_ping =
+                format!("up-{:08x}", world.borrow_mut().rng.next_u64() as u32).into_bytes();
+            let ds_ping =
+                format!("ds-{:08x}", world.borrow_mut().rng.next_u64() as u32).into_bytes();
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| "phase1w-b missing active WS connection".to_owned())?;
+                write_ws_frame(&mut conn.peer, OPCODE_PING, &up_ping)
+                    .map_err(|e| format!("write upstream PING: {e}"))?;
+            }
+            let _ = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-b upstream PING step: {e}"))?;
+            let up_pong = ws_session
+                .transport_mut()
+                .active_mut()
+                .ok_or_else(|| "phase1w-b missing active conn for PONG".to_owned())?
+                .read_upstream_frame()?;
+            match up_pong {
+                Some(SimWsFrame {
+                    fin: true,
+                    opcode: OPCODE_PONG,
+                    masked: true,
+                    payload,
+                }) if payload == up_ping => {}
+                other => {
+                    return Err(format!(
+                        "phase1w-b expected masked upstream PONG {up_ping:?}, got {other:?}"
+                    ));
+                }
+            }
+
+            // Downstream masked PING -> unmasked PONG with identical payload.
+            write_masked_ws_frame(&mut ws_browser_client, OPCODE_PING, &ds_ping)
+                .map_err(|e| format!("write downstream masked PING: {e}"))?;
+            let _ = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-b downstream PING step: {e}"))?;
+            let ds_frames = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            let matched_pong = ds_frames
+                .iter()
+                .any(|f| f.fin && !f.masked && f.opcode == OPCODE_PONG && f.payload == ds_ping);
+            if !matched_pong {
+                return Err(format!(
+                    "phase1w-b expected unmasked downstream PONG {ds_ping:?}, got {ds_frames:?}"
+                ));
+            }
+            steps += 2;
+        }
+
+        // 1w-c. WouldBlock mid-frame retry boundary (`<= 80` succeeds vs `> 80` fails cleanly, PROG-020).
+        {
+            let now_ms = world.borrow().clock.now_ms();
+            let ok_payload = vec![0x42, 0x43, 0x44, 0x45];
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| "phase1w-c missing active WS conn".to_owned())?;
+                conn.peer
+                    .write_all(&[0x80 | OPCODE_BINARY, ok_payload.len() as u8])
+                    .map_err(|e| format!("write 80-retry hdr: {e}"))?;
+                conn.peer.inject_would_blocks(MAX_MID_FRAME_RETRIES);
+                conn.peer
+                    .write_all(&ok_payload)
+                    .map_err(|e| format!("write 80-retry body: {e}"))?;
+            }
+            let o_ok = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-c 80-retry step failed: {e}"))?;
+            if o_ok != WsStepOutcome::Continue || !ws_session.is_connected() {
+                return Err(format!(
+                    "phase1w-c expected <= {MAX_MID_FRAME_RETRIES} WouldBlock retries to succeed, got {o_ok:?} connected={}",
+                    ws_session.is_connected()
+                ));
+            }
+            let got_ok = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            if got_ok.len() != 1
+                || got_ok.first().map(|f| f.payload.as_slice()) != Some(ok_payload.as_slice())
+            {
+                return Err(format!("phase1w-c 80-retry payload mismatch: {got_ok:?}"));
+            }
+
+            // Now 81 retries (`> 80`) -> drops stalled upstream cleanly without closing downstream.
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| "phase1w-c missing active WS conn for 81-retry".to_owned())?;
+                inject_upstream_ws_frame_fault(
+                    &mut conn.peer,
+                    SimWsFrameFault::WouldBlockExhausted,
+                )?;
+            }
+            ws_session.transport_mut().note_ws_fault();
+            let o_fail = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-c 81-retry step failed: {e}"))?;
+            if o_fail != WsStepOutcome::Continue || ws_session.is_connected() {
+                return Err(format!(
+                    "phase1w-c expected > {MAX_MID_FRAME_RETRIES} WouldBlock retries to drop upstream, got {o_fail:?} connected={}",
+                    ws_session.is_connected()
+                ));
+            }
+            let got_after_fail = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            if !got_after_fail.is_empty() {
+                return Err(format!(
+                    "phase1w-c stalled mid-frame leaked bytes downstream: {got_after_fail:?}"
+                ));
+            }
+            // Re-dial cleanly on next step.
+            let o_redial = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-c redial failed: {e}"))?;
+            if o_redial != WsStepOutcome::Continue || !ws_session.is_connected() {
+                return Err("phase1w-c failed to redial after WouldBlock timeout".to_owned());
+            }
+            steps += 3;
+        }
+
+        // 1w-d. Malformed upstream frames & upstream OPCODE_CLOSE: downstream stays open & recovers.
+        for frame_fault in [
+            SimWsFrameFault::MidFrameEof,
+            SimWsFrameFault::FragmentedFinZero,
+            SimWsFrameFault::MaskedServerFrame,
+            SimWsFrameFault::OversizedPayload,
+            SimWsFrameFault::UpstreamClose,
+        ] {
+            let now_ms = world.borrow().clock.now_ms();
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| format!("phase1w-d missing active conn for {frame_fault:?}"))?;
+                inject_upstream_ws_frame_fault(&mut conn.peer, frame_fault)?;
+            }
+            ws_session.transport_mut().note_ws_fault();
+            let o_drop = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-d fault {frame_fault:?} errored downstream: {e}"))?;
+            if o_drop != WsStepOutcome::Continue || ws_session.is_connected() {
+                return Err(format!(
+                    "phase1w-d fault {frame_fault:?} did not drop upstream cleanly: {o_drop:?}"
+                ));
+            }
+            let leaked = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            if !leaked.is_empty() {
+                return Err(format!(
+                    "phase1w-d fault {frame_fault:?} leaked downstream frames: {leaked:?}"
+                ));
+            }
+            let o_reconn = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-d redial after {frame_fault:?}: {e}"))?;
+            if o_reconn != WsStepOutcome::Continue || !ws_session.is_connected() {
+                return Err(format!("phase1w-d failed to redial after {frame_fault:?}"));
+            }
+            let recovery_payload = format!("recovered-{frame_fault:?}").into_bytes();
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| "phase1w-d missing reconnected conn".to_owned())?;
+                write_ws_frame(&mut conn.peer, OPCODE_BINARY, &recovery_payload)
+                    .map_err(|e| format!("phase1w-d write recovery frame: {e}"))?;
+            }
+            let _ = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-d relay recovery frame: {e}"))?;
+            let got = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            if got.len() != 1
+                || got.first().map(|f| f.payload.as_slice()) != Some(recovery_payload.as_slice())
+            {
+                return Err(format!(
+                    "phase1w-d recovery payload mismatch after {frame_fault:?}: {got:?}"
+                ));
+            }
+            steps += 3;
+        }
+
+        // 1w-e. Idle generation switch: old upstream immediately receives masked OPCODE_CLOSE
+        //       and new child is re-dialed without waiting for upstream data.
+        {
+            let _ = ws_session.transport_mut().take_closed_peers();
+            let (old_gen, old_addr_opt) = state.active_child();
+            let old_addr =
+                old_addr_opt.ok_or_else(|| "phase1w-e missing active child addr".to_owned())?;
+            let now_ms = world.borrow().clock.now_ms();
+            let next_r = send_http(
+                "POST",
+                "/api/tv/next",
+                b"{}",
+                &state,
+                &transport,
+                &mut engine,
+                now_ms,
+            )?;
+            if next_r.status != 200 {
+                return Err(format!(
+                    "phase1w-e POST /api/tv/next failed: {}",
+                    next_r.status
+                ));
+            }
+            let (new_gen, new_addr_opt) = state.active_child();
+            if new_gen <= old_gen || new_addr_opt.is_none() {
+                return Err(format!(
+                    "phase1w-e generation did not advance: old={old_gen} new={new_gen} addr={new_addr_opt:?}"
+                ));
+            }
+            // Old upstream is completely idle (zero bytes queued). Single step must close old & dial new!
+            let o_switch = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-e idle gen switch step failed: {e}"))?;
+            if o_switch != WsStepOutcome::Continue
+                || ws_session.active_generation() != Some(new_gen)
+            {
+                return Err(format!(
+                    "phase1w-e idle switch failed to reconnect to gen {new_gen}: outcome={o_switch:?} active_gen={:?}",
+                    ws_session.active_generation()
+                ));
+            }
+            let mut closed_peers = ws_session.transport_mut().take_closed_peers();
+            let old_peer = closed_peers
+                .iter_mut()
+                .rev()
+                .find(|c| c.addr == old_addr)
+                .ok_or_else(|| format!("phase1w-e missing closed peer for old addr {old_addr}"))?;
+            match old_peer.read_upstream_frame()? {
+                Some(SimWsFrame {
+                    fin: true,
+                    opcode: OPCODE_CLOSE,
+                    masked: true,
+                    ..
+                }) => {}
+                other => {
+                    return Err(format!(
+                        "phase1w-e expected masked OPCODE_CLOSE on old idle upstream, got {other:?}"
+                    ));
+                }
+            }
+            let gen_payload = format!("gen-{new_gen}-frame").into_bytes();
+            {
+                let conn = ws_session
+                    .transport_mut()
+                    .active_mut()
+                    .ok_or_else(|| "phase1w-e missing new gen WS conn".to_owned())?;
+                write_ws_frame(&mut conn.peer, OPCODE_BINARY, &gen_payload)
+                    .map_err(|e| format!("phase1w-e write new gen frame: {e}"))?;
+            }
+            let _ = ws_session
+                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                .map_err(|e| format!("phase1w-e relay new gen frame: {e}"))?;
+            let got = drain_downstream_expect_open(
+                &mut ws_browser_client,
+                &mut digest,
+                &mut ws_frames_relayed,
+            )?;
+            if got.len() != 1
+                || got.first().map(|f| f.payload.as_slice()) != Some(gen_payload.as_slice())
+            {
+                return Err(format!("phase1w-e new gen frame mismatch: {got:?}"));
+            }
+            steps += 2;
+        }
+
+        // 1w-f. Idle downstream keepalive OPCODE_PING("tv") at exact 10_000ms boundaries
+        //       (NOT at 9_999ms, PROG-020).
+        {
+            for cycle in 0..2 {
+                world
+                    .borrow_mut()
+                    .clock
+                    .advance(KEEPALIVE_INTERVAL_MS.saturating_sub(1));
+                let t_before = world.borrow().clock.now_ms();
+                let o_before = ws_session
+                    .step(&mut ws_relay_client, &state, &stop, t_before)
+                    .map_err(|e| format!("phase1w-f keepalive before step: {e}"))?;
+                if o_before != WsStepOutcome::Wait {
+                    return Err(format!(
+                        "phase1w-f cycle {cycle}: expected Wait at 9_999ms, got {o_before:?}"
+                    ));
+                }
+                let before_frames = drain_downstream_expect_open(
+                    &mut ws_browser_client,
+                    &mut digest,
+                    &mut ws_frames_relayed,
+                )?;
+                if !before_frames.is_empty() {
+                    return Err(format!(
+                        "phase1w-f cycle {cycle}: keepalive fired 1ms early at 9_999ms: {before_frames:?}"
+                    ));
+                }
+
+                world.borrow_mut().clock.advance(1);
+                let t_at = world.borrow().clock.now_ms();
+                let o_at = ws_session
+                    .step(&mut ws_relay_client, &state, &stop, t_at)
+                    .map_err(|e| format!("phase1w-f keepalive at step: {e}"))?;
+                if o_at != WsStepOutcome::Wait {
+                    return Err(format!(
+                        "phase1w-f cycle {cycle}: expected Wait at 10_000ms, got {o_at:?}"
+                    ));
+                }
+                let at_frames = drain_downstream_expect_open(
+                    &mut ws_browser_client,
+                    &mut digest,
+                    &mut ws_frames_relayed,
+                )?;
+                let got_tv_ping = at_frames.len() == 1
+                    && at_frames.first().is_some_and(|f| {
+                        f.fin && !f.masked && f.opcode == OPCODE_PING && f.payload == b"tv"
+                    });
+                if !got_tv_ping {
+                    return Err(format!(
+                        "phase1w-f cycle {cycle}: expected exact OPCODE_PING(\"tv\") at 10_000ms, got {at_frames:?}"
+                    ));
+                }
+                steps += 2;
+            }
+        }
+        let _ = ws_session.transport_mut().take_closed_peers();
+        check_invariants(
+            "phase1w_ws_protocol_checks",
+            &state,
+            &engine,
+            &world,
+            &mut mono,
+            &mut digest,
+        )?;
+
+        // -------------------------------------------------------------------
+        // Phase 2: Randomized fault-injection chaos loop (HTTP + WS + supervisor)
         // -------------------------------------------------------------------
         for chaos_step in 0..CHAOS_STEPS_PER_SEED {
             let (delta_ms, action) = {
                 let mut w = world.borrow_mut();
                 let d = w.rng.gen_range_u64(5, 2_500);
-                let a = w.rng.gen_range_usize(0, 22);
+                let a = w.rng.gen_range_usize(0, 26);
                 (d, a)
             };
             world.borrow_mut().clock.advance(delta_ms);
@@ -2267,6 +3067,105 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
                         w.session.fail_next_update = true;
                     }
                 }
+                // WS relay traffic & seeded WS fault injection (connect faults, frame faults,
+                // pings, and mid-stream generation switches while downstream stays open).
+                20..=23 => {
+                    let sub_kind = world.borrow_mut().rng.gen_range_usize(0, 5);
+                    if !ws_session.is_connected() && sub_kind == 0 {
+                        let cf = random_ws_connect_fault(&mut world.borrow_mut().rng);
+                        ws_session.transport_mut().arm_connect_fault(cf);
+                    }
+                    let step_out = ws_session
+                        .step(&mut ws_relay_client, &state, &stop, now_ms)
+                        .map_err(|e| format!("chaos_{chaos_step}: WS step failed: {e}"))?;
+                    if step_out == WsStepOutcome::Closed {
+                        return Err(format!(
+                            "chaos_{chaos_step}: persistent WS relay closed unexpectedly"
+                        ));
+                    }
+                    if ws_session.is_connected() {
+                        match sub_kind {
+                            // Relay valid binary/text frame tagged with generation.
+                            0 | 1 => {
+                                let gen = ws_session.active_generation().unwrap_or(0);
+                                let payload = format!("chaos-{chaos_step}-g{gen}").into_bytes();
+                                let opcode = if sub_kind == 0 {
+                                    OPCODE_BINARY
+                                } else {
+                                    OPCODE_TEXT
+                                };
+                                if let Some(conn) = ws_session.transport_mut().active_mut() {
+                                    write_ws_frame(&mut conn.peer, opcode, &payload).map_err(
+                                        |e| format!("chaos_{chaos_step}: write WS frame: {e}"),
+                                    )?;
+                                }
+                                let _ = ws_session
+                                    .step(&mut ws_relay_client, &state, &stop, now_ms)
+                                    .map_err(|e| {
+                                        format!("chaos_{chaos_step}: WS relay data step: {e}")
+                                    })?;
+                            }
+                            // Inject seeded upstream WS frame fault -> must drop upstream cleanly.
+                            2 => {
+                                let ff = random_ws_frame_fault(&mut world.borrow_mut().rng);
+                                if let Some(conn) = ws_session.transport_mut().active_mut() {
+                                    inject_upstream_ws_frame_fault(&mut conn.peer, ff)?;
+                                }
+                                ws_session.transport_mut().note_ws_fault();
+                                let o = ws_session
+                                    .step(&mut ws_relay_client, &state, &stop, now_ms)
+                                    .map_err(|e| {
+                                        format!("chaos_{chaos_step}: WS fault {ff:?} step: {e}")
+                                    })?;
+                                if o == WsStepOutcome::Closed || ws_session.is_connected() {
+                                    return Err(format!(
+                                        "chaos_{chaos_step}: WS fault {ff:?} left bad state: o={o:?} connected={}",
+                                        ws_session.is_connected()
+                                    ));
+                                }
+                            }
+                            // Upstream PING -> verify masked PONG.
+                            3 => {
+                                let ping_body = format!("cp-{chaos_step}").into_bytes();
+                                if let Some(conn) = ws_session.transport_mut().active_mut() {
+                                    write_ws_frame(&mut conn.peer, OPCODE_PING, &ping_body)
+                                        .map_err(|e| {
+                                            format!("chaos_{chaos_step}: write up PING: {e}")
+                                        })?;
+                                }
+                                let _ = ws_session
+                                    .step(&mut ws_relay_client, &state, &stop, now_ms)
+                                    .map_err(|e| {
+                                        format!("chaos_{chaos_step}: WS up PING step: {e}")
+                                    })?;
+                                if let Some(conn) = ws_session.transport_mut().active_mut() {
+                                    let _ = conn.read_upstream_frame()?;
+                                }
+                            }
+                            // Downstream masked PING -> verify unmasked PONG on drain.
+                            _ => {
+                                let ping_body = format!("dp-{chaos_step}").into_bytes();
+                                write_masked_ws_frame(
+                                    &mut ws_browser_client,
+                                    OPCODE_PING,
+                                    &ping_body,
+                                )
+                                .map_err(|e| format!("chaos_{chaos_step}: write ds PING: {e}"))?;
+                                let _ = ws_session
+                                    .step(&mut ws_relay_client, &state, &stop, now_ms)
+                                    .map_err(|e| {
+                                        format!("chaos_{chaos_step}: WS ds PING step: {e}")
+                                    })?;
+                            }
+                        }
+                    }
+                    let _ = drain_downstream_expect_open(
+                        &mut ws_browser_client,
+                        &mut digest,
+                        &mut ws_frames_relayed,
+                    )?;
+                    let _ = ws_session.transport_mut().take_closed_peers();
+                }
                 // `GET /api/tv/status` and `GET /api/tv/playlist`.
                 _ => {
                     let r1 = send_http(
@@ -2309,7 +3208,11 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
 
         // -------------------------------------------------------------------
         // Phase 3: Calm phase (`PROG-007`) — faults off, assert convergence
+        //          and continuous downstream WS relay across calm gen switch
         // -------------------------------------------------------------------
+        ws_session
+            .transport_mut()
+            .arm_connect_fault(SimWsConnectFault::None);
         {
             let mut w = world.borrow_mut();
             w.faults_enabled = false;
@@ -2377,6 +3280,7 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
         )?;
 
         let mut calm_script_base_gen: Option<u64> = None;
+        let mut calm_ws_before_delivered = false;
         let mut converged = false;
 
         for tick_idx in 0..MAX_CALM_TICKS {
@@ -2414,8 +3318,77 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
 
             if mode == TvMode::Script && !claimed && healthy_child {
                 match calm_script_base_gen {
-                    None => calm_script_base_gen = Some(gen),
+                    None => {
+                        calm_script_base_gen = Some(gen);
+                        // Relay a frame on the persistent WS before the calm generation switch.
+                        let _ = ws_session
+                            .step(&mut ws_relay_client, &state, &stop, now_ms)
+                            .map_err(|e| format!("calm WS pre-switch connect: {e}"))?;
+                        if ws_session.active_generation() == Some(gen) {
+                            let tag = format!("calm-pre-{gen}").into_bytes();
+                            if let Some(conn) = ws_session.transport_mut().active_mut() {
+                                write_ws_frame(&mut conn.peer, OPCODE_BINARY, &tag)
+                                    .map_err(|e| format!("calm write pre-switch frame: {e}"))?;
+                            }
+                            let _ = ws_session
+                                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                                .map_err(|e| format!("calm WS pre-switch relay: {e}"))?;
+                            let got = drain_downstream_expect_open(
+                                &mut ws_browser_client,
+                                &mut digest,
+                                &mut ws_frames_relayed,
+                            )?;
+                            if got
+                                .iter()
+                                .any(|f| f.opcode == OPCODE_BINARY && f.payload == tag)
+                            {
+                                calm_ws_before_delivered = true;
+                            }
+                        }
+                    }
                     Some(base) if gen > base => {
+                        // Re-dial persistent WS to new calm generation and verify seamless frame delivery.
+                        for _ in 0..3 {
+                            if ws_session.active_generation() == Some(gen) {
+                                break;
+                            }
+                            let _ = ws_session
+                                .step(&mut ws_relay_client, &state, &stop, now_ms)
+                                .map_err(|e| format!("calm WS post-switch connect: {e}"))?;
+                        }
+                        if ws_session.active_generation() != Some(gen) {
+                            return Err(format!(
+                                "calm WS failed to switch to generation {gen}: active={:?}",
+                                ws_session.active_generation()
+                            ));
+                        }
+                        let tag = format!("calm-post-{gen}").into_bytes();
+                        if let Some(conn) = ws_session.transport_mut().active_mut() {
+                            write_ws_frame(&mut conn.peer, OPCODE_BINARY, &tag)
+                                .map_err(|e| format!("calm write post-switch frame: {e}"))?;
+                        }
+                        let _ = ws_session
+                            .step(&mut ws_relay_client, &state, &stop, now_ms)
+                            .map_err(|e| format!("calm WS post-switch relay: {e}"))?;
+                        let got = drain_downstream_expect_open(
+                            &mut ws_browser_client,
+                            &mut digest,
+                            &mut ws_frames_relayed,
+                        )?;
+                        if !got
+                            .iter()
+                            .any(|f| f.opcode == OPCODE_BINARY && f.payload == tag)
+                        {
+                            return Err(format!(
+                                "calm WS did not deliver post-switch frame for gen {gen}: {got:?}"
+                            ));
+                        }
+                        if !calm_ws_before_delivered {
+                            return Err(
+                                "calm WS did not deliver pre-switch frame before convergence"
+                                    .to_owned(),
+                            );
+                        }
                         converged = true;
                         break;
                     }
@@ -2432,8 +3405,113 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
         }
 
         // -------------------------------------------------------------------
-        // Phase 4: Shutdown & zero-leak check
+        // Phase 4: Downstream OPCODE_CLOSE, stop-flag WS shutdown & zero-leak check
         // -------------------------------------------------------------------
+        {
+            let close_ms = world.borrow().clock.now_ms();
+            let _ = ws_session.transport_mut().take_closed_peers();
+            write_masked_ws_frame(&mut ws_browser_client, OPCODE_CLOSE, &[])
+                .map_err(|e| format!("phase4 write downstream OPCODE_CLOSE: {e}"))?;
+            let close_out = ws_session
+                .step(&mut ws_relay_client, &state, &stop, close_ms)
+                .map_err(|e| format!("phase4 downstream CLOSE step: {e}"))?;
+            if close_out != WsStepOutcome::Closed || ws_session.is_connected() {
+                return Err(format!(
+                    "phase4 downstream OPCODE_CLOSE expected Closed+disconnected, got {close_out:?} connected={}",
+                    ws_session.is_connected()
+                ));
+            }
+            let ds_close = read_sim_ws_frame_raw(&mut ws_browser_client)
+                .map_err(|e| format!("phase4 read downstream CLOSE echo: {e}"))?;
+            match ds_close {
+                Some(SimWsFrame {
+                    fin: true,
+                    opcode: OPCODE_CLOSE,
+                    masked: false,
+                    ..
+                }) => {}
+                other => {
+                    return Err(format!(
+                        "phase4 expected unmasked downstream OPCODE_CLOSE echo, got {other:?}"
+                    ));
+                }
+            }
+            let up_close = ws_session
+                .transport_mut()
+                .active_mut()
+                .ok_or_else(|| "phase4 missing upstream conn to verify CLOSE".to_owned())?
+                .read_upstream_frame()?;
+            match up_close {
+                Some(SimWsFrame {
+                    fin: true,
+                    opcode: OPCODE_CLOSE,
+                    masked: true,
+                    ..
+                }) => {}
+                other => {
+                    return Err(format!(
+                        "phase4 expected masked upstream OPCODE_CLOSE on downstream close, got {other:?}"
+                    ));
+                }
+            }
+
+            // Also verify `stop=true` cleanly closes both upstream and downstream.
+            let (mut s2_relay, mut s2_browser) = SimWsStream::pair();
+            let mut s2_session = WsRelaySession::new(
+                SimWsTransport::new(Rc::clone(&world)),
+                "/api/audio?from=oldest".to_owned(),
+                close_ms,
+            );
+            let local_stop = AtomicBool::new(false);
+            let o_dial = s2_session
+                .step(&mut s2_relay, &state, &local_stop, close_ms)
+                .map_err(|e| format!("phase4 s2 dial: {e}"))?;
+            if o_dial != WsStepOutcome::Continue || !s2_session.is_connected() {
+                return Err("phase4 s2 failed to connect before stop check".to_owned());
+            }
+            local_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let o_stop = s2_session
+                .step(&mut s2_relay, &state, &local_stop, close_ms)
+                .map_err(|e| format!("phase4 s2 stop step: {e}"))?;
+            if o_stop != WsStepOutcome::Closed || s2_session.is_connected() {
+                return Err(format!("phase4 s2 stop expected Closed, got {o_stop:?}"));
+            }
+            let s2_ds = read_sim_ws_frame_raw(&mut s2_browser)
+                .map_err(|e| format!("phase4 s2 downstream CLOSE: {e}"))?;
+            if !matches!(
+                s2_ds,
+                Some(SimWsFrame {
+                    fin: true,
+                    opcode: OPCODE_CLOSE,
+                    masked: false,
+                    ..
+                })
+            ) {
+                return Err(format!(
+                    "phase4 s2 expected downstream CLOSE, got {s2_ds:?}"
+                ));
+            }
+            let s2_up = s2_session
+                .transport_mut()
+                .active_mut()
+                .ok_or_else(|| "phase4 s2 missing upstream conn".to_owned())?
+                .read_upstream_frame()?;
+            if !matches!(
+                s2_up,
+                Some(SimWsFrame {
+                    fin: true,
+                    opcode: OPCODE_CLOSE,
+                    masked: true,
+                    ..
+                })
+            ) {
+                return Err(format!(
+                    "phase4 s2 expected masked upstream CLOSE, got {s2_up:?}"
+                ));
+            }
+        }
+        ws_faults_injected = ws_session.transport().ws_faults_injected;
+
         engine.shutdown();
         drop(session_guard);
 
@@ -2471,6 +3549,8 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
             calm_steps,
             generations,
             faults_injected,
+            ws_frames_relayed,
+            ws_faults_injected,
             calm_converged: true,
             trace_digest,
             ok: true,
@@ -2482,6 +3562,8 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
                 calm_steps,
                 generations,
                 faults_injected,
+                ws_frames_relayed,
+                ws_faults_injected,
                 calm_converged: false,
                 trace_digest,
                 ok: false,
@@ -2582,6 +3664,8 @@ fn seeded_tv_http_supervisor_playlist_sim_suite() -> Result<(), String> {
     let mut total_calm_steps = 0u64;
     let mut total_generations = 0u64;
     let mut total_faults = 0u64;
+    let mut total_ws_frames = 0u64;
+    let mut total_ws_faults = 0u64;
 
     for &seed in &seeds {
         let summary = run_seed(seed)?;
@@ -2603,20 +3687,26 @@ fn seeded_tv_http_supervisor_playlist_sim_suite() -> Result<(), String> {
         total_calm_steps = total_calm_steps.saturating_add(summary.calm_steps);
         total_generations = total_generations.saturating_add(summary.generations);
         total_faults = total_faults.saturating_add(summary.faults_injected);
+        total_ws_frames = total_ws_frames.saturating_add(summary.ws_frames_relayed);
+        total_ws_faults = total_ws_faults.saturating_add(summary.ws_faults_injected);
     }
 
     eprintln!(
-        "{{\"suite\":\"tv_sim\",\"seeds\":{},\"steps\":{},\"calm_steps\":{},\"generations\":{},\"faults_injected\":{},\"suite_digest\":\"0x{:016x}\",\"ok\":true}}",
+        "{{\"suite\":\"tv_sim\",\"seeds\":{},\"steps\":{},\"calm_steps\":{},\"generations\":{},\"faults_injected\":{},\"ws_frames_relayed\":{},\"ws_faults_injected\":{},\"suite_digest\":\"0x{:016x}\",\"ok\":true}}",
         seeds.len(),
         total_steps,
         total_calm_steps,
         total_generations,
         total_faults,
+        total_ws_frames,
+        total_ws_faults,
         suite_digest.finish(),
     );
 
-    if total_faults == 0 {
-        return Err("expected seeded simulation to inject faults".to_owned());
+    if total_faults == 0 || total_ws_faults == 0 || total_ws_frames == 0 {
+        return Err(format!(
+            "expected seeded simulation to exercise faults and WS frames (faults={total_faults}, ws_faults={total_ws_faults}, ws_frames={total_ws_frames})"
+        ));
     }
     Ok(())
 }
@@ -2659,6 +3749,8 @@ fn prod_src_contains_zero_sim_adapters_or_runtime_fault_flags() -> Result<(), St
         "SimRouteFs",
         "SimChild",
         "SimHttpTransport",
+        "SimWsStream",
+        "SimWsTransport",
         "SimBackend",
         "SimSession",
         "SimWorld",
