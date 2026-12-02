@@ -926,3 +926,187 @@ fn construction_mode_places_rotates_and_saves_track_deterministically() {
         std::fs::read(data_first.path().join("profile").join(REGISTRY_FILE)).expect("read reg a")
     );
 }
+
+const FIRST_LIGHT_PARITY_FLIPS: &[u64] = &[80, 340, 540, 555, 573, 595];
+const CONSTRUCTION_PARITY_FLIPS: &[u64] = &[625, 675, 740];
+const RACE_PARITY_FLIPS: &[u64] = &[1_600, 2_900, 4_600, 5_020, 5_110];
+
+fn hash_audio_blocks(blocks: &[Vec<i16>]) -> String {
+    let mut hasher = hash::Sha256::new();
+    for block in blocks {
+        hasher.update(&(block.len() as u64).to_le_bytes());
+        for &sample in block {
+            hasher.update(&sample.to_le_bytes());
+        }
+    }
+    hash::hex(&hasher.finish())
+}
+
+fn read_file_sha256(path: &std::path::Path, label: &str) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => hash::sha256_hex(&bytes),
+        Err(err) => panic!("read {label} ({}): {err}", path.display()),
+    }
+}
+
+fn format_arch_summary(
+    route_name: &str,
+    ran: &testkit::Ran,
+    kept_flips: &[u64],
+    save_hash: &str,
+) -> String {
+    let mut frame_hashes = Vec::with_capacity(kept_flips.len());
+    for &flip in kept_flips {
+        let Some(frame) = ran.host.frame(flip) else {
+            panic!("{route_name}: flip {flip} kept");
+        };
+        frame_hashes.push(format!("{flip}:{}", hash::sha256_hex(&frame.pixels)));
+    }
+    let audio_hash = hash_audio_blocks(&ran.host.audio_blocks);
+    format!(
+        "ARCH_SUMMARY|{route_name}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+        ran.finish.outcome,
+        ran.finish.cursor,
+        ran.finish.flips,
+        ran.finish.declared_millis,
+        ran.digest,
+        frame_hashes.join(","),
+        audio_hash,
+        save_hash,
+    )
+}
+
+fn run_route_arch_summary(route_name: &str, budget: u64, kept_flips: &[u64]) -> String {
+    let data_root = TempDir::new(&format!("arch-{route_name}"));
+    let ran = testkit::run_on(
+        Headless::new().keeping(kept_flips),
+        &LEGO_STUNT_RALLY,
+        &route_cli(route_name, data_root.path()),
+        budget,
+    );
+    ran.assert_exited(0);
+    let save_hash = match route_name {
+        "championship-race-1.route" => read_file_sha256(
+            &data_root.path().join("profile").join(REGISTRY_FILE),
+            "registry.llreg",
+        ),
+        "construction-mode.route" => {
+            let reg = read_file_sha256(
+                &data_root.path().join("profile").join(REGISTRY_FILE),
+                "registry.llreg",
+            );
+            let tracks_dir = data_root
+                .path()
+                .join("profile/C/PROGRAM FILES/LEGO MEDIA/LEGO STUNT RALLY/SAVEDTRACKS");
+            let trk = read_file_sha256(&tracks_dir.join("L-CITY1.TRK"), "L-CITY1.TRK");
+            let tga = read_file_sha256(&tracks_dir.join("IMAGES/L-CITY1.TGA"), "L-CITY1.TGA");
+            let auto = read_file_sha256(&tracks_dir.join("AUTOSAVED.TRK"), "AUTOSAVED.TRK");
+            format!("{reg}:{trk}:{tga}:{auto}")
+        }
+        _ => "none".to_owned(),
+    };
+    format_arch_summary(route_name, &ran, kept_flips, &save_hash)
+}
+
+/// ADR-0009 Layer 2 parity: replaying `first-light.route`,
+/// `construction-mode.route`, and full `championship-race-1.route` under
+/// `LEGO_LEGACY_ARCH=rust` produces the exact same outcome, cursor, flips,
+/// declared milliseconds, `Machine::state_digest()`, mid-run 3D frame SHA-256
+/// checkpoints, mixed PCM audio SHA-256, and persisted `registry.llreg` +
+/// `SavedTracks\` bytes as the native SIMD/assembly tier (#452).
+#[test]
+fn first_light_and_championship_race_match_pure_rust_tier_bit_exact() {
+    if let Ok(route_name) = std::env::var("LSR_ARCH_PARITY_CHILD") {
+        assert!(
+            lego_legacy_core::arch::use_rust(),
+            "parity child must execute on LEGO_LEGACY_ARCH=rust"
+        );
+        if !scratch() {
+            return;
+        }
+        let (budget, kept_flips) = match route_name.as_str() {
+            "first-light.route" => (FIRST_LIGHT_BUDGET, FIRST_LIGHT_PARITY_FLIPS),
+            "construction-mode.route" => (CONSTRUCTION_BUDGET, CONSTRUCTION_PARITY_FLIPS),
+            "championship-race-1.route" => (RACE_BUDGET, RACE_PARITY_FLIPS),
+            other => panic!("unexpected parity route {other}"),
+        };
+        println!(
+            "\n{}",
+            run_route_arch_summary(&route_name, budget, kept_flips)
+        );
+        return;
+    }
+
+    if !scratch() {
+        return;
+    }
+    if lego_legacy_core::arch::use_rust() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        panic!("resolve current test executable path");
+    };
+    let spawn_rust_child = |route_name: &str| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "first_light_and_championship_race_match_pure_rust_tier_bit_exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("LEGO_LEGACY_ARCH", "rust")
+        .env("LSR_ARCH_PARITY_CHILD", route_name)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => panic!("spawn pure-Rust parity child for {route_name}: {err}"),
+        }
+    };
+
+    let fl_child = spawn_rust_child("first-light.route");
+    let cm_child = spawn_rust_child("construction-mode.route");
+    let race_child = spawn_rust_child("championship-race-1.route");
+
+    let fl_native = run_route_arch_summary(
+        "first-light.route",
+        FIRST_LIGHT_BUDGET,
+        FIRST_LIGHT_PARITY_FLIPS,
+    );
+    let cm_native = run_route_arch_summary(
+        "construction-mode.route",
+        CONSTRUCTION_BUDGET,
+        CONSTRUCTION_PARITY_FLIPS,
+    );
+    let race_native =
+        run_route_arch_summary("championship-race-1.route", RACE_BUDGET, RACE_PARITY_FLIPS);
+
+    for (route_name, native_summary, child) in [
+        ("first-light.route", fl_native, fl_child),
+        ("construction-mode.route", cm_native, cm_child),
+        ("championship-race-1.route", race_native, race_child),
+    ] {
+        let output = match child.wait_with_output() {
+            Ok(out) => out,
+            Err(err) => panic!("wait for parity child ({route_name}): {err}"),
+        };
+        assert!(
+            output.status.success(),
+            "pure-Rust parity child failed for {route_name}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rust_summary = stdout
+            .lines()
+            .find_map(|line| line.find("ARCH_SUMMARY|").map(|idx| &line[idx..]))
+            .unwrap_or_else(|| {
+                panic!("missing ARCH_SUMMARY line for {route_name} in stdout:\n{stdout}")
+            });
+        assert_eq!(
+            native_summary, rust_summary,
+            "native SIMD/asm vs LEGO_LEGACY_ARCH=rust parity mismatch on {route_name}"
+        );
+    }
+}
