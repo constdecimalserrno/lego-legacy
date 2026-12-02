@@ -156,7 +156,20 @@ pub fn parse_command_line(line: &str) -> Result<ParsedLine, String> {
         "pause" => vec![Command::Pause],
         "resume" => vec![Command::Resume],
         "mode" | "set_mode" => {
+            let pace_route = match obj.get("pace_route") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::Bool(b)) => Some(*b),
+                Some(_) => return Err("`pace_route` must be a boolean".to_owned()),
+            };
+            let abort_route = match obj.get("abort_route") {
+                None | Some(JsonValue::Null) => false,
+                Some(JsonValue::Bool(b)) => *b,
+                Some(_) => return Err("`abort_route` must be a boolean".to_owned()),
+            };
             let mut cmds = Vec::new();
+            if abort_route {
+                cmds.push(Command::AbortRoute);
+            }
             if let Some(m) = obj.get("mode").and_then(JsonValue::as_str) {
                 let mode = ExecMode::parse(m)
                     .ok_or_else(|| format!("unknown mode `{m}` (expected step|live)"))?;
@@ -167,7 +180,10 @@ pub fn parse_command_line(line: &str) -> Result<ParsedLine, String> {
                 cmds.push(Command::SetMode {
                     mode,
                     step_uncapped,
+                    pace_route,
                 });
+            } else if let Some(pr) = pace_route {
+                cmds.push(Command::SetPaceRoute(pr));
             }
             if let Some(o) = obj.get("owner").and_then(JsonValue::as_str) {
                 let owner = InputOwner::parse(o)
@@ -178,10 +194,14 @@ pub fn parse_command_line(line: &str) -> Result<ParsedLine, String> {
                 cmds.push(Command::SetPace(p));
             }
             if cmds.is_empty() {
-                return Err("`mode` requires at least one of `mode`, `owner`, or `pace`".to_owned());
+                return Err(
+                    "`mode` requires at least one of `mode`, `owner`, `pace`, `pace_route`, or `abort_route`"
+                        .to_owned(),
+                );
             }
             cmds
         }
+        "abort_route" => vec![Command::AbortRoute],
         "set_owner" | "owner" => {
             let o = obj
                 .get("owner")
@@ -309,20 +329,26 @@ impl StdioBridge {
             count += 1;
             let json_out = match parse_command_line(trimmed) {
                 Ok(parsed) => {
-                    let mut last_resp = None;
-                    for cmd in parsed.commands {
-                        let resp = if parsed.sync {
-                            bus.dispatch_sync(cmd, None)
-                        } else {
-                            bus.dispatch(cmd)
-                        };
-                        let ok = resp.ok;
-                        last_resp = Some(resp);
-                        if !ok {
-                            break;
+                    let resp = if parsed.commands.len() > 1
+                        && parsed.commands.iter().all(|c| !c.is_sync_advancing())
+                    {
+                        bus.dispatch_batch(parsed.commands)
+                    } else {
+                        let mut last_resp = None;
+                        for cmd in parsed.commands {
+                            let resp = if parsed.sync {
+                                bus.dispatch_sync(cmd, None)
+                            } else {
+                                bus.dispatch(cmd)
+                            };
+                            let ok = resp.ok;
+                            last_resp = Some(resp);
+                            if !ok {
+                                break;
+                            }
                         }
-                    }
-                    let resp = last_resp.unwrap_or_else(|| bus.dispatch(Command::Status));
+                        last_resp.unwrap_or_else(|| bus.dispatch(Command::Status))
+                    };
                     format_response_json(parsed.id.as_ref(), &resp)
                 }
                 Err(err) => {
@@ -541,5 +567,61 @@ mod tests {
 
         assert_eq!(live_finish, replay_finish);
         assert_eq!(live_digest, replay_digest);
+    }
+
+    #[test]
+    fn stdio_mode_multi_command_line_dispatches_atomically() -> Result<(), String> {
+        use crate::host::{FlipMeta, Host};
+
+        let mut control = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                mode: ExecMode::Step,
+                owner: InputOwner::Agent,
+                pace_route: false,
+                ..ControlConfig::default()
+            },
+        );
+        control.observe_flip(&FlipMeta {
+            flip: 2,
+            clock_nanos: 32_000_000,
+            cursor: 200,
+            instructions_passed: 0,
+            pointer_shown: true,
+            pointer_pos: (10, 20),
+            route_active: true,
+            route_remaining: 5,
+        });
+        let bus = control.bus();
+        let script = concat!(
+            r#"{"id":1,"cmd":"mode","abort_route":true,"mode":"live","owner":"shared","pace_route":true,"pace":2.0}"#,
+            "\n"
+        );
+        let mut out = Vec::new();
+        let count = StdioBridge::drive(bus.clone(), Cursor::new(script), &mut out)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(count, 1);
+        let text = String::from_utf8(out).map_err(|e| e.to_string())?;
+        let parsed = parse_json(text.trim())?;
+        let status = parsed
+            .as_object()
+            .and_then(|o| o.get("status"))
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| "missing status object".to_owned())?;
+        assert_eq!(
+            status.get("route_active").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            status.get("pace_route").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(status.get("mode").and_then(JsonValue::as_str), Some("live"));
+        assert_eq!(
+            status.get("owner").and_then(JsonValue::as_str),
+            Some("shared")
+        );
+        assert!(control.take_route_abort());
+        Ok(())
     }
 }

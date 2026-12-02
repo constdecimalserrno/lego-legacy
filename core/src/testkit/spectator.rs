@@ -105,6 +105,7 @@ impl ControlRig {
             start_paused: cli.paused,
             step_uncapped: true,
             pace: 1.0,
+            pace_route: cli.pace_route,
         };
 
         cli.headless = true;

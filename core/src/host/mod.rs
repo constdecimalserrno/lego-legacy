@@ -406,6 +406,16 @@ pub trait Host {
     /// Observe metadata for a presented flip after audio mixing and
     /// immediately before input delivery (#296).
     fn observe_flip(&mut self, _meta: &FlipMeta) {}
+
+    /// Observe inputs delivered from a replaying route (or synthetic abort
+    /// releases) alongside the remaining undelivered route count, strictly
+    /// outside guest state (#459).
+    fn observe_route_inputs(&mut self, _inputs: &[Input], _route_remaining: usize) {}
+
+    /// Consume a pending host-initiated mid-route abort request (#459).
+    fn take_route_abort(&mut self) -> bool {
+        false
+    }
 }
 
 impl<H: Host + ?Sized> Host for &mut H {
@@ -471,6 +481,14 @@ impl<H: Host + ?Sized> Host for &mut H {
 
     fn observe_flip(&mut self, meta: &FlipMeta) {
         (**self).observe_flip(meta);
+    }
+
+    fn observe_route_inputs(&mut self, inputs: &[Input], route_remaining: usize) {
+        (**self).observe_route_inputs(inputs, route_remaining);
+    }
+
+    fn take_route_abort(&mut self) -> bool {
+        (**self).take_route_abort()
     }
 }
 

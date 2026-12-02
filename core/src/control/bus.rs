@@ -109,6 +109,8 @@ pub struct ControlConfig {
     pub step_uncapped: bool,
     /// Live-mode pace multiplier (`0.25..=4.0`, default `1.0`).
     pub pace: f64,
+    /// Pace active route playback at live speed rather than uncapped pre-roll (#459).
+    pub pace_route: bool,
 }
 
 impl Default for ControlConfig {
@@ -120,6 +122,7 @@ impl Default for ControlConfig {
             start_paused: false,
             step_uncapped: true,
             pace: 1.0,
+            pace_route: false,
         }
     }
 }
@@ -215,6 +218,7 @@ pub struct ControlStatus {
     pub digest: Option<String>,
     pub step_uncapped: bool,
     pub pace: f64,
+    pub pace_route: bool,
     pub route_active: bool,
     pub route_remaining: usize,
     pub recording_len: usize,
@@ -415,13 +419,42 @@ pub enum Command {
     SetMode {
         mode: ExecMode,
         step_uncapped: Option<bool>,
+        pace_route: Option<bool>,
     },
+    SetPaceRoute(bool),
+    AbortRoute,
     SetOwner(InputOwner),
     SetPace(f64),
     ClearQueue,
     Close {
         force: bool,
     },
+}
+
+impl Command {
+    /// Whether this command blocks in [`ControlBus::dispatch_sync`] waiting for
+    /// guest flips or a wait condition to finish.
+    #[must_use]
+    pub(crate) const fn is_sync_advancing(&self) -> bool {
+        matches!(
+            self,
+            Self::Step { flips } if *flips > 0
+        ) || matches!(
+            self,
+            Self::Act {
+                auto_step: true,
+                ..
+            } | Self::Batch {
+                auto_step: true,
+                ..
+            } | Self::PipeRoute {
+                auto_step: true,
+                ..
+            } | Self::Wait { .. }
+                | Self::WaitUntilChange { .. }
+                | Self::WaitUntilSettled { .. }
+        )
+    }
 }
 
 /// Typed payload accompanying a [`Response`].
@@ -482,6 +515,8 @@ struct BusState {
     step_budget: u64,
     step_uncapped: bool,
     pace: f64,
+    pace_route: bool,
+    route_abort_pending: bool,
     pace_epoch: u64,
     runtime_reset_epoch: u64,
     reset_clock_nanos: u64,
@@ -543,6 +578,8 @@ impl BusState {
             step_budget: 0,
             step_uncapped: config.step_uncapped,
             pace: clamp_pace(config.pace),
+            pace_route: config.pace_route,
+            route_abort_pending: false,
             pace_epoch: 0,
             runtime_reset_epoch: 0,
             reset_clock_nanos: 0,
@@ -643,6 +680,19 @@ impl BusState {
         self.agent_state.action_feed.push_back(entry);
     }
 
+    fn mirror_move_inputs(&mut self, inputs: &[Input]) {
+        for input in inputs {
+            if let Input::Move { x, y } = *input {
+                self.timeline.observe_emitted_move(x, y);
+            }
+        }
+    }
+
+    fn mirror_external_inputs(&mut self, inputs: &[Input]) {
+        self.mirror_move_inputs(inputs);
+        self.record_emitted_inputs(inputs);
+    }
+
     fn record_emitted_inputs(&mut self, inputs: &[Input]) {
         for input in inputs {
             match *input {
@@ -670,7 +720,8 @@ impl BusState {
     }
 
     fn consume_step_budget(&mut self, route_active: bool) {
-        if !route_active
+        let route_preroll = route_active && !self.pace_route;
+        if !route_preroll
             && !self.rewind_abort
             && self.rewind_target_flip.is_none()
             && self.active_wait.is_none()
@@ -696,7 +747,7 @@ impl BusState {
         if self.rewind_target_flip.is_some() {
             return false;
         }
-        if route_active {
+        if route_active && !self.pace_route {
             return false;
         }
         if self.active_wait.is_some() {
@@ -831,6 +882,7 @@ impl BusState {
             digest: self.digest.clone(),
             step_uncapped: self.step_uncapped,
             pace: self.pace,
+            pace_route: self.pace_route,
             route_active: self.last_meta.is_some_and(|m| m.route_active),
             route_remaining: self.last_meta.map_or(0, |m| m.route_remaining),
             recording_len: self.recording_len,
@@ -951,6 +1003,12 @@ impl ControlBus {
         self.lock().force_closes
     }
 
+    /// Snapshot of currently held mouse buttons tracked by the control bus (#459).
+    #[must_use]
+    pub fn held_buttons(&self) -> Vec<Button> {
+        self.lock().held_buttons.clone()
+    }
+
     pub(crate) fn set_telemetry_paused(&self, paused: bool) {
         self.lock().telemetry.set_paused(paused);
     }
@@ -970,11 +1028,15 @@ impl ControlBus {
     pub(crate) fn pace_snapshot(&self) -> PaceSnapshot {
         let state = self.lock();
         let route_active = state.last_meta.is_some_and(|m| m.route_active);
-        let uncapped = route_active
+        let route_uncapped = route_active && !state.pace_route;
+        let uncapped = route_uncapped
             || state.rewind_target_flip.is_some()
             || (state.mode == ExecMode::Step && state.step_uncapped);
-        let wall_pace_live =
-            state.mode == ExecMode::Live && !state.is_paused && !route_active && state.pace > 0.0;
+        let wall_pace_live = state.mode == ExecMode::Live
+            && !state.is_paused
+            && !route_uncapped
+            && state.rewind_target_flip.is_none()
+            && state.pace > 0.0;
         PaceSnapshot {
             uncapped,
             wall_pace_live,
@@ -985,6 +1047,31 @@ impl ControlBus {
         }
     }
 
+    pub(crate) fn observe_route_inputs(&self, inputs: &[Input], route_remaining: usize) {
+        let mut state = self.lock();
+        state.mirror_external_inputs(inputs);
+        if !state.route_abort_pending {
+            if let Some(meta) = &mut state.last_meta {
+                meta.route_remaining = route_remaining;
+                meta.route_active = route_remaining > 0;
+            }
+        }
+    }
+
+    pub(crate) fn take_route_abort_pending(&self) -> bool {
+        let mut state = self.lock();
+        std::mem::take(&mut state.route_abort_pending)
+    }
+
+    pub(crate) fn drain_route_abort(&self, machine: &mut Machine) -> bool {
+        if !self.take_route_abort_pending() {
+            return false;
+        }
+        let releases = machine.abort_route();
+        self.observe_route_inputs(&releases, machine.undelivered());
+        true
+    }
+
     pub(crate) fn poll_input_step(
         &self,
         flip: u64,
@@ -993,7 +1080,11 @@ impl ControlBus {
         human: Vec<Input>,
     ) -> Vec<Input> {
         let mut state = self.lock();
-        if state.rewind_abort || state.rewind_target_flip.is_some() {
+        if state.rewind_abort
+            || state.rewind_target_flip.is_some()
+            || state.route_abort_pending
+            || state.last_meta.is_some_and(|m| m.route_active)
+        {
             return Vec::new();
         }
         state.timeline.note_polled(flip);
@@ -1004,11 +1095,7 @@ impl ControlBus {
             out.append(&mut state.pending_releases);
         }
         if matches!(owner, InputOwner::Human | InputOwner::Shared) {
-            for ev in &human {
-                if let Input::Move { x, y } = *ev {
-                    state.timeline.observe_emitted_move(x, y);
-                }
-            }
+            state.mirror_move_inputs(&human);
             out.extend(human);
         } else {
             // Keep windowed host non-hijacking: ignore stray human
@@ -1050,7 +1137,12 @@ impl ControlBus {
     ) -> bool {
         let wait_completed = {
             let mut state = self.lock();
-            state.last_meta = Some(*meta);
+            let mut effective_meta = *meta;
+            if state.route_abort_pending {
+                effective_meta.route_active = false;
+                effective_meta.route_remaining = 0;
+            }
+            state.last_meta = Some(effective_meta);
             let frame_size = staged.map(|(_, w, h)| (w, h));
             state.timeline.cursor_mut().reconcile_flip(
                 meta.pointer_pos,
@@ -1110,16 +1202,18 @@ impl ControlBus {
         static_route_active: bool,
         extra_notify_client: bool,
     ) {
-        let route_active = |m: &Option<&mut Machine>| {
+        let route_active = |m: &Option<&mut Machine>, route_abort_pending: bool| {
             m.as_ref()
-                .map_or(static_route_active, |m| m.undelivered() > 0)
+                .map_or(static_route_active && !route_abort_pending, |m| {
+                    m.undelivered() > 0
+                })
         };
-        let initial_route_active = route_active(&machine);
         let initial_closes = host.closes();
         let mut notify_clients = extra_notify_client;
         let mut enter_pause = false;
         {
             let mut state = self.lock();
+            let initial_route_active = route_active(&machine, state.route_abort_pending);
             if initial_closes == 0 && state.should_pause(initial_route_active) {
                 if state.should_eof_close() {
                     state.close_pending = true;
@@ -1145,12 +1239,13 @@ impl ControlBus {
         host.set_paused(true);
         loop {
             if let Some(m) = machine.as_deref_mut() {
+                self.drain_route_abort(m);
                 self.drain_inspects(m);
                 self.drain_snapshots(m, host);
             }
-            let active_route = route_active(&machine);
             let host_closes = host.closes();
             let mut state = self.lock();
+            let active_route = route_active(&machine, state.route_abort_pending);
             if host_closes > 0 || state.rewind_abort || !state.should_pause(active_route) {
                 state.is_paused = false;
                 state.consume_step_budget(active_route);
@@ -1164,7 +1259,9 @@ impl ControlBus {
                 break;
             }
             if machine.is_some()
-                && (!state.pending_inspects.is_empty() || !state.pending_snapshots.is_empty())
+                && (state.route_abort_pending
+                    || !state.pending_inspects.is_empty()
+                    || !state.pending_snapshots.is_empty())
             {
                 drop(state);
                 continue;
@@ -1177,6 +1274,7 @@ impl ControlBus {
         }
         host.set_paused(false);
         if let Some(m) = machine {
+            self.drain_route_abort(m);
             self.drain_inspects(m);
             self.drain_snapshots(m, host);
         }
@@ -1206,6 +1304,7 @@ impl ControlBus {
         state.held_keys = sync.held_keys;
         state.held_buttons = sync.held_buttons;
         state.pending_releases.clear();
+        state.route_abort_pending = false;
         state.recording_len = sync.recording_len;
         state.timeline.clear();
         state.timeline.reset_polled();
@@ -1326,6 +1425,7 @@ impl ControlBus {
         }
         state.rewind_abort = false;
         state.rewind_target_flip = None;
+        state.route_abort_pending = false;
         drop(state);
         fail_pending_ops(inspects, snapshots, rewinds, reason);
         self.notify_client();
@@ -1659,6 +1759,7 @@ impl ControlBus {
         state.held_keys.clear();
         state.held_buttons.clear();
         state.pending_releases.clear();
+        state.route_abort_pending = false;
         state.timeline.clear();
         state.timeline.reset_polled();
         state.last_agent_action_flip = None;
@@ -1776,6 +1877,38 @@ impl ControlBus {
     #[must_use]
     pub fn dispatch(&self, cmd: Command) -> Response {
         self.dispatch_forced(cmd, false)
+    }
+
+    /// Atomically apply multiple non-blocking commands under one bus lock so
+    /// compound transitions (e.g. `abort_route + owner + mode + resume`) wake
+    /// the host only after all fields have settled (#459).
+    #[must_use]
+    pub fn dispatch_batch(&self, cmds: Vec<Command>) -> Response {
+        let mut state = self.lock();
+        let prev_wait_epoch = state.wait_epoch;
+        let prev_step_epoch = state.step_epoch;
+        let mut any_wake = false;
+        let mut last: Option<Response> = None;
+        for cmd in cmds {
+            let (resp, wake) = apply_command(&mut state, cmd, false, None);
+            any_wake |= wake;
+            let ok = resp.ok;
+            last = Some(resp);
+            if !ok {
+                break;
+            }
+        }
+        let resp = last.unwrap_or_else(|| ok_response(&state, ResponseData::None));
+        let notify_client =
+            state.wait_epoch != prev_wait_epoch || state.step_epoch != prev_step_epoch;
+        drop(state);
+        if any_wake {
+            self.notify_host();
+        }
+        if notify_client {
+            self.notify_client();
+        }
+        resp
     }
 
     /// Non-blocking dispatch with explicit `force` flag to override title
@@ -2367,16 +2500,36 @@ fn apply_command(
         Command::SetMode {
             mode,
             step_uncapped,
+            pace_route,
         } => {
             state.mode = mode;
             if let Some(u) = step_uncapped {
                 state.step_uncapped = u;
+            }
+            if let Some(pr) = pace_route {
+                state.pace_route = pr;
             }
             if mode == ExecMode::Live {
                 state.pause_requested = false;
             }
             state.pace_epoch = state.pace_epoch.wrapping_add(1);
             state.push_feed("control", format!("mode {}", mode.as_str()));
+            (ok_response(state, ResponseData::None), true)
+        }
+        Command::SetPaceRoute(pace_route) => {
+            state.pace_route = pace_route;
+            state.pace_epoch = state.pace_epoch.wrapping_add(1);
+            state.push_feed("control", format!("pace_route {pace_route}"));
+            (ok_response(state, ResponseData::None), true)
+        }
+        Command::AbortRoute => {
+            state.route_abort_pending = true;
+            if let Some(meta) = &mut state.last_meta {
+                meta.route_active = false;
+                meta.route_remaining = 0;
+            }
+            state.pace_epoch = state.pace_epoch.wrapping_add(1);
+            state.push_feed("control", "abort_route".to_owned());
             (ok_response(state, ResponseData::None), true)
         }
         Command::SetOwner(owner) => {
@@ -3125,5 +3278,97 @@ mod tests {
             .unwrap()
             .expect_err("replaying rewind must fail");
         assert_eq!(rw_err, "run has finished before rewind completed");
+    }
+
+    #[test]
+    fn pace_snapshot_honors_pace_route_pause_pace_and_step_modes() -> Result<(), String> {
+        let route_meta = FlipMeta {
+            flip: 5,
+            clock_nanos: 80_000_000,
+            cursor: 500,
+            instructions_passed: 0,
+            pointer_shown: true,
+            pointer_pos: (10, 20),
+            route_active: true,
+            route_remaining: 4,
+        };
+
+        // 1. Default pace_route = false: route_active keeps uncapped = true, wall_pace_live = false.
+        let bus = ControlBus::new(ControlConfig {
+            mode: ExecMode::Live,
+            pace: 1.5,
+            ..ControlConfig::default()
+        });
+        assert!(!bus.status().pace_route);
+        let _ = bus.observe_flip(&route_meta, None, None, 0, false);
+        assert!(bus.status().route_active);
+        let snap_uncapped = bus.pace_snapshot();
+        assert!(snap_uncapped.uncapped);
+        assert!(!snap_uncapped.wall_pace_live);
+
+        // 2. Enabling pace_route = true in Live mode paces like normal Live (honoring pace 0.25..=4.0).
+        let r = bus.dispatch(Command::SetPaceRoute(true));
+        if !r.ok {
+            return Err(r.error.unwrap_or_else(|| "SetPaceRoute failed".to_owned()));
+        }
+        assert!(r.status.pace_route);
+        let snap_paced = bus.pace_snapshot();
+        assert!(!snap_paced.uncapped);
+        assert!(snap_paced.wall_pace_live);
+        assert!((snap_paced.pace - 1.5).abs() < 1e-9);
+
+        // Clamp bounds 0.25..=4.0 work with pace_route = true.
+        let _ = bus.dispatch(Command::SetPace(0.1));
+        assert!((bus.pace_snapshot().pace - MIN_PACE).abs() < 1e-9);
+        let _ = bus.dispatch(Command::SetPace(9.0));
+        assert!((bus.pace_snapshot().pace - MAX_PACE).abs() < 1e-9);
+
+        // 3. Pause mid-route with pace_route = true: should_pause is true, wall_pace_live drops when paused.
+        let _ = bus.dispatch(Command::Pause);
+        {
+            let mut st = bus.lock();
+            assert!(st.should_pause(true));
+            st.is_paused = true;
+        }
+        assert!(!bus.pace_snapshot().wall_pace_live);
+        // Step budget allows stepping 1 flip while paused mid-route.
+        let _ = bus.dispatch(Command::Step { flips: 1 });
+        {
+            let mut st = bus.lock();
+            assert!(!st.should_pause(true));
+            st.consume_step_budget(true);
+            assert!(st.should_pause(true));
+            st.is_paused = false;
+        }
+        // Resume re-enables paced Live playback.
+        let _ = bus.dispatch(Command::Resume);
+        let snap_resumed = bus.pace_snapshot();
+        assert!(!snap_resumed.uncapped);
+        assert!(snap_resumed.wall_pace_live);
+
+        // 4. Switching to Step mode via SetMode with pace_route: Some(true) pauses on flip boundary
+        //    and respects step_uncapped; pace_route: Some(false) restores uncapped pre-roll.
+        let r_step = bus.dispatch(Command::SetMode {
+            mode: ExecMode::Step,
+            step_uncapped: Some(true),
+            pace_route: Some(true),
+        });
+        assert!(r_step.ok);
+        assert!(r_step.status.pace_route);
+        assert!(bus.lock().should_pause(true));
+        assert!(bus.pace_snapshot().uncapped);
+        assert!(!bus.pace_snapshot().wall_pace_live);
+
+        let r_off = bus.dispatch(Command::SetMode {
+            mode: ExecMode::Live,
+            step_uncapped: None,
+            pace_route: Some(false),
+        });
+        assert!(r_off.ok);
+        assert!(!r_off.status.pace_route);
+        assert!(!bus.lock().should_pause(true));
+        assert!(bus.pace_snapshot().uncapped);
+        assert!(!bus.pace_snapshot().wall_pace_live);
+        Ok(())
     }
 }

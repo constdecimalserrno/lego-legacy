@@ -697,8 +697,8 @@ pub fn dispatch_http(req: &HttpRequest, ctx: &HttpContext) -> HttpResponse {
             write_json_f64(&mut out, st.diff.diff_pct);
             let _ = write!(
                 out,
-                ",\"unchanged_streak\":{},\"route_active\":{},\"recording_len\":{},\"outcome\":",
-                st.diff.unchanged_streak, st.route_active, st.recording_len
+                ",\"unchanged_streak\":{},\"pace_route\":{},\"route_active\":{},\"recording_len\":{},\"outcome\":",
+                st.diff.unchanged_streak, st.pace_route, st.route_active, st.recording_len
             );
             match &st.outcome {
                 Some(o) => write_json_str(&mut out, o),
@@ -1278,6 +1278,17 @@ fn handle_pipe(req: &HttpRequest, ctx: &HttpContext) -> HttpResponse {
             }
         };
         executed += 1;
+        if parsed.commands.len() > 1 && parsed.commands.iter().all(|c| !c.is_sync_advancing()) {
+            let resp = ctx.bus.dispatch_batch(parsed.commands);
+            let ok = resp.ok;
+            last_resp = Some(resp);
+            if !ok {
+                if let Some(failed) = last_resp.as_ref() {
+                    return control_resp_to_http(failed, None);
+                }
+            }
+            continue;
+        }
         for cmd in parsed.commands {
             let resp = if parsed.sync && sync {
                 ctx.bus
@@ -1401,7 +1412,20 @@ fn handle_mode(req: &HttpRequest, ctx: &HttpContext) -> HttpResponse {
         Ok(o) => o,
         Err(resp) => return resp,
     };
+    let pace_route = match obj.get("pace_route") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(b)) => Some(*b),
+        Some(_) => return HttpResponse::error_json(400, "`pace_route` must be a boolean"),
+    };
+    let abort_route = match obj.get("abort_route") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(_) => return HttpResponse::error_json(400, "`abort_route` must be a boolean"),
+    };
     let mut cmds = Vec::new();
+    if abort_route {
+        cmds.push(Command::AbortRoute);
+    }
     if let Some(m) = obj.get("mode").and_then(JsonValue::as_str) {
         let Some(mode) = ExecMode::parse(m) else {
             return HttpResponse::error_json(
@@ -1416,7 +1440,10 @@ fn handle_mode(req: &HttpRequest, ctx: &HttpContext) -> HttpResponse {
         cmds.push(Command::SetMode {
             mode,
             step_uncapped,
+            pace_route,
         });
+    } else if let Some(pr) = pace_route {
+        cmds.push(Command::SetPaceRoute(pr));
     }
     if let Some(o) = obj.get("owner").and_then(JsonValue::as_str) {
         let Some(owner) = InputOwner::parse(o) else {
@@ -1453,19 +1480,10 @@ fn handle_mode(req: &HttpRequest, ctx: &HttpContext) -> HttpResponse {
     if cmds.is_empty() {
         return HttpResponse::error_json(
             400,
-            "`/api/mode` requires at least one of `mode`, `owner`, `pace`, `pause`, `resume`, `clear_queue`, or `close`",
+            "`/api/mode` requires at least one of `mode`, `owner`, `pace`, `pace_route`, `abort_route`, `pause`, `resume`, `clear_queue`, or `close`",
         );
     }
-    let mut last = None;
-    for cmd in cmds {
-        let r = ctx.bus.dispatch(cmd);
-        let ok = r.ok;
-        last = Some(r);
-        if !ok {
-            break;
-        }
-    }
-    let resp = last.unwrap_or_else(|| ctx.bus.dispatch(Command::Status));
+    let resp = ctx.bus.dispatch_batch(cmds);
     control_resp_to_http(&resp, None)
 }
 
@@ -2998,5 +3016,126 @@ mod tests {
             );
             assert_eq!(bad.status, 400);
         }
+    }
+
+    #[test]
+    fn post_mode_supports_pace_route_and_atomic_abort_route_combo() -> Result<(), String> {
+        let mut control = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                mode: ExecMode::Step,
+                owner: InputOwner::Agent,
+                start_paused: true,
+                pace_route: false,
+                ..ControlConfig::default()
+            },
+        );
+        let bus = control.bus();
+        let ctx = HttpContext::new(bus.clone(), None);
+
+        // Seed an active route flip on the bus.
+        control.observe_flip(&FlipMeta {
+            flip: 4,
+            clock_nanos: 64_000_000,
+            cursor: 400,
+            instructions_passed: 0,
+            pointer_shown: true,
+            pointer_pos: (10, 20),
+            route_active: true,
+            route_remaining: 7,
+        });
+
+        // 1. Toggle pace_route via POST /api/mode {"pace_route": true}.
+        let pr = dispatch_http(
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/mode".to_owned(),
+                query: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                body: br#"{"pace_route":true}"#.to_vec(),
+            },
+            &ctx,
+        );
+        assert_eq!(pr.status, 200);
+        let st = bus.status();
+        assert!(st.pace_route);
+        assert!(st.route_active);
+
+        // 2. Atomic single-call takeover: abort_route + owner + mode + resume.
+        let combo = dispatch_http(
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/mode".to_owned(),
+                query: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                body: br#"{"abort_route":true,"owner":"shared","mode":"live","resume":true}"#
+                    .to_vec(),
+            },
+            &ctx,
+        );
+        assert_eq!(combo.status, 200);
+        let body = std::str::from_utf8(&combo.body).map_err(|e| e.to_string())?;
+        let parsed = parse_json(body)?;
+        let st_obj = parsed
+            .as_object()
+            .and_then(|o| o.get("status"))
+            .and_then(|s| s.as_object())
+            .ok_or_else(|| "missing status object".to_owned())?;
+        assert_eq!(
+            st_obj.get("route_active").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(st_obj.get("owner").and_then(|v| v.as_str()), Some("shared"));
+        assert_eq!(st_obj.get("mode").and_then(|v| v.as_str()), Some("live"));
+        assert_eq!(
+            st_obj.get("pace_route").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(control.take_route_abort());
+        assert!(!control.take_route_abort());
+
+        // 3. Compound invalid payload rolls back atomically (400 and route_active stays true).
+        control.observe_flip(&FlipMeta {
+            flip: 5,
+            clock_nanos: 80_000_000,
+            cursor: 500,
+            instructions_passed: 0,
+            pointer_shown: true,
+            pointer_pos: (10, 20),
+            route_active: true,
+            route_remaining: 6,
+        });
+        let bad_combo = dispatch_http(
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/mode".to_owned(),
+                query: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                body: br#"{"abort_route":true,"owner":"bogus"}"#.to_vec(),
+            },
+            &ctx,
+        );
+        assert_eq!(bad_combo.status, 400);
+        assert!(bus.status().route_active);
+        assert!(!control.take_route_abort());
+
+        // 4. Invalid types for pace_route / abort_route return 400.
+        for bad_body in [
+            &b"{\"pace_route\":\"yes\"}"[..],
+            &b"{\"abort_route\":1}"[..],
+        ] {
+            let bad = dispatch_http(
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/mode".to_owned(),
+                    query: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    body: bad_body.to_vec(),
+                },
+                &ctx,
+            );
+            assert_eq!(bad.status, 400);
+        }
+        Ok(())
     }
 }

@@ -191,6 +191,9 @@ pub struct Machine {
     /// Point `(flip, poll)` of the next undelivered route event, `(0, 0)`
     /// before initial seeding, or `(u64::MAX, u64::MAX)` once none remain.
     next_route_at: (u64, u64),
+    /// Synthetic key/button release events queued by [`Machine::abort_route`]
+    /// for delivery on the next input boundary (#459).
+    pending_abort_inputs: Vec<crate::host::Input>,
     /// Earliest declared cycle at which the audio mixer has another frame due.
     next_mix_cycle: u64,
     /// The guest's recent clock reads, from which a clock spin is passed (#217).
@@ -266,6 +269,7 @@ impl Machine {
             ask_at: 0,
             delivered: 0,
             next_route_at: (0, 0),
+            pending_abort_inputs: Vec::new(),
             next_mix_cycle: 0,
             spins: crate::spin::Spins::default(),
             flip_observer: None,
@@ -411,6 +415,10 @@ impl Machine {
     /// Notify the host of flip metadata after audio mixing and immediately
     /// before input delivery, strictly outside guest state (#296).
     fn observe_flip(&mut self, host: &mut dyn Host) {
+        if host.take_route_abort() {
+            let releases = self.abort_route();
+            host.observe_route_inputs(&releases, self.undelivered());
+        }
         let route_remaining = self.undelivered();
         host.observe_flip(&crate::host::FlipMeta {
             flip: self.flips,
@@ -490,7 +498,10 @@ impl Machine {
         };
         self.polls += 1;
         let at = (flip, self.polls);
-        if self.clock.cycles() < self.ask_at && at < self.next_route_at {
+        if self.clock.cycles() < self.ask_at
+            && at < self.next_route_at
+            && self.pending_abort_inputs.is_empty()
+        {
             return;
         }
         self.poll_slow(at, host, log);
@@ -556,22 +567,44 @@ impl Machine {
         ask: bool,
         host: &mut dyn Host,
     ) -> Vec<crate::host::Input> {
+        if host.take_route_abort() {
+            let releases = self.abort_route();
+            if releases.is_empty() {
+                host.observe_route_inputs(&[], self.undelivered());
+            }
+        }
+        let mut abort_releases = std::mem::take(&mut self.pending_abort_inputs);
+        if !abort_releases.is_empty() {
+            // Mirror synthetic abort releases before polling new host inputs so
+            // host-side held state clears prior to any same-flip press (#459).
+            host.observe_route_inputs(&abort_releases, self.undelivered());
+        }
         let heard = if ask {
             host.poll_input(at.0)
         } else {
             Vec::new()
         };
         let prev_delivered = self.delivered;
-        let mut events = match &self.route {
+        let (mut events, from_route) = match &self.route {
             Some(route) if self.delivered < route.len() => {
                 let due = route.due(self.delivered, at);
                 self.delivered += due.len();
-                due.iter().map(|(_, event)| *event).collect()
+                (due.iter().map(|(_, event)| *event).collect(), true)
             }
-            _ => heard,
+            _ => (heard, false),
         };
         if self.delivered != prev_delivered || self.next_route_at == (0, 0) {
             self.next_route_at = self.peek_next_route_at();
+        }
+        if from_route {
+            let remaining = self.undelivered();
+            if !events.is_empty() || remaining == 0 {
+                host.observe_route_inputs(&events, remaining);
+            }
+        }
+        if !abort_releases.is_empty() {
+            abort_releases.extend(events);
+            events = abort_releases;
         }
         // The person's close is theirs whether or not a route is replaying,
         // and is delivered once, when the host is asked, as everything a
@@ -641,6 +674,44 @@ impl Machine {
         self.route
             .as_ref()
             .map_or(0, |route| route.len() - self.delivered)
+    }
+
+    /// Whether this machine still has undelivered route events to replay (#459).
+    #[must_use]
+    pub fn route_active(&self) -> bool {
+        self.undelivered() > 0
+    }
+
+    /// Stop replaying any active route immediately and queue synthetic release
+    /// events for all currently held keys and mouse buttons so the guest never
+    /// observes stuck inputs after a mid-route takeover (#459).
+    ///
+    /// Returns the release events queued for the next input delivery, or an
+    /// empty `Vec` if no route was active.
+    pub fn abort_route(&mut self) -> Vec<crate::host::Input> {
+        if !self.route_active() {
+            return Vec::new();
+        }
+        self.route = None;
+        self.delivered = 0;
+        self.next_route_at = (u64::MAX, u64::MAX);
+
+        let mut releases = Vec::with_capacity(self.state.keys_down.len() + 2);
+        for &code in &self.state.keys_down {
+            releases.push(crate::host::Input::Key { code, down: false });
+        }
+        if self.state.mouse_down {
+            releases.push(crate::host::Input::Up(crate::host::Button::Left));
+        }
+        if self.state.right_down {
+            releases.push(crate::host::Input::Up(crate::host::Button::Right));
+        }
+        for &ev in &releases {
+            if !self.pending_abort_inputs.contains(&ev) {
+                self.pending_abort_inputs.push(ev);
+            }
+        }
+        releases
     }
 
     /// Take the machine one instruction or one call further, or say why it
@@ -1880,6 +1951,7 @@ impl Machine {
             ask_at,
             delivered,
             next_route_at: _,
+            pending_abort_inputs: _,
             next_mix_cycle: _,
             spins,
             flip_observer: _,
@@ -2251,6 +2323,7 @@ impl Machine {
             .clock
             .first_cycle_of_audio_frame(self.state.mixer.next_frame().saturating_add(1));
         self.next_route_at = self.peek_next_route_at();
+        self.pending_abort_inputs.clear();
         self.next_snapshot = self
             .snapshot_every
             .map(|every| self.flips.saturating_add(every.max(1)));

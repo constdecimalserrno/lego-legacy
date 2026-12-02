@@ -728,7 +728,8 @@ pub fn write_status(out: &mut String, st: &ControlStatus) {
     write_json_f64(out, st.pace);
     let _ = write!(
         out,
-        ",\"route_active\":{},\"route_remaining\":{},\"recording_len\":{},\"pointer\":[{},{}],\"pointer_pos\":[{},{}],\"hw_pointer_pos\":[{},{}],\"pointer_shown\":{},\"cursor_blank\":{},\"cursor_visible\":{},\"held_keys\":[",
+        ",\"pace_route\":{},\"route_active\":{},\"route_remaining\":{},\"recording_len\":{},\"pointer\":[{},{}],\"pointer_pos\":[{},{}],\"hw_pointer_pos\":[{},{}],\"pointer_shown\":{},\"cursor_blank\":{},\"cursor_visible\":{},\"held_keys\":[",
+        st.pace_route,
         st.route_active,
         st.route_remaining,
         st.recording_len,

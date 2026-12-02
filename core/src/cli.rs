@@ -71,6 +71,10 @@ pub struct Cli {
     pub control_mode: Option<crate::control::ExecMode>,
     /// Start paused on the first post-route flip (#308).
     pub paused: bool,
+    /// Pace route playback at live speed rather than uncapped pre-roll (#459).
+    pub pace_route: bool,
+    /// Skip writing a session discovery file under `~/.local/state/lego-legacy/sessions/` (#459).
+    pub no_session_registry: bool,
     /// Extra command-line arguments appended after the quoted guest image path
     /// in `GetCommandLineA`/`W` (#370).
     pub guest_args: Option<String>,
@@ -161,6 +165,8 @@ usage: <title> [flags]
                            (also read from LEGO_LEGACY_TOKEN)
   --control-mode step|live initial control mode (default: step when control active)
   --paused                 start paused on the first post-route flip
+  --pace-route             pace route playback at live speed (default: uncapped)
+  --no-session-registry    skip writing a session file under ~/.local/state
   --guest-args <args>      append arguments to the guest process command line
   -h, --help               this";
 
@@ -234,6 +240,8 @@ impl Cli {
                     cli.token = Some(v);
                 }
                 "--paused" => cli.paused = true,
+                "--pace-route" => cli.pace_route = true,
+                "--no-session-registry" => cli.no_session_registry = true,
                 "--guest-args" => {
                     let v = value("--guest-args")?;
                     if v.is_empty() {
@@ -460,5 +468,27 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pace_route_and_no_session_registry_flags_parse_and_default_false() -> Result<(), String> {
+        let defaults = Cli::parse(["--headless"]).map_err(|e| e.to_string())?;
+        assert!(!defaults.pace_route);
+        assert!(!defaults.no_session_registry);
+
+        let parsed = Cli::parse([
+            "--headless",
+            "--control",
+            "--pace-route",
+            "--no-session-registry",
+        ])
+        .map_err(|e| e.to_string())?;
+        assert!(parsed.headless);
+        assert!(parsed.control_enabled());
+        assert!(parsed.pace_route);
+        assert!(parsed.no_session_registry);
+        assert!(super::USAGE.contains("--pace-route"));
+        assert!(super::USAGE.contains("--no-session-registry"));
+        Ok(())
     }
 }
