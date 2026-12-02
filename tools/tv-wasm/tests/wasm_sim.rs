@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 use lego_legacy_core::control::cursor::CursorModel;
 use lego_legacy_core::control::ws;
+use lego_legacy_core::png as core_png;
 use lego_tv_wasm::audio::{
     AudioDecoder, AudioError, DecodedAudio, AUDIO_FRAME_HEADER_LEN, FADE_IN_RAMP_SAMPLES,
 };
@@ -658,6 +659,7 @@ fn run_video_calm_phase(
     let ptr = choose_pointer_coords(rng);
     let shown = rng.next_bool();
     let blank = rng.next_bool();
+    let kf_png = core_png::encode(width, height, &oracle_bgra);
     let kf_wire = ws::encode_binary_frame_with_pointer_state(
         ws::FRAME_FLAG_PNG_KEYFRAME,
         u64::from(clock.flip_counter),
@@ -666,7 +668,7 @@ fn run_video_calm_phase(
         ptr,
         shown,
         blank,
-        b"calm-keyframe-png",
+        &kf_png,
     );
     let now = choose_now_ms(rng, &mut clock.clock_ms, false);
     let outcome = dec
@@ -678,16 +680,12 @@ fn run_video_calm_phase(
             "{phase_tag}: expected Keyframe({width}x{height}), got {outcome:?}"
         ));
     }
-    if dec.has_keyframe() {
+    if !dec.has_keyframe() {
         return Err(format!(
-            "{phase_tag}: keyframe must clear has_keyframe until committed"
+            "{phase_tag}: synchronous PNG keyframe must set has_keyframe = true"
         ));
     }
 
-    // Commit with randomized non-255 alpha bytes to verify opaque alpha normalization.
-    let hostile_rgba = bgra_to_rgba_hostile_alpha(&oracle_bgra, rng);
-    dec.commit_keyframe_rgba(width, height, &hostile_rgba)
-        .map_err(|e| format!("{phase_tag}: calm commit_keyframe_rgba failed: {e:?}"))?;
     let expected_rgba = bgra_to_rgba_opaque(&oracle_bgra);
     verify_video_invariants(dec, Some(&expected_rgba), phase_tag)?;
     digest_video_state(digest, 0x10, dec);
@@ -861,6 +859,7 @@ fn verify_video_boundary_dimensions(
             .map_err(|e| format!("boundary {w}x{h} ws::encode_xor_rle failed: {e}"))?;
 
         *flip_counter = flip_counter.wrapping_add(1);
+        let kf_png = core_png::encode(w, h, &bgra1);
         let kf = ws::encode_binary_frame_with_pointer_state(
             ws::FRAME_FLAG_PNG_KEYFRAME,
             u64::from(*flip_counter),
@@ -869,7 +868,7 @@ fn verify_video_boundary_dimensions(
             (0, 0),
             true,
             false,
-            b"boundary-kf",
+            &kf_png,
         );
         let now = choose_now_ms(rng, clock_ms, false);
         let outcome = dec
@@ -886,8 +885,7 @@ fn verify_video_boundary_dimensions(
                 "boundary {w}x{h} kf expected Keyframe, got {outcome:?}"
             ));
         }
-        dec.commit_keyframe_rgba(w, h, &bgra_to_rgba_opaque(&bgra1))
-            .map_err(|e| format!("boundary {w}x{h} commit failed: {e:?}"))?;
+        verify_video_invariants(dec, Some(&bgra_to_rgba_opaque(&bgra1)), "boundary_dims_kf")?;
 
         *flip_counter = flip_counter.wrapping_add(1);
         let df = ws::encode_binary_frame(
@@ -1010,12 +1008,13 @@ fn run_video_sim(
             let now = choose_now_ms(rng, &mut clock.clock_ms, true);
 
             match action {
-                // 0: Valid v1 or v2 keyframe (committed or intentionally uncommitted).
+                // 0: Valid v1/v2 synchronous PNG keyframe, OR malformed/mismatched PNG fault injection.
                 0 => {
                     let (nw, nh) = dim_pool[rng.gen_range_usize(0, dim_pool.len())];
                     let byte_len = (nw as usize) * (nh as usize) * 4;
                     let mut next_bgra = vec![0u8; byte_len];
                     rng.fill_bytes(&mut next_bgra);
+                    let valid_png = core_png::encode(nw, nh, &next_bgra);
 
                     let use_v2 = rng.next_bool();
                     let flip = match rng.gen_range_usize(0, 3) {
@@ -1024,6 +1023,33 @@ fn run_video_sim(
                         _ => clock.flip_counter.wrapping_sub(5), // out-of-order flip
                     };
                     clock.flip_counter = flip;
+
+                    let png_fault_mode = rng.gen_range_usize(0, 4);
+                    let (payload, expected_err): (Vec<u8>, Option<VideoError>) =
+                        match png_fault_mode {
+                            0 | 1 => (valid_png, None),
+                            2 => {
+                                // Bit-flipped or truncated PNG payload -> MalformedPng.
+                                let mut corrupted = valid_png;
+                                if rng.next_bool() && corrupted.len() > 16 {
+                                    let cut = rng.gen_range_usize(0, corrupted.len() - 1);
+                                    corrupted.truncate(cut);
+                                } else if !corrupted.is_empty() {
+                                    let idx = rng.gen_range_usize(0, corrupted.len());
+                                    if let Some(slot) = corrupted.get_mut(idx) {
+                                        *slot ^= 0xff;
+                                    }
+                                }
+                                (corrupted, Some(VideoError::MalformedPng))
+                            }
+                            _ => {
+                                // Valid PNG with dimensions that disagree with the WS header.
+                                let (mw, mh) = if nw == 1 { (2, nh) } else { (1, nh) };
+                                let wrong_png =
+                                    core_png::encode(mw, mh, &vec![0x5Au8; (mw * mh * 4) as usize]);
+                                (wrong_png, Some(VideoError::PngDimensionMismatch))
+                            }
+                        };
 
                     let wire = if use_v2 {
                         let ptr = choose_pointer_coords(rng);
@@ -1042,7 +1068,7 @@ fn run_video_sim(
                                         as i16,
                                     ptr_flags: POINTER_FLAG_BLANK,
                                 },
-                                b"raw-v2-kf",
+                                &payload,
                             )
                         } else {
                             ws::encode_binary_frame_with_pointer_state(
@@ -1053,7 +1079,7 @@ fn run_video_sim(
                                 ptr,
                                 shown,
                                 blank,
-                                b"v2-kf",
+                                &payload,
                             )
                         }
                     } else {
@@ -1062,46 +1088,62 @@ fn run_video_sim(
                             u64::from(flip),
                             nw,
                             nh,
-                            b"v1-kf",
+                            &payload,
                         )
                     };
 
-                    let outcome = dec
-                        .process_slice(&wire, now)
-                        .map_err(|e| format!("{step_label}: valid keyframe failed: {e:?}"))?;
+                    let before_fb = dec.framebuffer().to_vec();
+                    let res = dec.process_slice(&wire, now);
                     summary.video_steps += 1;
-                    if outcome
-                        != (ProcessOutcome::Keyframe {
-                            width: nw,
-                            height: nh,
-                        })
-                    {
-                        return Err(format!("{step_label}: unexpected outcome {outcome:?}"));
-                    }
-                    if dec.has_keyframe() {
-                        return Err(format!("{step_label}: keyframe did not clear has_keyframe"));
-                    }
-                    if !use_v2 && (dec.has_pointer() || dec.pointer_shown() || dec.cursor_blank()) {
-                        return Err(format!(
-                            "{step_label}: v1 keyframe left stale pointer flags (has={}, shown={}, blank={})",
-                            dec.has_pointer(),
-                            dec.pointer_shown(),
-                            dec.cursor_blank()
-                        ));
-                    }
 
-                    let commit = rng.next_bool();
-                    if commit {
-                        let rgba = bgra_to_rgba_hostile_alpha(&next_bgra, rng);
-                        dec.commit_keyframe_rgba(nw, nh, &rgba)
-                            .map_err(|e| format!("{step_label}: commit failed: {e:?}"))?;
+                    if let Some(exp_err) = expected_err {
+                        summary.video_faults += 1;
+                        if res != Err(exp_err) {
+                            return Err(format!(
+                                "{step_label}: faulted PNG keyframe expected {exp_err:?}, got {res:?}"
+                            ));
+                        }
+                        if dec.has_keyframe() {
+                            return Err(format!(
+                                "{step_label}: faulted PNG keyframe left has_keyframe = true"
+                            ));
+                        }
+                        if dec.framebuffer() != before_fb.as_slice() {
+                            return Err(format!(
+                                "{step_label}: faulted PNG keyframe mutated framebuffer"
+                            ));
+                        }
+                        synced = false;
+                    } else {
+                        let outcome =
+                            res.map_err(|e| format!("{step_label}: valid keyframe failed: {e:?}"))?;
+                        if outcome
+                            != (ProcessOutcome::Keyframe {
+                                width: nw,
+                                height: nh,
+                            })
+                        {
+                            return Err(format!("{step_label}: unexpected outcome {outcome:?}"));
+                        }
+                        if !dec.has_keyframe() {
+                            return Err(format!(
+                                "{step_label}: synchronous keyframe did not set has_keyframe"
+                            ));
+                        }
+                        if !use_v2
+                            && (dec.has_pointer() || dec.pointer_shown() || dec.cursor_blank())
+                        {
+                            return Err(format!(
+                                "{step_label}: v1 keyframe left stale pointer flags (has={}, shown={}, blank={})",
+                                dec.has_pointer(),
+                                dec.pointer_shown(),
+                                dec.cursor_blank()
+                            ));
+                        }
                         cur_w = nw;
                         cur_h = nh;
                         oracle_bgra = next_bgra;
                         synced = true;
-                    } else {
-                        summary.video_faults += 1;
-                        synced = false;
                     }
                 }
 
@@ -1598,14 +1640,15 @@ fn run_video_sim(
                     }
                 }
 
-                // 14: V2 -> V1 transition with hostile `now_ms` verifying pointer reset & telemetry safety.
+                // 14: V2 -> V1 transition with hostile `now_ms` & standalone `decode_png_raw` fuzzing.
                 _ => {
+                    let v1_png = core_png::encode(cur_w, cur_h, &oracle_bgra);
                     let wire = ws::encode_binary_frame(
                         ws::FRAME_FLAG_PNG_KEYFRAME,
                         u64::from(clock.flip_counter.wrapping_add(1)),
                         cur_w,
                         cur_h,
-                        b"v1-hostile-time",
+                        &v1_png,
                     );
                     let hostile_now = match step % 4 {
                         0 => f64::NAN,
@@ -1626,7 +1669,36 @@ fn run_video_sim(
                             "{step_label}: v1 keyframe with hostile now_ms={hostile_now} got {res:?}"
                         ));
                     }
-                    synced = false;
+                    if rng.next_bool() {
+                        // Valid standalone PNG decode via `decode_png_raw_slice`.
+                        let raw_dims = dec.decode_png_raw_slice(&v1_png).map_err(|e| {
+                            format!("{step_label}: decode_png_raw_slice failed: {e:?}")
+                        })?;
+                        if raw_dims != (cur_w, cur_h) || !dec.has_keyframe() {
+                            return Err(format!(
+                                "{step_label}: decode_png_raw_slice returned {raw_dims:?}"
+                            ));
+                        }
+                        synced = true;
+                    } else {
+                        // Fuzz standalone PNG decoder with random bytes -> never panics, clears has_keyframe.
+                        let fuzz_len = rng.gen_range_usize(0, 64);
+                        let mut junk = vec![0u8; fuzz_len];
+                        rng.fill_bytes(&mut junk);
+                        let before_fb = dec.framebuffer().to_vec();
+                        let fuzz_res = dec.decode_png_raw_slice(&junk);
+                        if fuzz_res.is_ok() || dec.has_keyframe() {
+                            return Err(format!(
+                                "{step_label}: random junk unexpectedly decoded as PNG: {fuzz_res:?}"
+                            ));
+                        }
+                        if dec.framebuffer() != before_fb.as_slice() {
+                            return Err(format!(
+                                "{step_label}: failed decode_png_raw_slice mutated framebuffer"
+                            ));
+                        }
+                        synced = false;
+                    }
                 }
             }
 
@@ -2646,6 +2718,23 @@ fn abi_video_process(bytes: &[u8], now_ms: f64) -> Result<i32, String> {
     Ok(lego_tv_wasm::video_process_frame(bytes.len(), now_ms))
 }
 
+fn abi_video_decode_png_raw(bytes: &[u8]) -> Result<i32, String> {
+    let ptr = lego_tv_wasm::video_input_reserve(bytes.len());
+    if !bytes.is_empty() {
+        if ptr.is_null() {
+            return Err("video_input_reserve returned null for non-empty PNG input".to_owned());
+        }
+        // SAFETY: `ABI_TEST_LOCK` serializes access to `ENGINE`; `video_input_reserve`
+        // resized `e.video.input` to at least `bytes.len()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+    }
+    let len_u32 =
+        u32::try_from(bytes.len()).map_err(|_| "PNG input length exceeded u32::MAX".to_owned())?;
+    Ok(lego_tv_wasm::video_decode_png_raw(len_u32))
+}
+
 fn abi_video_commit_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<i32, String> {
     let ptr = lego_tv_wasm::video_framebuffer_reserve(width, height);
     if ptr.is_null() {
@@ -2769,8 +2858,8 @@ fn wasm_c_abi_matches_rust_decoder_and_cursor_oracle() -> Result<(), String> {
         ));
     }
 
-    // 2. Valid v2 keyframe + payload pointer verification + commit.
-    let payload_tag = b"png-abi-payload";
+    // 2. Valid v2 synchronous PNG keyframe + payload pointer verification + standalone raw PNG decode.
+    let kf_png = core_png::encode(w, h, &bgra);
     let kf_wire = ws::encode_binary_frame_with_pointer_state(
         ws::FRAME_FLAG_PNG_KEYFRAME,
         2,
@@ -2779,7 +2868,7 @@ fn wasm_c_abi_matches_rust_decoder_and_cursor_oracle() -> Result<(), String> {
         (-12, 234),
         true,
         true,
-        payload_tag,
+        &kf_png,
     );
     let r_kf = match rust_video.process_slice(&kf_wire, 120.0) {
         Ok(o) => o.as_code(),
@@ -2791,16 +2880,41 @@ fn wasm_c_abi_matches_rust_decoder_and_cursor_oracle() -> Result<(), String> {
     }
     let plen = lego_tv_wasm::video_payload_len();
     let pptr = lego_tv_wasm::video_payload_ptr();
-    if plen != payload_tag.len() || pptr.is_null() {
+    if plen != kf_png.len() || pptr.is_null() {
         return Err(format!("abi payload ptr/len mismatch: len={plen}"));
     }
     // SAFETY: `ABI_TEST_LOCK` holds exclusive access to `ENGINE`; `video_payload_ptr`
     // points to `plen` initialized payload bytes inside `e.video.input`.
     let abi_payload = unsafe { core::slice::from_raw_parts(pptr, plen) };
-    if abi_payload != payload_tag {
+    if abi_payload != kf_png.as_slice() {
         return Err("abi video_payload_ptr bytes disagree with wire payload".to_owned());
     }
+    assert_video_abi_matches_rust(&rust_video, "after_sync_png_kf")?;
 
+    // Standalone `video_decode_png_raw` C-ABI parity (malformed then valid).
+    let r_raw_bad = rust_video
+        .decode_png_raw_slice(b"bad-raw-png")
+        .err()
+        .map_or(0, VideoError::as_code);
+    let a_raw_bad = abi_video_decode_png_raw(b"bad-raw-png")?;
+    if a_raw_bad != r_raw_bad || a_raw_bad != VideoError::MalformedPng.as_code() {
+        return Err(format!(
+            "abi video_decode_png_raw bad mismatch: abi={a_raw_bad} rust={r_raw_bad}"
+        ));
+    }
+    let r_raw_ok = match rust_video.decode_png_raw_slice(&kf_png) {
+        Ok(_) => 0,
+        Err(e) => e.as_code(),
+    };
+    let a_raw_ok = abi_video_decode_png_raw(&kf_png)?;
+    if a_raw_ok != r_raw_ok || a_raw_ok != 0 {
+        return Err(format!(
+            "abi video_decode_png_raw ok mismatch: abi={a_raw_ok} rust={r_raw_ok}"
+        ));
+    }
+    assert_video_abi_matches_rust(&rust_video, "after_decode_png_raw")?;
+
+    // Legacy `commit_keyframe` path remains ABI-compatible (normalizing hostile alpha).
     let rgba1 = bgra_to_rgba_hostile_alpha(&bgra, &mut rng);
     rust_video
         .commit_keyframe_rgba(w, h, &rgba1)
@@ -2986,6 +3100,127 @@ fn wasm_c_abi_matches_rust_decoder_and_cursor_oracle() -> Result<(), String> {
                     ));
                 }
             }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn video_decoder_png_parity_across_standard_resolutions_and_malformed_fuzzing() -> Result<(), String>
+{
+    let mut rng = SimRng::new(0x504E_475F_0487_2026);
+    let mut dec = VideoDecoder::new();
+
+    for (idx, (w, h)) in [(1u32, 1u32), (300, 150), (640, 480), (800, 600)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bgra1 = vec![0u8; (w * h * 4) as usize];
+        rng.fill_bytes(&mut bgra1);
+        let bgra2 = mutate_bgra_frame(&bgra1, &mut rng, idx + 1);
+        let png1 = core_png::encode(w, h, &bgra1);
+
+        // 1. Standalone raw PNG decode (`video_decode_png_raw` path).
+        let raw_dims = dec
+            .decode_png_raw_slice(&png1)
+            .map_err(|e| format!("{w}x{h} decode_png_raw_slice failed: {e:?}"))?;
+        if raw_dims != (w, h) || dec.framebuffer() != bgra_to_rgba_opaque(&bgra1).as_slice() {
+            return Err(format!("{w}x{h} decode_png_raw_slice parity mismatch"));
+        }
+
+        // 2. Synchronous WS keyframe decode followed immediately by XOR-RLE delta.
+        let kf_wire = ws::encode_binary_frame_with_pointer_state(
+            ws::FRAME_FLAG_PNG_KEYFRAME,
+            (idx as u64) * 2 + 1,
+            w,
+            h,
+            (10, 20),
+            true,
+            false,
+            &png1,
+        );
+        let kf_out = dec
+            .process_slice(&kf_wire, 1000.0 + (idx as f64) * 33.0)
+            .map_err(|e| format!("{w}x{h} WS keyframe failed: {e:?}"))?;
+        if kf_out
+            != (ProcessOutcome::Keyframe {
+                width: w,
+                height: h,
+            })
+            || !dec.has_keyframe()
+        {
+            return Err(format!("{w}x{h} WS keyframe did not sync: {kf_out:?}"));
+        }
+        verify_video_invariants(&dec, Some(&bgra_to_rgba_opaque(&bgra1)), "std_res_kf")?;
+
+        let rle = ws::encode_xor_rle(&bgra1, &bgra2)
+            .map_err(|e| format!("{w}x{h} encode_xor_rle failed: {e}"))?;
+        let delta_wire = ws::encode_binary_frame_with_pointer_state(
+            ws::FRAME_FLAG_XOR_RLE_DELTA,
+            (idx as u64) * 2 + 2,
+            w,
+            h,
+            (11, 21),
+            true,
+            false,
+            &rle,
+        );
+        let d_out = dec
+            .process_slice(&delta_wire, 1016.0 + (idx as f64) * 33.0)
+            .map_err(|e| format!("{w}x{h} WS delta failed: {e:?}"))?;
+        if d_out != ProcessOutcome::DeltaApplied {
+            return Err(format!(
+                "{w}x{h} WS delta expected DeltaApplied, got {d_out:?}"
+            ));
+        }
+        verify_video_invariants(&dec, Some(&bgra_to_rgba_opaque(&bgra2)), "std_res_delta")?;
+    }
+
+    // 3. Seeded malformed PNG fuzzing (bit flips, truncations, and random bytes) must never panic
+    //    and must always invalidate `has_keyframe` while leaving framebuffer bytes intact.
+    let base_bgra = vec![0x33u8; 16 * 12 * 4];
+    let base_png = core_png::encode(16, 12, &base_bgra);
+    for round in 0..64usize {
+        dec.decode_png_raw_slice(&base_png)
+            .map_err(|e| format!("fuzz reset {round}: {e:?}"))?;
+        let saved_fb = dec.framebuffer().to_vec();
+
+        let mut mutant = base_png.clone();
+        match round % 4 {
+            0 => {
+                let cut = rng.gen_range_usize(0, mutant.len());
+                mutant.truncate(cut);
+            }
+            1 => {
+                let pos = rng.gen_range_usize(0, mutant.len());
+                if let Some(slot) = mutant.get_mut(pos) {
+                    *slot ^= rng.next_u8().max(1);
+                }
+            }
+            2 => {
+                let len = rng.gen_range_usize(0, 128);
+                mutant = vec![0u8; len];
+                rng.fill_bytes(&mut mutant);
+            }
+            _ => {
+                // Corrupt CRC or Adler trailer bytes specifically.
+                let tail_off = mutant.len().saturating_sub(rng.gen_range_usize(1, 24));
+                if let Some(slot) = mutant.get_mut(tail_off) {
+                    *slot ^= 0x55;
+                }
+            }
+        }
+
+        let res = dec.decode_png_raw_slice(&mutant);
+        if res.is_ok() {
+            return Err(format!("fuzz round {round} unexpectedly succeeded"));
+        }
+        if dec.has_keyframe() {
+            return Err(format!("fuzz round {round} left has_keyframe = true"));
+        }
+        if dec.framebuffer() != saved_fb.as_slice() {
+            return Err(format!("fuzz round {round} mutated framebuffer on error"));
         }
     }
 

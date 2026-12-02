@@ -984,6 +984,7 @@ mod tests {
         };
 
         let mut vdec = VideoDecoder::new();
+        let kf_png = lego_legacy_core::png::encode(w, h, &bgra1);
         let kf_wire = encode_binary_frame_with_pointer_state(
             FRAME_FLAG_PNG_KEYFRAME,
             10,
@@ -992,7 +993,7 @@ mod tests {
             (12, 18),
             true,
             false,
-            b"png-bytes",
+            &kf_png,
         );
         let kf_res = vdec
             .process_slice(&kf_wire, 1000.0)
@@ -1004,8 +1005,8 @@ mod tests {
                 height: h
             }
         );
-        vdec.commit_keyframe_rgba(w, h, &bgra_to_rgba(&bgra1))
-            .map_err(|e| format!("kf commit: {e:?}"))?;
+        assert!(vdec.has_keyframe());
+        assert_eq!(vdec.framebuffer(), bgra_to_rgba(&bgra1).as_slice());
 
         let delta_payload = encode_xor_rle(&bgra1, &bgra2)?;
         let delta_wire = encode_binary_frame_with_pointer_state(
