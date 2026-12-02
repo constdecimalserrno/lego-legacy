@@ -17,16 +17,20 @@ One game on the roster, identified by the bytes of its entry binary.
 _Avoid_: game, ROM, image, guest as a synonym
 
 **Roster**:
-The exact set of eight titles the emulator is for: `lego-rock-raiders`,
+The exact set of nine titles the emulator is for: `lego-rock-raiders`,
 `hotwheels-stunt-track-driver`, `lego-alpha-team`, `lego-island`, `lego-chess`, `lego-racers`,
-`legoland`, `lego-island-2`.
+`legoland`, `lego-island-2`, `lego-stunt-rally`.
 Four are supported, each by a crate of its own under `titles/`: v1 is the first three, and
 `lego-island` joined them at its own 1.0.0 (#112). `lego-chess` (#142), `lego-racers` (#369),
-`legoland` (#393), and `lego-island-2` (#427; bringup complete through 3D hub, Skate Park,
+`legoland` (#393), `lego-island-2` (#427; bringup complete through 3D hub, Skate Park,
 save/reload, MPEG-1+MP2 FMVs, Miles WAV+MP3 audio, custom-DLS DirectMusic, ADR-0009 NEON/SSE2
 `1.93×` hub / `5.07×` full pace, `<= 2 px` cursor alignment, and live `/watch` TAS verification,
-pending human sign-off) each have their crate and are in progress. Support is per title, never
-inferred from a hardware standard.
+pending human sign-off), and `lego-stunt-rally` (#446; bringup complete through 3D Championship
+City Race 1, Construction Mode build/save, `registry.llreg` & `SavedTracks` cold-reload,
+unflagged Indeo 5 + PCM FMVs, `QMDX.dll` DirectSound + `.sgp`/`.dlp` DirectMusic, ADR-0009
+NEON/SSE2 `3.72×` race / `4.13×` full pace, `<= 2 px` cursor alignment, and live `/watch` TAS
+verification, pending human sign-off) each have their crate and are in progress. Support is per
+title, never inferred from a hardware standard.
 _Avoid_: compatibility list, catalogue, platform support, the collection
 
 **Pressing**:
