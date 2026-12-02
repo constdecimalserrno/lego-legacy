@@ -78,8 +78,10 @@ fn step_flips(bus: &ControlBus, flips: u64) {
     );
 }
 
-fn current_flip(bus: &ControlBus) -> u64 {
-    bus.status().flip.expect("active run status.flip")
+fn current_flip(bus: &ControlBus) -> Result<u64, String> {
+    bus.status()
+        .flip
+        .ok_or_else(|| "active run status.flip missing".to_owned())
 }
 
 /// Opaque pixel sample `(dx, dy, [b, g, r])` relative to the white LEGO hand's
@@ -280,9 +282,11 @@ fn sync_ws_and_crosshair(
     expected: (i32, i32),
     expect_blank: bool,
     min_flip: u64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let st = bus.status();
-    let snap = bus.latest_frame().expect("target snap");
+    let snap = bus
+        .latest_frame()
+        .ok_or_else(|| format!("{phase}: latest_frame missing"))?;
     assert_eq!(st.pointer_pos, expected, "{phase}: status.pointer_pos");
     assert_eq!(snap.pointer_pos, expected, "{phase}: snap.pointer_pos");
     assert_eq!(
@@ -312,7 +316,7 @@ fn sync_ws_and_crosshair(
 
     let ws_frame = ws
         .wait_for_matching_frame(&snap.bgra, expected, true, min_flip, snap.flip, WS_TIMEOUT)
-        .unwrap_or_else(|e| panic!("{phase}: WS sync failed: {e}"));
+        .map_err(|e| format!("{phase}: WS sync failed: {e}"))?;
     assert_eq!((ws_frame.width, ws_frame.height), (W, H));
     assert_eq!(ws_frame.bgra, *snap.bgra, "{phase}: WS BGRA bit-exact");
     assert_eq!(
@@ -328,8 +332,9 @@ fn sync_ws_and_crosshair(
         },
         snap.pointer_pos,
     )
-    .expect("render --cursor PNG");
-    let cross = crosshair_center(&snap.bgra, &crosshair_png).expect("decode crosshair");
+    .map_err(|e| format!("{phase}: render --cursor PNG: {e}"))?;
+    let cross = crosshair_center(&snap.bgra, &crosshair_png)
+        .map_err(|e| format!("{phase}: decode crosshair: {e}"))?;
     if expect_blank {
         assert_eq!(
             cross, None,
@@ -343,7 +348,7 @@ fn sync_ws_and_crosshair(
         );
     }
 
-    ws_frame.bgra
+    Ok(ws_frame.bgra)
 }
 
 fn assert_hand_aligned(
@@ -371,45 +376,80 @@ fn assert_hand_aligned(
 }
 
 #[test]
-fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus_and_construction()
-{
+fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus_and_construction(
+) -> Result<(), String> {
     std::env::set_var("LEGO_LEGACY_RUNS", env!("CARGO_TARGET_TMPDIR"));
     if !testkit::rips(&LEGO_STUNT_RALLY.image) {
-        return;
+        return Ok(());
     }
 
     let rig = ControlRig::in_process(&LEGO_STUNT_RALLY, Cli::default(), RUN_BUDGET)
-        .expect("start LEGO Stunt Rally control rig");
-    let bus = rig.bus().expect("in-process ControlBus");
+        .map_err(|e| format!("start LEGO Stunt Rally control rig: {e}"))?;
+    let bus = rig
+        .bus()
+        .ok_or_else(|| "in-process ControlBus missing".to_owned())?;
     let http = rig.http().with_timeout(SYNC_TIMEOUT);
 
     // 1. Verify /api/meta, /api/controls, /api/goals over HTTP.
-    let meta = http.meta().expect("GET /api/meta");
-    let meta_obj = meta.as_object().unwrap();
-    let speed = meta_obj["pointer_speed"].as_array().unwrap();
-    assert!((speed[0].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    assert!((speed[1].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    let mm = meta_obj["guide"].as_object().unwrap()["mouse_mode"]
+    let meta = http.meta().map_err(|e| format!("GET /api/meta: {e}"))?;
+    let meta_obj = meta
         .as_object()
-        .unwrap();
-    assert_eq!(mm["kind"].as_str(), Some("software_absolute"));
-    assert_eq!(mm["requires_poll_release"].as_bool(), Some(false));
-    assert_eq!(mm["is_relative"].as_bool(), Some(false));
-    assert_eq!(mm["click_requires_poll_release"].as_bool(), Some(false));
-
-    let ctrl_json = http.get_json("/api/controls").expect("GET /api/controls");
+        .ok_or_else(|| "GET /api/meta: expected JSON object".to_owned())?;
+    let speed = meta_obj
+        .get("pointer_speed")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GET /api/meta: missing pointer_speed array".to_owned())?;
+    let speed_x = speed
+        .first()
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "GET /api/meta: missing pointer_speed[0] f64".to_owned())?;
+    let speed_y = speed
+        .get(1)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "GET /api/meta: missing pointer_speed[1] f64".to_owned())?;
+    assert!((speed_x - 1.0).abs() < 1e-9);
+    assert!((speed_y - 1.0).abs() < 1e-9);
+    let mm = meta_obj
+        .get("guide")
+        .and_then(|v| v.as_object())
+        .and_then(|g| g.get("mouse_mode"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "GET /api/meta: missing guide.mouse_mode object".to_owned())?;
     assert_eq!(
-        ctrl_json.as_object().unwrap()["escape_quits"].as_bool(),
+        mm.get("kind").and_then(|v| v.as_str()),
+        Some("software_absolute")
+    );
+    assert_eq!(
+        mm.get("requires_poll_release").and_then(|v| v.as_bool()),
         Some(false)
     );
-    let goals_json = http.get_json("/api/goals").expect("GET /api/goals");
+    assert_eq!(mm.get("is_relative").and_then(|v| v.as_bool()), Some(false));
     assert_eq!(
-        goals_json.as_object().unwrap()["goals"]
-            .as_array()
-            .unwrap()
-            .len(),
-        4
+        mm.get("click_requires_poll_release")
+            .and_then(|v| v.as_bool()),
+        Some(false)
     );
+
+    let ctrl_json = http
+        .get_json("/api/controls")
+        .map_err(|e| format!("GET /api/controls: {e}"))?;
+    assert_eq!(
+        ctrl_json
+            .as_object()
+            .and_then(|o| o.get("escape_quits"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let goals_json = http
+        .get_json("/api/goals")
+        .map_err(|e| format!("GET /api/goals: {e}"))?;
+    let goals_len = goals_json
+        .as_object()
+        .and_then(|o| o.get("goals"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GET /api/goals: missing goals array".to_owned())?
+        .len();
+    assert_eq!(goals_len, 4);
 
     // 2. Pre-boot flip 0 state (`SetCursor(NULL)` has not run yet at flip 0).
     let init_st = bus.wait_until_paused(Some(SYNC_TIMEOUT));
@@ -422,14 +462,17 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
 
     // 3. Unflagged boot to Main Menu (flip 574, zero mouse moves yet).
     http.pipe(BOOT_ROUTE, false, false)
-        .expect("pipe boot route");
+        .map_err(|e| format!("pipe boot route: {e}"))?;
     step_flips(bus, 574);
 
     let ws = rig
         .connect()
-        .expect("connect SpectatorClient")
+        .map_err(|e| format!("connect SpectatorClient: {e}"))?
         .with_http_timeout(SYNC_TIMEOUT);
-    let mm_flip = bus.latest_frame().expect("Main Menu init frame").flip;
+    let mm_flip = bus
+        .latest_frame()
+        .ok_or_else(|| "Main Menu init frame missing".to_owned())?
+        .flip;
     let ws_pre_move = sync_ws_and_crosshair(
         bus,
         &ws,
@@ -437,23 +480,22 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
         (320, 240),
         false,
         mm_flip,
-    );
+    )?;
 
-    let move_and_sync = |label: &str, tx: i32, ty: i32, human: bool| -> Vec<u8> {
-        let min_flip = current_flip(bus) + 1;
+    let move_and_sync = |label: &str, tx: i32, ty: i32, human: bool| -> Result<Vec<u8>, String> {
+        let min_flip = current_flip(bus)? + 1;
         if human {
             let body = format!(
                 r#"{{"action":"move","x":{tx},"y":{ty},"glide_flips":1,"source":"human","wait":true,"auto_step":true}}"#
             );
-            ws.act_json(&body)
-                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            ws.act_json(&body).map_err(|e| format!("{label}: {e}"))?;
         } else {
             ws.act(&Action::Move {
                 x: tx,
                 y: ty,
                 glide_flips: 1,
             })
-            .unwrap_or_else(|e| panic!("{label}: {e}"));
+            .map_err(|e| format!("{label}: {e}"))?;
         }
         step_flips(bus, 2);
         sync_ws_and_crosshair(bus, &ws, label, (tx, ty), true, min_flip)
@@ -465,31 +507,34 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
                        button: &str,
                        settle_flips: u64,
                        min_diff: usize|
-     -> u64 {
-        let before = bus.latest_frame().expect("before click frame");
+     -> Result<u64, String> {
+        let before = bus
+            .latest_frame()
+            .ok_or_else(|| format!("{label}: before click frame missing"))?;
         let min_flip = before.flip + 1;
         let body = format!(
             r#"{{"action":"click","x":{tx},"y":{ty},"button":"{button}","hold_flips":2,"source":"human","wait":true,"auto_step":true}}"#
         );
-        ws.act_json(&body)
-            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        ws.act_json(&body).map_err(|e| format!("{label}: {e}"))?;
         step_flips(bus, settle_flips);
-        let after = bus.latest_frame().expect("after click frame");
+        let after = bus
+            .latest_frame()
+            .ok_or_else(|| format!("{label}: after click frame missing"))?;
         let diff = count_diff_pixels(&before.bgra, &after.bgra);
         assert!(
             diff > min_diff,
             "first /watch click {label} ({tx}, {ty}) expected > {min_diff}px diff, got {diff}px"
         );
-        min_flip
+        Ok(min_flip)
     };
 
     // 4. Non-circular 3-sample white LEGO hand extraction across contrasting
     //    Main Menu backgrounds (slate-blue, bright red LEGO logo, dark/yellow
     //    car) so only truly opaque sprite pixels (excluding alpha drop shadow)
     //    enter the template.
-    let f1 = move_and_sync("mm-tpl-1", 150, 150, false);
-    let f2 = move_and_sync("mm-tpl-2", 240, 110, false);
-    let f3 = move_and_sync("mm-tpl-3", 450, 250, false);
+    let f1 = move_and_sync("mm-tpl-1", 150, 150, false)?;
+    let f2 = move_and_sync("mm-tpl-2", 240, 110, false)?;
+    let f3 = move_and_sync("mm-tpl-3", 450, 250, false)?;
     let tpl = extract_hand_template(&[(&f1, (150, 150)), (&f2, (240, 110)), (&f3, (450, 250))]);
     let full_min_vis = tpl.len() / 2;
 
@@ -511,10 +556,10 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
     // Near-corner targets inside `[0..620, 0..460]` + exact clamp edge `(620, 460)`
     // + past-clamp `(630, 470)` proving `_msr.exe`'s `[0..620, 0..460]` clamp.
     for (label, (tx, ty)) in [("mm-near-tl", (24, 24)), ("mm-near-br", (580, 420))] {
-        let f = move_and_sync(label, tx, ty, false);
+        let f = move_and_sync(label, tx, ty, false)?;
         assert_hand_aligned(label, &tpl, (tx, ty), full_min_vis, 0.85, &f);
     }
-    let f_clamp_edge = move_and_sync("mm-clamp-edge", HAND_CLAMP_X, HAND_CLAMP_Y, false);
+    let f_clamp_edge = move_and_sync("mm-clamp-edge", HAND_CLAMP_X, HAND_CLAMP_Y, false)?;
     assert_hand_aligned(
         "mm-clamp-edge",
         &tpl,
@@ -523,7 +568,7 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
         0.80,
         &f_clamp_edge,
     );
-    let f_past_clamp = move_and_sync("mm-past-clamp", 630, 470, false);
+    let f_past_clamp = move_and_sync("mm-past-clamp", 630, 470, false)?;
     assert_hand_aligned(
         "mm-past-clamp",
         &tpl,
@@ -536,17 +581,20 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
     // 5. Switch to `/watch` Human Take Over (`owner: "shared"`, `source: "human"`).
     let mode_resp = ws
         .post_json("/api/mode", r#"{"owner":"shared"}"#)
-        .expect("POST /api/mode shared");
+        .map_err(|e| format!("POST /api/mode shared: {e}"))?;
     assert_eq!(
-        mode_resp.as_object().unwrap()["ok"].as_bool(),
+        mode_resp
+            .as_object()
+            .and_then(|o| o.get("ok"))
+            .and_then(|v| v.as_bool()),
         Some(true),
         "POST /api/mode shared must return ok=true: {mode_resp:?}"
     );
 
     // Main Menu -> RACING `(168, 412)` -> Select Race (Race Menu).
-    let race_min = watch_click("watch-click-racing", 168, 412, "left", 25, 40_000);
+    let race_min = watch_click("watch-click-racing", 168, 412, "left", 25, 40_000)?;
     let f_race_arr =
-        sync_ws_and_crosshair(bus, &ws, "race-menu-arrival", (168, 412), true, race_min);
+        sync_ws_and_crosshair(bus, &ws, "race-menu-arrival", (168, 412), true, race_min)?;
     assert_hand_aligned(
         "race-menu-arrival",
         &tpl,
@@ -555,7 +603,7 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
         0.80,
         &f_race_arr,
     );
-    let f_race_mid = move_and_sync("race-menu-probe", 320, 200, true);
+    let f_race_mid = move_and_sync("race-menu-probe", 320, 200, true)?;
     assert_hand_aligned(
         "race-menu-probe",
         &tpl,
@@ -566,9 +614,9 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
     );
 
     // Select Race -> CHAMPIONSHIP `(112, 220)` -> Championship Map.
-    let champ_min = watch_click("watch-click-championship", 112, 220, "left", 35, 40_000);
+    let champ_min = watch_click("watch-click-championship", 112, 220, "left", 35, 40_000)?;
     let f_champ_arr =
-        sync_ws_and_crosshair(bus, &ws, "champ-map-arrival", (112, 220), true, champ_min);
+        sync_ws_and_crosshair(bus, &ws, "champ-map-arrival", (112, 220), true, champ_min)?;
     assert_hand_aligned(
         "champ-map-arrival",
         &tpl,
@@ -581,27 +629,27 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
         ("champ-map-center", (320, 240)),
         ("champ-map-city1", (161, 404)),
     ] {
-        let f = move_and_sync(label, tx, ty, true);
+        let f = move_and_sync(label, tx, ty, true)?;
         assert_hand_aligned(label, &tpl, (tx, ty), full_min_vis, 0.80, &f);
     }
 
     // Back `(36, 36)` x2 -> Main Menu -> CONSTRUCTION `(390, 412)` -> Construction Mode.
-    let _ = watch_click("watch-click-champ-back", 36, 36, "left", 30, 40_000);
-    let _ = watch_click("watch-click-race-back", 36, 36, "left", 30, 40_000);
-    let _ = watch_click("watch-click-construction", 390, 412, "left", 45, 40_000);
+    let _ = watch_click("watch-click-champ-back", 36, 36, "left", 30, 40_000)?;
+    let _ = watch_click("watch-click-race-back", 36, 36, "left", 30, 40_000)?;
+    let _ = watch_click("watch-click-construction", 390, 412, "left", 45, 40_000)?;
 
     for (label, (tx, ty)) in [
         ("construction-probe-1", (260, 200)),
         ("construction-probe-2", (380, 300)),
     ] {
-        let f = move_and_sync(label, tx, ty, true);
+        let f = move_and_sync(label, tx, ty, true)?;
         assert_hand_aligned(label, &tpl, (tx, ty), full_min_vis, 0.80, &f);
     }
 
     // Pick straight track piece `(534, 92)`, move to canvas `(340, 220)`,
     // right-click rotate, left-click place.
-    let _ = watch_click("watch-click-straight-piece", 534, 92, "left", 8, 500);
-    let f_place_hover = move_and_sync("construction-place-hover", 340, 220, true);
+    let _ = watch_click("watch-click-straight-piece", 534, 92, "left", 8, 500)?;
+    let f_place_hover = move_and_sync("construction-place-hover", 340, 220, true)?;
     assert_hand_aligned(
         "construction-place-hover",
         &tpl,
@@ -610,16 +658,16 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
         0.80,
         &f_place_hover,
     );
-    let _ = watch_click("watch-right-click-rotate", 340, 220, "right", 6, 500);
-    let _ = watch_click("watch-left-click-place", 340, 220, "left", 10, 500);
+    let _ = watch_click("watch-right-click-rotate", 340, 220, "right", 6, 500)?;
+    let _ = watch_click("watch-left-click-place", 340, 220, "left", 10, 500)?;
 
     // Back `(36, 36)` on an unsaved Construction Mode edit opens `TRACK NOT
     // SAVED!` -> confirm green checkmark `(360, 335)` to discard and return to
     // Main Menu -> Exit `(36, 36)` -> Exit Confirmation Dialog.
-    let _ = watch_click("watch-click-construction-back", 36, 36, "left", 25, 40_000);
-    let _ = watch_click("watch-click-discard-track", 360, 335, "left", 50, 40_000);
-    let _ = watch_click("watch-click-exit-dialog", 36, 36, "left", 25, 40_000);
-    let f_exit_hover = move_and_sync("exit-dialog-confirm-hover", 360, 335, true);
+    let _ = watch_click("watch-click-construction-back", 36, 36, "left", 25, 40_000)?;
+    let _ = watch_click("watch-click-discard-track", 360, 335, "left", 50, 40_000)?;
+    let _ = watch_click("watch-click-exit-dialog", 36, 36, "left", 25, 40_000)?;
+    let f_exit_hover = move_and_sync("exit-dialog-confirm-hover", 360, 335, true)?;
     assert_hand_aligned(
         "exit-dialog-confirm-hover",
         &tpl,
@@ -637,4 +685,5 @@ fn real_disc_software_absolute_cursor_aligns_headlessly_and_over_ws_across_menus
         !ws.is_closed(),
         "draining SpectatorClient must stay open across full run"
     );
+    Ok(())
 }
