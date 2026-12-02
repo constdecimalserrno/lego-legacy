@@ -10,6 +10,7 @@ use crate::raster::{Blend, Combine, Compare, States, PLANES};
 pub(super) const BLEND_ALPHA: u8 = 0;
 pub(super) const BLEND_ADDITIVE_ALPHA: u8 = 1;
 pub(super) const BLEND_INV_SRC_COLOUR: u8 = 2;
+pub(super) const BLEND_OPAQUE: u8 = 3;
 
 /// Compile-time specialized texture sampler for zero-branch interior span loops.
 /// Non-keyed implementations require `tex.in_bounds == true` and no active colour key;
@@ -273,6 +274,55 @@ impl<const POT: bool, const KEYED: bool> TexSample for BilinearPaletted8<POT, KE
             }
         }
         (out, KEYED && keyed > 0.5)
+    }
+}
+
+pub(super) struct NearestXrgb8888<const POT: bool>;
+impl<const POT: bool> TexSample for NearestXrgb8888<POT> {
+    #[inline(always)]
+    fn sample(_plan: &DrawPlan<'_>, tex: &PreparedTexture<'_>, u: f32, v: f32) -> [f32; 4] {
+        let (x, y) = resolve_xy::<POT>(
+            tex,
+            (u * tex.width_f).floor() as i32,
+            (v * tex.height_f).floor() as i32,
+        );
+        let raw = tex.read_u32_in_bounds(x, y);
+        [
+            ((raw >> 16) & 0xff) as f32 * INV_255,
+            ((raw >> 8) & 0xff) as f32 * INV_255,
+            (raw & 0xff) as f32 * INV_255,
+            1.0,
+        ]
+    }
+}
+
+pub(super) struct BilinearXrgb8888<const POT: bool>;
+impl<const POT: bool> TexSample for BilinearXrgb8888<POT> {
+    #[inline(always)]
+    fn sample(_plan: &DrawPlan<'_>, tex: &PreparedTexture<'_>, u: f32, v: f32) -> [f32; 4] {
+        let (x, y) = (u * tex.width_f - 0.5, v * tex.height_f - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as i32, y0 as i32);
+        let (left, upper) = resolve_xy::<POT>(tex, x0, y0);
+        let (right, lower) = resolve_xy::<POT>(tex, x0.wrapping_add(1), y0.wrapping_add(1));
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
+        let mut out = [0.0f32; 3];
+        for (tx, ty, weight) in [
+            (left, upper, w00),
+            (right, upper, w10),
+            (left, lower, w01),
+            (right, lower, w11),
+        ] {
+            let v = tex.read_u32_in_bounds(tx, ty);
+            out[0] += weight * (((v >> 16) & 0xff) as f32 * INV_255);
+            out[1] += weight * (((v >> 8) & 0xff) as f32 * INV_255);
+            out[2] += weight * ((v & 0xff) as f32 * INV_255);
+        }
+        [out[0], out[1], out[2], 1.0]
     }
 }
 
@@ -608,6 +658,10 @@ fn resolve_textured_copy_opaque(
         (TexFormat::Paletted8, false, false) => go!(NearestPaletted8<false>),
         (TexFormat::Paletted8, true, true) => go!(BilinearPaletted8<true>),
         (TexFormat::Paletted8, true, false) => go!(BilinearPaletted8<false>),
+        (TexFormat::Xrgb8888, false, true) => go!(NearestXrgb8888<true>),
+        (TexFormat::Xrgb8888, false, false) => go!(NearestXrgb8888<false>),
+        (TexFormat::Xrgb8888, true, true) => go!(BilinearXrgb8888<true>),
+        (TexFormat::Xrgb8888, true, false) => go!(BilinearXrgb8888<false>),
         _ => unreachable!("select_kernel only emits specialized texture formats"),
     }
 }
@@ -764,6 +818,8 @@ fn resolve_textured_modulate_opaque(
             (TexFormat::Argb4444, true) => go_pot!(BilinearArgb4444<true>),
             (TexFormat::Paletted8, false) => go_pot!(NearestPaletted8<true>),
             (TexFormat::Paletted8, true) => go_pot!(BilinearPaletted8<true>),
+            (TexFormat::Xrgb8888, false) => go_pot!(NearestXrgb8888<true>),
+            (TexFormat::Xrgb8888, true) => go_pot!(BilinearXrgb8888<true>),
             _ => unreachable!("select_kernel only emits specialized texture formats"),
         }
     } else {
@@ -785,6 +841,8 @@ fn resolve_textured_modulate_opaque(
             (TexFormat::Argb4444, true) => go_gen!(BilinearArgb4444<false>),
             (TexFormat::Paletted8, false) => go_gen!(NearestPaletted8<false>),
             (TexFormat::Paletted8, true) => go_gen!(BilinearPaletted8<false>),
+            (TexFormat::Xrgb8888, false) => go_gen!(NearestXrgb8888<false>),
+            (TexFormat::Xrgb8888, true) => go_gen!(BilinearXrgb8888<false>),
             _ => unreachable!("select_kernel only emits specialized texture formats"),
         }
     }
@@ -893,25 +951,31 @@ pub(super) fn span_textured_modulate_blend<
                     b = (b + sb * near).min(1.0);
                 }
             }
-            let under = unpack_rgb565(px[0], px[1]);
-            let (out_r, out_g, out_b) = match BLEND {
-                BLEND_ALPHA => {
-                    let isa = 1.0 - sa;
-                    (
-                        r * sa + under[0] * isa,
-                        g * sa + under[1] * isa,
-                        b * sa + under[2] * isa,
-                    )
-                }
-                BLEND_ADDITIVE_ALPHA => (r * sa + under[0], g * sa + under[1], b * sa + under[2]),
-                BLEND_INV_SRC_COLOUR => (
-                    r * 0.0 + under[0] * (1.0 - r),
-                    g * 0.0 + under[1] * (1.0 - g),
-                    b * 0.0 + under[2] * (1.0 - b),
-                ),
-                _ => unreachable!(),
+            *px = if BLEND == BLEND_OPAQUE {
+                pack_rgb565_rgb(r, g, b)
+            } else {
+                let under = unpack_rgb565(px[0], px[1]);
+                let (out_r, out_g, out_b) = match BLEND {
+                    BLEND_ALPHA => {
+                        let isa = 1.0 - sa;
+                        (
+                            r * sa + under[0] * isa,
+                            g * sa + under[1] * isa,
+                            b * sa + under[2] * isa,
+                        )
+                    }
+                    BLEND_ADDITIVE_ALPHA => {
+                        (r * sa + under[0], g * sa + under[1], b * sa + under[2])
+                    }
+                    BLEND_INV_SRC_COLOUR => (
+                        r * 0.0 + under[0] * (1.0 - r),
+                        g * 0.0 + under[1] * (1.0 - g),
+                        b * 0.0 + under[2] * (1.0 - b),
+                    ),
+                    _ => unreachable!(),
+                };
+                pack_rgb565_rgb(out_r, out_g, out_b)
             };
-            *px = pack_rgb565_rgb(out_r, out_g, out_b);
             if Z_LE && depth_write {
                 *d = z;
             }
@@ -954,6 +1018,9 @@ fn resolve_blend_pot_sampler<S: TexSample>(
         }
         (BlendMode::InvSrcColour, true, false, false, false) => {
             span_textured_modulate_blend::<S, true, false, BLEND_INV_SRC_COLOUR, false, false>
+        }
+        (BlendMode::Opaque, true, true, false, false) => {
+            span_textured_modulate_blend::<S, true, true, BLEND_OPAQUE, false, false>
         }
         _ => unreachable!("select_kernel only emits supported blend combinations"),
     }
@@ -1557,6 +1624,8 @@ mod tests {
         }
         for (i, &f) in U8_TO_F32.iter().enumerate() {
             assert!((0.0..=1.0).contains(&f), "u8={i} f={f}");
+            let mul = (i as f32) * INV_255;
+            assert!((0.0..=1.0).contains(&mul), "u8={i} mul={mul}");
         }
     }
 }

@@ -28,7 +28,9 @@ use core::arch::x86_64::{
     _mm_unpacklo_epi16, _mm_unpacklo_ps,
 };
 
-use super::rust::{self, TexSample, BLEND_ADDITIVE_ALPHA, BLEND_ALPHA, BLEND_INV_SRC_COLOUR};
+use super::rust::{
+    self, TexSample, BLEND_ADDITIVE_ALPHA, BLEND_ALPHA, BLEND_INV_SRC_COLOUR, BLEND_OPAQUE,
+};
 use super::{
     alpha_gt_ref, pack_rgb565_rgb, resolve_xy, AxisWrap, BlendMode, DrawPlan, InteriorKernel,
     PreparedTexture, SpanFn, TexFormat, INV_15, INV_255, INV_31, INV_63,
@@ -484,6 +486,20 @@ unsafe fn gather_u16_4(tex: &PreparedTexture<'_>, xs: [usize; 4], ys: [usize; 4]
 }
 
 #[inline(always)]
+unsafe fn gather_u32_4(tex: &PreparedTexture<'_>, xs: [usize; 4], ys: [usize; 4]) -> __m128i {
+    debug_assert!(tex.in_bounds);
+    let base = tex.bytes.as_ptr();
+    let pitch = tex.pitch;
+    let raw = [
+        read_u32_le(base, ys[0] * pitch + xs[0] * 4),
+        read_u32_le(base, ys[1] * pitch + xs[1] * 4),
+        read_u32_le(base, ys[2] * pitch + xs[2] * 4),
+        read_u32_le(base, ys[3] * pitch + xs[3] * 4),
+    ];
+    _mm_loadu_si128(raw.as_ptr().cast())
+}
+
+#[inline(always)]
 unsafe fn load_bilinear16_pairs(
     base: *const u8,
     up_rows: [usize; 4],
@@ -912,6 +928,88 @@ impl<const POT: bool> TexSample4 for BilinearArgb4444<POT> {
             _mm_mul_ps(b, inv15),
             _mm_mul_ps(a, inv15),
         )
+    }
+}
+
+struct NearestXrgb8888<const POT: bool>;
+impl<const POT: bool> TexSample4 for NearestXrgb8888<POT> {
+    type Scalar = rust::NearestXrgb8888<POT>;
+    const UNIT_RANGE: bool = true;
+    #[inline(always)]
+    unsafe fn sample4(
+        _plan: &DrawPlan<'_>,
+        tex: &PreparedTexture<'_>,
+        u: __m128,
+        v: __m128,
+    ) -> (__m128, __m128, __m128, __m128) {
+        let xi = floor_to_i32(_mm_mul_ps(u, _mm_set1_ps(tex.width_f)));
+        let yi = floor_to_i32(_mm_mul_ps(v, _mm_set1_ps(tex.height_f)));
+        let (xs, ys) = resolve_xy4::<POT>(tex, xi, yi);
+        let raw = gather_u32_4(tex, xs, ys);
+        let (r, g, b) = unpack_xrgb8888_4(raw);
+        (r, g, b, _mm_set1_ps(1.0))
+    }
+}
+
+struct BilinearXrgb8888<const POT: bool>;
+impl<const POT: bool> TexSample4 for BilinearXrgb8888<POT> {
+    type Scalar = rust::BilinearXrgb8888<POT>;
+    const UNIT_RANGE: bool = false;
+    #[inline(always)]
+    unsafe fn sample4(
+        _plan: &DrawPlan<'_>,
+        tex: &PreparedTexture<'_>,
+        u: __m128,
+        v: __m128,
+    ) -> (__m128, __m128, __m128, __m128) {
+        let half = _mm_set1_ps(0.5);
+        let one = _mm_set1_ps(1.0);
+        let inv255 = _mm_set1_ps(INV_255);
+        let mff = _mm_set1_epi32(0xff);
+        let x = _mm_sub_ps(_mm_mul_ps(u, _mm_set1_ps(tex.width_f)), half);
+        let y = _mm_sub_ps(_mm_mul_ps(v, _mm_set1_ps(tex.height_f)), half);
+        let (x0, fx) = bilinear_floor_frac_f32(x);
+        let (y0, fy) = bilinear_floor_frac_f32(y);
+        let inv_fx = _mm_sub_ps(one, fx);
+        let inv_fy = _mm_sub_ps(one, fy);
+        let ws = [
+            _mm_mul_ps(inv_fx, inv_fy),
+            _mm_mul_ps(fx, inv_fy),
+            _mm_mul_ps(inv_fx, fy),
+            _mm_mul_ps(fx, fy),
+        ];
+        let (c00, c10, c01, c11) = bilinear_argb8888_load4::<POT>(tex, x0, y0);
+        let r = bilinear_argb8888_channel(
+            [
+                _mm_and_si128(_mm_srli_epi32::<16>(c00), mff),
+                _mm_and_si128(_mm_srli_epi32::<16>(c10), mff),
+                _mm_and_si128(_mm_srli_epi32::<16>(c01), mff),
+                _mm_and_si128(_mm_srli_epi32::<16>(c11), mff),
+            ],
+            ws,
+            inv255,
+        );
+        let g = bilinear_argb8888_channel(
+            [
+                _mm_and_si128(_mm_srli_epi32::<8>(c00), mff),
+                _mm_and_si128(_mm_srli_epi32::<8>(c10), mff),
+                _mm_and_si128(_mm_srli_epi32::<8>(c01), mff),
+                _mm_and_si128(_mm_srli_epi32::<8>(c11), mff),
+            ],
+            ws,
+            inv255,
+        );
+        let b = bilinear_argb8888_channel(
+            [
+                _mm_and_si128(c00, mff),
+                _mm_and_si128(c10, mff),
+                _mm_and_si128(c01, mff),
+                _mm_and_si128(c11, mff),
+            ],
+            ws,
+            inv255,
+        );
+        (r, g, b, one)
     }
 }
 
@@ -1705,6 +1803,10 @@ fn resolve_textured_copy_opaque(
         (TexFormat::Paletted8, false, false) => go!(NearestPaletted8<false>),
         (TexFormat::Paletted8, true, true) => go!(BilinearPaletted8<true>),
         (TexFormat::Paletted8, true, false) => go!(BilinearPaletted8<false>),
+        (TexFormat::Xrgb8888, false, true) => go!(NearestXrgb8888<true>),
+        (TexFormat::Xrgb8888, false, false) => go!(NearestXrgb8888<false>),
+        (TexFormat::Xrgb8888, true, true) => go!(BilinearXrgb8888<true>),
+        (TexFormat::Xrgb8888, true, false) => go!(BilinearXrgb8888<false>),
         _ => unreachable!("select_kernel only emits specialized texture formats"),
     }
 }
@@ -1971,6 +2073,8 @@ fn resolve_textured_modulate_opaque(
             (TexFormat::Argb4444, true) => go_pot!(BilinearArgb4444<true>),
             (TexFormat::Paletted8, false) => go_pot!(NearestPaletted8<true>),
             (TexFormat::Paletted8, true) => go_pot!(BilinearPaletted8<true>),
+            (TexFormat::Xrgb8888, false) => go_pot!(NearestXrgb8888<true>),
+            (TexFormat::Xrgb8888, true) => go_pot!(BilinearXrgb8888<true>),
             _ => unreachable!("select_kernel only emits specialized texture formats"),
         }
     } else {
@@ -1992,6 +2096,8 @@ fn resolve_textured_modulate_opaque(
             (TexFormat::Argb4444, true) => go_gen!(BilinearArgb4444<false>),
             (TexFormat::Paletted8, false) => go_gen!(NearestPaletted8<false>),
             (TexFormat::Paletted8, true) => go_gen!(BilinearPaletted8<false>),
+            (TexFormat::Xrgb8888, false) => go_gen!(NearestXrgb8888<false>),
+            (TexFormat::Xrgb8888, true) => go_gen!(BilinearXrgb8888<false>),
             _ => unreachable!("select_kernel only emits specialized texture formats"),
         }
     }
@@ -2237,39 +2343,57 @@ unsafe fn span_textured_modulate_blend_sse2<
             continue;
         }
 
-        let old_px = load_u16x4(p_ptr.add(i * 2));
-        let (ur, ug, ub) = unpack_rgb565_4(old_px);
-        let (out_r, out_g, out_b) = match BLEND {
-            BLEND_ALPHA => {
-                let isa = _mm_sub_ps(one, sa);
-                (
-                    _mm_add_ps(_mm_mul_ps(r, sa), _mm_mul_ps(ur, isa)),
-                    _mm_add_ps(_mm_mul_ps(g, sa), _mm_mul_ps(ug, isa)),
-                    _mm_add_ps(_mm_mul_ps(b, sa), _mm_mul_ps(ub, isa)),
-                )
-            }
-            BLEND_ADDITIVE_ALPHA => (
-                _mm_add_ps(_mm_mul_ps(r, sa), ur),
-                _mm_add_ps(_mm_mul_ps(g, sa), ug),
-                _mm_add_ps(_mm_mul_ps(b, sa), ub),
-            ),
-            BLEND_INV_SRC_COLOUR => (
-                _mm_add_ps(_mm_mul_ps(r, zero), _mm_mul_ps(ur, _mm_sub_ps(one, r))),
-                _mm_add_ps(_mm_mul_ps(g, zero), _mm_mul_ps(ug, _mm_sub_ps(one, g))),
-                _mm_add_ps(_mm_mul_ps(b, zero), _mm_mul_ps(ub, _mm_sub_ps(one, b))),
-            ),
-            _ => unreachable!(),
-        };
-        let new_px = pack_rgb565_4(out_r, out_g, out_b);
-        if Z_LE || ALPHA_GT || S::MAY_KEY {
-            let wm_i = _mm_castps_si128(write_mask);
-            let mask16 = _mm_packs_epi32(wm_i, wm_i);
-            store_u16x4(p_ptr.add(i * 2), select_si128(mask16, new_px, old_px));
-            if Z_LE && depth_write {
-                _mm_storeu_ps(d_ptr.add(i), select_ps(write_mask, zv, dv));
+        if BLEND == BLEND_OPAQUE {
+            let new_px = pack_rgb565_4(r, g, b);
+            if (Z_LE || ALPHA_GT || S::MAY_KEY) && _mm_movemask_ps(write_mask) != 0xf {
+                let old_px = load_u16x4(p_ptr.add(i * 2));
+                let wm_i = _mm_castps_si128(write_mask);
+                let mask16 = _mm_packs_epi32(wm_i, wm_i);
+                store_u16x4(p_ptr.add(i * 2), select_si128(mask16, new_px, old_px));
+                if Z_LE && depth_write {
+                    _mm_storeu_ps(d_ptr.add(i), select_ps(write_mask, zv, dv));
+                }
+            } else {
+                store_u16x4(p_ptr.add(i * 2), new_px);
+                if Z_LE && depth_write {
+                    _mm_storeu_ps(d_ptr.add(i), zv);
+                }
             }
         } else {
-            store_u16x4(p_ptr.add(i * 2), new_px);
+            let old_px = load_u16x4(p_ptr.add(i * 2));
+            let (ur, ug, ub) = unpack_rgb565_4(old_px);
+            let (out_r, out_g, out_b) = match BLEND {
+                BLEND_ALPHA => {
+                    let isa = _mm_sub_ps(one, sa);
+                    (
+                        _mm_add_ps(_mm_mul_ps(r, sa), _mm_mul_ps(ur, isa)),
+                        _mm_add_ps(_mm_mul_ps(g, sa), _mm_mul_ps(ug, isa)),
+                        _mm_add_ps(_mm_mul_ps(b, sa), _mm_mul_ps(ub, isa)),
+                    )
+                }
+                BLEND_ADDITIVE_ALPHA => (
+                    _mm_add_ps(_mm_mul_ps(r, sa), ur),
+                    _mm_add_ps(_mm_mul_ps(g, sa), ug),
+                    _mm_add_ps(_mm_mul_ps(b, sa), ub),
+                ),
+                BLEND_INV_SRC_COLOUR => (
+                    _mm_add_ps(_mm_mul_ps(r, zero), _mm_mul_ps(ur, _mm_sub_ps(one, r))),
+                    _mm_add_ps(_mm_mul_ps(g, zero), _mm_mul_ps(ug, _mm_sub_ps(one, g))),
+                    _mm_add_ps(_mm_mul_ps(b, zero), _mm_mul_ps(ub, _mm_sub_ps(one, b))),
+                ),
+                _ => unreachable!(),
+            };
+            let new_px = pack_rgb565_4(out_r, out_g, out_b);
+            if Z_LE || ALPHA_GT || S::MAY_KEY {
+                let wm_i = _mm_castps_si128(write_mask);
+                let mask16 = _mm_packs_epi32(wm_i, wm_i);
+                store_u16x4(p_ptr.add(i * 2), select_si128(mask16, new_px, old_px));
+                if Z_LE && depth_write {
+                    _mm_storeu_ps(d_ptr.add(i), select_ps(write_mask, zv, dv));
+                }
+            } else {
+                store_u16x4(p_ptr.add(i * 2), new_px);
+            }
         }
         i += 4;
     }
@@ -2330,6 +2454,9 @@ fn resolve_blend_pot_sampler<S: TexSample4>(
         }
         (BlendMode::InvSrcColour, true, false, false, false) => {
             span_textured_modulate_blend::<S, true, false, BLEND_INV_SRC_COLOUR, false, false>
+        }
+        (BlendMode::Opaque, true, true, false, false) => {
+            span_textured_modulate_blend::<S, true, true, BLEND_OPAQUE, false, false>
         }
         _ => unreachable!("select_kernel only emits supported blend combinations"),
     }
