@@ -66,9 +66,10 @@ pub struct Tree {
     /// Guest paths, upper-cased and with their separators normalised, to what
     /// stands behind them.
     files: BTreeMap<String, Source>,
-    /// Original filename casing for declared and written guest paths, keyed by
-    /// `Self::key(guest_path)`. Used by `FindFirstFileA` (`matching_entries`) so
-    /// titles comparing extensions case-sensitively see real Windows filenames.
+    /// Original filename casing for immutable declared/installed guest paths,
+    /// keyed by `Self::key(guest_path)`. Used by `FindFirstFileA`
+    /// (`matching_entries`) so titles comparing extensions case-sensitively see
+    /// real Windows filenames.
     display_names: BTreeMap<String, String>,
     iso: Option<Iso>,
     /// An archive member that would not come out, until the machine stops at
@@ -160,33 +161,38 @@ impl Tree {
         self.iso.as_ref().map(Iso::path)
     }
 
+    /// Known uncompressed size of a declared/installed `Source` without reading
+    /// or unpacking its bytes.
+    fn source_size(&self, source: &Source) -> u32 {
+        match source {
+            Source::Declared(bytes) => u32::try_from(bytes.len()).unwrap_or(0),
+            Source::Packed(index) => self
+                .cabinet
+                .as_ref()
+                .and_then(|(c, _)| c.entries().get(*index))
+                .map_or(0, |e| e.expanded),
+            Source::Imploded(index) => self
+                .archive
+                .as_ref()
+                .and_then(|(a, _)| a.members().get(*index))
+                .map_or(0, |m| m.expanded),
+            Source::Disc(_) => 0,
+        }
+    }
+
     /// Read-only listing of declared installed files: `(guest_path, source_kind, known_size)`.
     #[must_use]
     pub fn declared_files(&self) -> Vec<(String, &'static str, u32)> {
         self.files
             .iter()
             .map(|(path, source)| {
-                let (kind, size) = match source {
-                    Source::Declared(bytes) => {
-                        ("declared", u32::try_from(bytes.len()).unwrap_or(0))
-                    }
-                    Source::Packed(index) => (
-                        "packed",
-                        self.cabinet
-                            .as_ref()
-                            .and_then(|(c, _)| c.entries().get(*index))
-                            .map_or(0, |e| e.expanded),
-                    ),
-                    Source::Imploded(index) => (
-                        "imploded",
-                        self.archive
-                            .as_ref()
-                            .and_then(|(a, _)| a.members().get(*index))
-                            .map_or(0, |m| m.expanded),
-                    ),
-                    Source::Disc(_) => ("disc", 0),
+                let kind = match source {
+                    Source::Declared(_) => "declared",
+                    Source::Packed(_) => "packed",
+                    Source::Imploded(_) => "imploded",
+                    Source::Disc(_) => "disc",
                 };
-                (path.clone(), kind, size)
+                (path.clone(), kind, self.source_size(source))
             })
             .collect()
     }
@@ -274,7 +280,6 @@ impl Tree {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&path, bytes)?;
-        self.record_display_name(guest_path);
         Ok(path)
     }
 
@@ -693,21 +698,7 @@ impl Tree {
             if name.contains('\\') || !matches(name, &Self::key(pattern)) {
                 continue;
             }
-            let size = match source {
-                Source::Declared(bytes) => u32::try_from(bytes.len()).unwrap_or(0),
-                Source::Packed(index) => self
-                    .cabinet
-                    .as_ref()
-                    .and_then(|(c, _)| c.entries().get(*index))
-                    .map_or(0, |e| e.expanded),
-                Source::Imploded(index) => self
-                    .archive
-                    .as_ref()
-                    .and_then(|(a, _)| a.members().get(*index))
-                    .map_or(0, |m| m.expanded),
-                Source::Disc(_) => 0,
-            };
-            out.push((name.to_owned(), size));
+            out.push((name.to_owned(), self.source_size(source)));
         }
         out
     }
@@ -733,20 +724,7 @@ impl Tree {
             if name_key.contains('\\') || !matches(name_key, &pat_key) {
                 continue;
             }
-            let size = match source {
-                Source::Declared(bytes) => u32::try_from(bytes.len()).unwrap_or(0),
-                Source::Packed(index) => self
-                    .cabinet
-                    .as_ref()
-                    .and_then(|(c, _)| c.entries().get(*index))
-                    .map_or(0, |e| e.expanded),
-                Source::Imploded(index) => self
-                    .archive
-                    .as_ref()
-                    .and_then(|(a, _)| a.members().get(*index))
-                    .map_or(0, |m| m.expanded),
-                Source::Disc(_) => 0,
-            };
+            let size = self.source_size(source);
             let display = self
                 .display_names
                 .get(path)
@@ -776,7 +754,9 @@ impl Tree {
                         .get(&full_key)
                         .cloned()
                         .unwrap_or_else(|| raw_name.to_ascii_lowercase());
-                    let size = u32::try_from(meta.len()).unwrap_or(u32::MAX);
+                    let max_file_size = u32::MAX - 1;
+                    let size = u32::try_from(meta.len().min(u64::from(max_file_size)))
+                        .unwrap_or(max_file_size);
                     by_key.insert(name_key, (display, size));
                 }
             }
@@ -824,7 +804,7 @@ mod tests {
             vec![
                 ("camp01.trk".to_owned(), 2),
                 ("City1.trk".to_owned(), 3),
-                ("Custom1.trk".to_owned(), 16),
+                ("custom1.trk".to_owned(), 16),
             ]
         );
 

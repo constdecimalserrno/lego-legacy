@@ -85,13 +85,6 @@ pub fn decode_registry_overrides(bytes: &[u8]) -> Result<RegistryOverrides, Stri
         return Err("invalid registry persistence magic".to_owned());
     }
     let mut at = REGISTRY_MAGIC.len();
-    let read_u32 = |at: &mut usize, what: &str| -> Result<u32, String> {
-        let slice = bytes
-            .get(*at..*at + 4)
-            .ok_or_else(|| format!("truncated registry {what}"))?;
-        *at += 4;
-        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    };
     let read_bytes = |at: &mut usize, len: usize, what: &str| -> Result<&[u8], String> {
         let end = at
             .checked_add(len)
@@ -101,6 +94,10 @@ pub fn decode_registry_overrides(bytes: &[u8]) -> Result<RegistryOverrides, Stri
             .ok_or_else(|| format!("truncated registry {what}"))?;
         *at = end;
         Ok(slice)
+    };
+    let read_u32 = |at: &mut usize, what: &str| -> Result<u32, String> {
+        let slice = read_bytes(at, 4, what)?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
     };
     let read_string = |at: &mut usize, what: &str| -> Result<String, String> {
         let len = read_u32(at, what)? as usize;
@@ -155,7 +152,17 @@ pub fn save_registry_overrides(
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(profile_dir)?;
     let encoded = encode_registry_overrides(overrides);
-    std::fs::write(profile_dir.join(REGISTRY_FILE), encoded)
+    let target = profile_dir.join(REGISTRY_FILE);
+    let tmp = profile_dir.join("registry.llreg.tmp");
+    if let Err(err) = std::fs::write(&tmp, &encoded) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Load persisted guest registry overrides from `<profile_dir>/registry.llreg`
@@ -445,9 +452,72 @@ mod tests {
     }
 
     #[test]
+    fn declare_registry_does_not_clobber_loaded_override() {
+        with_test_ctx(crate::guest::heap::HEAP_BASE as usize + 0x10_0000, |ctx| {
+            let mut overrides = super::RegistryOverrides::new();
+            overrides
+                .entry(r"HKLM\SOFTWARE\EXAMPLE\GAME".to_owned())
+                .or_default()
+                .insert("PROGRESS".to_owned(), Some((REG_SZ, b"5\0".to_vec())));
+            assert_eq!(ctx.state.apply_registry_overrides(overrides), 1);
+
+            ctx.state.declare_registry(
+                r"HKLM\Software\Example\Game",
+                "Progress",
+                REG_SZ,
+                b"0\0".to_vec(),
+            );
+            assert_eq!(
+                ctx.state
+                    .registry_value(r"HKLM\Software\Example\Game", "Progress"),
+                Some((REG_SZ, b"5\0".to_vec()))
+            );
+        });
+    }
+
+    #[test]
     fn decode_registry_overrides_rejects_bad_magic_and_truncation() {
         assert!(decode_registry_overrides(b"NOPE").is_err());
         assert!(decode_registry_overrides(b"LLREG\0\x01\0\x01").is_err());
         assert!(decode_registry_overrides(b"LLREG\0\x01\0\x00\x00\x00\x00extra").is_err());
+
+        // u32::MAX key-string length must fail cleanly without huge allocation.
+        let mut huge_key_len = Vec::from(b"LLREG\0\x01\0".as_slice());
+        huge_key_len.extend_from_slice(&1u32.to_le_bytes());
+        huge_key_len.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_registry_overrides(&huge_key_len).is_err());
+
+        // u32::MAX value-bytes length must fail cleanly without huge allocation.
+        let mut huge_val_len = Vec::from(b"LLREG\0\x01\0".as_slice());
+        huge_val_len.extend_from_slice(&1u32.to_le_bytes());
+        huge_val_len.extend_from_slice(&1u32.to_le_bytes());
+        huge_val_len.push(b'K');
+        huge_val_len.extend_from_slice(&1u32.to_le_bytes());
+        huge_val_len.extend_from_slice(&1u32.to_le_bytes());
+        huge_val_len.push(b'V');
+        huge_val_len.push(1);
+        huge_val_len.extend_from_slice(&REG_SZ.to_le_bytes());
+        huge_val_len.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_registry_overrides(&huge_val_len).is_err());
+
+        // Unknown value tag (2).
+        let mut bad_tag = Vec::from(b"LLREG\0\x01\0".as_slice());
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.push(b'K');
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.push(b'V');
+        bad_tag.push(2);
+        let err = decode_registry_overrides(&bad_tag).unwrap_err();
+        assert!(err.contains("unknown registry value tag 2"), "{err}");
+
+        // Invalid UTF-8 in key path.
+        let mut bad_utf8 = Vec::from(b"LLREG\0\x01\0".as_slice());
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        let err = decode_registry_overrides(&bad_utf8).unwrap_err();
+        assert!(err.contains("invalid UTF-8"), "{err}");
     }
 }
