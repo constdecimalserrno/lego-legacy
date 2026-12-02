@@ -56,11 +56,14 @@ fn open_in_browser(url: &str) {
     };
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
-        let _ = cmd
+        if let Err(err) = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            eprintln!("lego-tv: warning: failed to open browser for {url}: {err}");
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {

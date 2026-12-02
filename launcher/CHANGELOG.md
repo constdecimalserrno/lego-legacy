@@ -3,6 +3,10 @@
 One heading per version, newest first. What each part of the launcher's version means is in
 [ADR-0007](../docs/adr/0007-every-crate-carries-its-own-version.md).
 
+## 1.3.0 — 2026-12-01
+
+Adds the `lego-legacy tv [flags...]` subcommand (#462), spawning the sibling `lego-tv` binary beside `lego-legacy` (or on `PATH`) and forwarding all trailing flags unchanged (such as `--open`, `--bind`, `--channel`, `--title`, or `--help`).
+
 ## 1.2.0 — 2026-10-21
 
 Lists LEGO Stunt Rally as the ninth title via `lego_legacy_catalog::TITLES`, resolving `stunt-rally`, `rally`, `stunt`, and `lego-stunt-rally` to `lego-stunt-rally` when its `stunt-rally` rip is present (#446).

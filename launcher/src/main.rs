@@ -42,6 +42,9 @@ enum TitleError {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
+    Tv {
+        flags: Vec<String>,
+    },
     Launch {
         key: &'static str,
         flags: Vec<String>,
@@ -72,6 +75,7 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
+        Action::Tv { flags } => start("lego-tv", &flags),
         Action::Launch { key, flags } => start(key, &flags),
         Action::Error(err) => {
             match err {
@@ -97,9 +101,15 @@ fn main() -> ExitCode {
 fn print_help() {
     println!("usage: lego-legacy [<title>] [flags...]");
     println!("       lego-legacy [flags...] [<title>] [flags...]");
+    println!("       lego-legacy tv [flags...]");
     println!();
     println!("with no title, opens the interactive title picker and forwards any flags");
     println!("to the chosen title's own binary, unchanged.");
+    println!();
+    println!("subcommands:");
+    println!(
+        "  tv [flags...]                    start LEGO TV (`lego-tv`) with all flags forwarded"
+    );
     println!();
     println!("titles (full key or unique short name, e.g. `racers`, `chess`, `hotwheels`):");
     for title in TITLES {
@@ -131,6 +141,14 @@ fn flag_takes_value(flag: &str) -> bool {
 /// Once a positional title is resolved, every remaining argument after it is
 /// forwarded verbatim to the title's binary (including `--help`).
 fn parse_args(args: &[String]) -> Action {
+    if let Some(first) = args.first() {
+        if first.eq_ignore_ascii_case("tv") {
+            return Action::Tv {
+                flags: args.get(1..).unwrap_or_default().to_vec(),
+            };
+        }
+    }
+
     let mut flags = Vec::new();
     let mut saw_help = false;
     let mut i = 0;
@@ -789,6 +807,44 @@ mod tests {
         assert_eq!(
             parse_args(&s(&["--audio", "nope"])),
             Action::Error(TitleError::Unknown("nope".to_owned()))
+        );
+    }
+
+    #[test]
+    fn routes_tv_subcommand_and_forwards_all_trailing_args_unchanged() {
+        assert_eq!(parse_args(&s(&["tv"])), Action::Tv { flags: vec![] });
+        assert_eq!(
+            parse_args(&s(&["tv", "--help"])),
+            Action::Tv {
+                flags: s(&["--help"]),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "TV",
+                "--open",
+                "--bind",
+                "127.0.0.1:7777",
+                "--channel",
+                "shuffle",
+                "--title",
+                "racers",
+            ])),
+            Action::Tv {
+                flags: s(&[
+                    "--open",
+                    "--bind",
+                    "127.0.0.1:7777",
+                    "--channel",
+                    "shuffle",
+                    "--title",
+                    "racers",
+                ]),
+            }
+        );
+        assert_eq!(
+            resolve_title("tv").map(|e| e.key),
+            Err(TitleError::Unknown("tv".to_owned()))
         );
     }
 

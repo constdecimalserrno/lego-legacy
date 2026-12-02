@@ -65,8 +65,10 @@ lego-legacy is a preservation effort, and eight rules outrank everything else in
   almost always has: on Debian and Ubuntu the packages `libx11-6` and `libasound2`
   (`libasound2t64` from Debian 13 and Ubuntu 24.04), on Fedora `libX11` and `alsa-lib`. On a
   desktop, ALSA's default output is PipeWire's or PulseAudio's ALSA plugin (`pipewire-alsa`).
-- Rust. `rust-toolchain.toml` pins 1.98.0 and rustup picks it up on its own. There are no
-  dependencies: the workspace uses zero external crates, by design ([ADR-0001](docs/adr/0001-zero-crates-and-one-host-seam.md)).
+- Rust. `rust-toolchain.toml` pins 1.98.0 (with `wasm32-unknown-unknown` for `lego-tv`) and rustup
+  picks it up on its own; if building without rustup auto-install, run
+  `rustup target add wasm32-unknown-unknown`. There are no dependencies: the workspace uses zero
+  external crates, by design ([ADR-0001](docs/adr/0001-zero-crates-and-one-host-seam.md)).
 - Your own discs. No game data is in this repository and none ever will be.
 
 ## Supplying your discs
@@ -138,6 +140,20 @@ it has not yet been run on Linux. In Hot Wheels, Space gets past the splash scre
 quits, once the mouse is free. In LEGO Island, closing the window saves the game as it leaves, as
 the quit door does. If the host cannot keep up, the game runs in slow motion with its sound
 stretched to match, rather than skipping.
+
+## LEGO TV
+
+`lego-tv` (also started via `lego-legacy tv [flags...]`) runs a persistent single-port broadcast server (`http://127.0.0.1:7777/tv`) cycling playable titles and routes in the background on a second screen, powered by a zero-crate Rust-to-WASM browser client (`tools/tv-wasm`, served at `/tv.wasm`):
+
+```sh
+lego-legacy tv --open                        # start LEGO TV and open http://127.0.0.1:7777/tv
+lego-tv --channel shuffle --open             # shuffle discovered routes longest-first
+lego-tv --title racers --bind 127.0.0.1:7777 # focus on one title
+```
+
+- **Three live modes:** **Script** (unattended longest-first route cycling with seamless zero-reload channel switches), **Agent Playing** (any `lego-ctrl` / `lego-mcp` agent automatically claims live control, aborts the active route, and surfaces live goal/thought/commentary/Coach Hint telemetry), and **Human Control** (1-click **Take Over** from `/tv`, press `Esc` to release back to Agent or Script without ever quitting an `escape_quits` title).
+- **Custom routes:** Drop `.route` files into `~/.local/share/lego-legacy/routes/<title>/` (or pass `--routes-dir <dir>`) and click **Refresh Routes** in the Channel Guide (or let the playlist wrap) to pick them up live without restarting.
+- **Zero-crate Rust-to-WASM media engine:** `/tv` decodes WS v2 XOR-RLE video deltas straight into a linear-memory `ImageData` framebuffer at up to 60 fps and converts `/api/audio` stereo PCM (`i16 -> f32`) with click-free fade-ins on channel switches. Building `lego-tv` compiles `tools/tv-wasm` for `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`, declared in `rust-toolchain.toml`).
 
 ## Tests
 

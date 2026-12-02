@@ -896,6 +896,80 @@ fn free_play_agent_and_human_tune_launch_without_route_and_reject_non_ws_streams
     let (events_code, _) = http.http_request("GET", "/api/events", None)?;
     assert_eq!(events_code, 501);
 
+    // 4. GET /tv, GET /tv.wasm, and HEAD /tv.wasm serve the embedded Rust-to-WASM client.
+    let (tv_code, tv_body) = http.http_request("GET", "/tv", None)?;
+    assert_eq!(tv_code, 200);
+    let tv_html = String::from_utf8(tv_body).map_err(|e| format!("/tv utf8: {e}"))?;
+    assert!(tv_html.contains("/tv.wasm"), "/tv HTML must load /tv.wasm");
+    assert!(
+        tv_html.contains("/api/stream?fps=60"),
+        "/tv HTML must connect to /api/stream"
+    );
+
+    let (wasm_status, wasm_headers, wasm_body) = raw_http_call(server.addr(), "GET", "/tv.wasm")?;
+    assert_eq!(wasm_status, 200);
+    assert!(
+        wasm_headers
+            .to_ascii_lowercase()
+            .contains("content-type: application/wasm"),
+        "expected application/wasm header, got:\n{wasm_headers}"
+    );
+    assert!(
+        wasm_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-cache"),
+        "expected Cache-Control: no-cache, got:\n{wasm_headers}"
+    );
+    assert_eq!(
+        wasm_body.get(..8),
+        Some([0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00].as_slice()),
+        "GET /tv.wasm must return valid WebAssembly v1 magic bytes"
+    );
+
+    let (head_status, head_headers, head_body) = raw_http_call(server.addr(), "HEAD", "/tv.wasm")?;
+    assert_eq!(head_status, 200);
+    assert!(head_body.is_empty(), "HEAD /tv.wasm must have empty body");
+    assert!(
+        head_headers
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {}", wasm_body.len())),
+        "HEAD /tv.wasm Content-Length mismatch:\n{head_headers}"
+    );
+
     server.stop();
     Ok(())
+}
+
+fn raw_http_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("connect {addr}{path}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| format!("write {method} {path}: {e}"))?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {method} {path}: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("missing header separator on {method} {path}"))?;
+    let hdr_bytes = raw.get(..sep).ok_or("header slice out of range")?;
+    let body = raw.get(sep + 4..).unwrap_or_default().to_vec();
+    let hdr_str = String::from_utf8_lossy(hdr_bytes).into_owned();
+    let status = hdr_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("invalid HTTP status line: {hdr_str}"))?;
+    Ok((status, hdr_str, body))
 }
