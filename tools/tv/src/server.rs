@@ -31,52 +31,12 @@ const SSE_ROUTINE_INTERVAL: Duration = Duration::from_millis(200);
 /// Keepalive heartbeat interval for SSE clients.
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Minimal status/placeholder HTML page served at `GET /` and `GET /tv`
-/// (will be replaced by the Rust-to-WASM `/tv` client in #462).
-pub const TV_PLACEHOLDER_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>LEGO TV</title>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #111318; color: #eceff4; margin: 2rem; }
-    h1 { color: #f6c431; margin-bottom: 0.25rem; }
-    code { background: #1e222b; padding: 0.15rem 0.4rem; border-radius: 4px; }
-    a { color: #6ab0f3; }
-    pre { background: #1a1e26; padding: 1rem; border-radius: 6px; overflow: auto; }
-  </style>
-</head>
-<body>
-  <h1>LEGO TV</h1>
-  <p>Persistent TV daemon active. Endpoints:</p>
-  <ul>
-    <li><a href="/api/tv/status"><code>GET /api/tv/status</code></a></li>
-    <li><a href="/api/tv/playlist"><code>GET /api/tv/playlist</code></a></li>
-    <li><a href="/api/tv/events"><code>GET /api/tv/events</code></a> (SSE)</li>
-    <li><code>WS /api/stream</code> (persistent video relay)</li>
-    <li><code>WS /api/audio</code> (persistent stereo PCM relay)</li>
-  </ul>
-  <pre id="status">Loading /api/tv/status...</pre>
-  <script>
-    const el = document.getElementById('status');
-    async function poll() {
-      try {
-        const res = await fetch('/api/tv/status');
-        el.textContent = JSON.stringify(await res.json(), null, 2);
-      } catch (e) {
-        el.textContent = String(e);
-      }
-    }
-    poll();
-    const es = new EventSource('/api/tv/events');
-    es.addEventListener('tv', (ev) => {
-      try { el.textContent = JSON.stringify(JSON.parse(ev.data), null, 2); } catch (_) {}
-    });
-  </script>
-</body>
-</html>
-"#;
+/// Embedded zero-dependency HTML/CSS/JS shell served at `GET /` and `GET /tv` (#462).
+pub const TV_HTML: &str = include_str!("tv.html");
+
+/// Embedded zero-crate Rust-to-WASM media & coordinate engine served at
+/// `GET /tv.wasm` (#462), compiled from `tools/tv-wasm` by `build.rs`.
+pub const TV_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tv.wasm"));
 
 /// Parsed HTTP/1.1 request retaining the exact raw request target for proxying.
 #[derive(Clone, Debug)]
@@ -385,6 +345,28 @@ fn percent_decode_path(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn serve_static_asset<W: Write + ?Sized>(
+    stream: &mut W,
+    content_type: &str,
+    cache_control: &str,
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: {cache_control}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    if !head_only && !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
 fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) {
     let req = match read_http_request(&mut stream) {
         Ok(Some(r)) => r,
@@ -402,25 +384,29 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) {
         return;
     }
 
-    // Minimal placeholder HTML status page at `/` and `/tv`.
+    // Embedded Rust-to-WASM `/tv` web client at `/` and `/tv`.
     if matches!(req.method.as_str(), "GET" | "HEAD")
         && matches!(req.path.as_str(), "/" | "/tv" | "/tv/")
     {
-        if req.method == "HEAD" {
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                TV_PLACEHOLDER_HTML.len()
-            );
-            let _ = stream.flush();
-        } else {
-            let _ = HttpResponse::raw(
-                200,
-                "text/html; charset=utf-8",
-                TV_PLACEHOLDER_HTML.as_bytes().to_vec(),
-            )
-            .write_to(&mut stream);
-        }
+        let _ = serve_static_asset(
+            &mut stream,
+            "text/html; charset=utf-8",
+            "no-store",
+            TV_HTML.as_bytes(),
+            req.method == "HEAD",
+        );
+        return;
+    }
+
+    // Embedded zero-crate Rust-to-WASM engine at `/tv.wasm`.
+    if matches!(req.method.as_str(), "GET" | "HEAD") && req.path == "/tv.wasm" {
+        let _ = serve_static_asset(
+            &mut stream,
+            "application/wasm",
+            "no-cache",
+            TV_WASM,
+            req.method == "HEAD",
+        );
         return;
     }
 
@@ -853,6 +839,161 @@ mod tests {
         assert_eq!(req.path, "/api/stream");
         assert_eq!(req.raw_target, "/api/stream?fps=30");
         assert!(req.is_websocket_upgrade());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_wasm_and_html_assets_are_valid_and_served_with_expected_headers(
+    ) -> Result<(), String> {
+        const WASM_MAGIC: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        assert!(
+            TV_WASM.len() > WASM_MAGIC.len(),
+            "embedded tv.wasm must be non-empty"
+        );
+        assert_eq!(
+            TV_WASM.get(..WASM_MAGIC.len()),
+            Some(WASM_MAGIC.as_slice()),
+            "embedded tv.wasm must start with WebAssembly v1 magic header"
+        );
+
+        for needle in [
+            "/tv.wasm",
+            "/api/stream?fps=60",
+            "/api/audio",
+            "/api/tv/events",
+            "/api/tv/takeover",
+            "/api/tv/release",
+            "/api/tv/refresh-playlist",
+        ] {
+            assert!(
+                TV_HTML.contains(needle),
+                "tv.html missing expected reference `{needle}`"
+            );
+        }
+
+        let mut head_buf = Vec::new();
+        serve_static_asset(&mut head_buf, "application/wasm", "no-cache", TV_WASM, true)
+            .map_err(|e| e.to_string())?;
+        let head_str = String::from_utf8(head_buf).map_err(|e| e.to_string())?;
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_str.contains("Content-Type: application/wasm\r\n"));
+        assert!(head_str.contains("Cache-Control: no-cache\r\n"));
+        assert!(head_str.contains(&format!("Content-Length: {}\r\n", TV_WASM.len())));
+        assert!(head_str.ends_with("\r\n\r\n"));
+
+        let mut get_buf = Vec::new();
+        serve_static_asset(&mut get_buf, "application/wasm", "no-cache", TV_WASM, false)
+            .map_err(|e| e.to_string())?;
+        assert!(get_buf.ends_with(TV_WASM));
+        Ok(())
+    }
+
+    #[test]
+    fn wasm_decoders_match_core_ws_video_delta_and_audio_encoders_bit_for_bit() -> Result<(), String>
+    {
+        use lego_legacy_core::control::ws::{
+            encode_audio_frame, encode_binary_frame_with_pointer_state, encode_xor_rle,
+            FRAME_FLAG_PNG_KEYFRAME, FRAME_FLAG_XOR_RLE_DELTA,
+        };
+        use lego_tv_wasm::audio::AudioDecoder;
+        use lego_tv_wasm::video::{ProcessOutcome, VideoDecoder};
+
+        let (w, h) = (32u32, 24u32);
+        let pixels = (w * h) as usize;
+        let mut bgra1 = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            bgra1.extend_from_slice(&[
+                (i as u8).wrapping_mul(11),
+                (i as u8).wrapping_mul(17),
+                (i as u8).wrapping_mul(23),
+                0xff,
+            ]);
+        }
+        let mut bgra2 = bgra1.clone();
+        for px in (0..pixels).step_by(5) {
+            let base = px * 4;
+            if let Some(chunk) = bgra2.get_mut(base..base + 4) {
+                for b in chunk {
+                    *b = b.wrapping_add(37);
+                }
+            }
+        }
+        let bgra_to_rgba = |bgra: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(bgra.len());
+            let (chunks, _) = bgra.as_chunks::<4>();
+            for &[b, g, r, _] in chunks {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        };
+
+        let mut vdec = VideoDecoder::new();
+        let kf_wire = encode_binary_frame_with_pointer_state(
+            FRAME_FLAG_PNG_KEYFRAME,
+            10,
+            w,
+            h,
+            (12, 18),
+            true,
+            false,
+            b"png-bytes",
+        );
+        let kf_res = vdec
+            .process_slice(&kf_wire, 1000.0)
+            .map_err(|e| format!("kf parse: {e:?}"))?;
+        assert_eq!(
+            kf_res,
+            ProcessOutcome::Keyframe {
+                width: w,
+                height: h
+            }
+        );
+        vdec.commit_keyframe_rgba(w, h, &bgra_to_rgba(&bgra1))
+            .map_err(|e| format!("kf commit: {e:?}"))?;
+
+        let delta_payload = encode_xor_rle(&bgra1, &bgra2)?;
+        let delta_wire = encode_binary_frame_with_pointer_state(
+            FRAME_FLAG_XOR_RLE_DELTA,
+            11,
+            w,
+            h,
+            (15, 20),
+            true,
+            true,
+            &delta_payload,
+        );
+        let delta_res = vdec
+            .process_slice(&delta_wire, 1016.0)
+            .map_err(|e| format!("delta apply: {e:?}"))?;
+        assert_eq!(delta_res, ProcessOutcome::DeltaApplied);
+        assert_eq!(vdec.framebuffer(), bgra_to_rgba(&bgra2).as_slice());
+        assert_eq!(
+            (vdec.last_flip(), vdec.pointer_x(), vdec.pointer_y()),
+            (11, 15, 20)
+        );
+        assert!(vdec.pointer_shown());
+        assert!(vdec.cursor_blank());
+        assert!(!vdec.cursor_visible());
+
+        // Audio parity against core::control::ws::encode_audio_frame
+        let samples: Vec<i16> = vec![16_384, -16_384, 8_192, -8_192];
+        let a_wire1 = encode_audio_frame(1, lego_legacy_core::sound::RATE, &samples);
+        let a_wire2 = encode_audio_frame(2, lego_legacy_core::sound::RATE, &samples);
+        let mut adec = AudioDecoder::new();
+        let r1 = adec
+            .decode_slice(&a_wire1)
+            .map_err(|e| format!("audio1: {e:?}"))?;
+        assert_eq!((r1.seq, r1.sample_rate_hz, r1.frames), (1, 22_050, 2));
+        assert!(r1.discontinuity);
+        let r2 = adec
+            .decode_slice(&a_wire2)
+            .map_err(|e| format!("audio2: {e:?}"))?;
+        assert_eq!((r2.seq, r2.frames), (2, 2));
+        assert!(!r2.discontinuity);
+        let l0 = adec.left().first().copied().unwrap_or(0.0);
+        let r0 = adec.right().first().copied().unwrap_or(0.0);
+        assert!((l0 - 0.5).abs() < 1e-6);
+        assert!((r0 - (-0.5)).abs() < 1e-6);
         Ok(())
     }
 }

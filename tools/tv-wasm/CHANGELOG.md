@@ -1,0 +1,12 @@
+# Changelog: lego-tv-wasm
+
+One heading per version, newest first. What each part of a crate's version means is in
+[ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
+
+## 0.1.0 — 2026-12-01
+
+Initial zero-crate Rust-to-WASM browser media engine for LEGO TV (`tools/tv-wasm`, #462):
+
+- Zero-GC WS v2 binary video frame parser and single-pass BGRA PackBits-RLE XOR delta decoder applying directly onto a persistent linear-memory `RGBA8888` framebuffer (with O(1) zero-run skipping, pre-application stream validation, clean resolution/channel-switch reset, frame-locked pointer metadata, and rolling FPS/bandwidth telemetry).
+- Zero-GC `/api/audio` binary PCM parser and `i16 LE` stereo de-interleaver into planar `f32` Left/Right linear-memory buffers with sequence-discontinuity detection and click-free fade-in ramping.
+- Aspect-preserving letterboxed stage coordinate mapper (`<= 1 px`) and `CursorModel`-parity reticle/OS-cursor visibility helpers.

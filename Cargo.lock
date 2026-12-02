@@ -63,7 +63,7 @@ version = "2.0.0"
 
 [[package]]
 name = "lego-legacy-launcher"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "lego-legacy-catalog",
  "lego-legacy-core",
@@ -103,7 +103,12 @@ version = "0.1.0"
 dependencies = [
  "lego-legacy-catalog",
  "lego-legacy-core",
+ "lego-tv-wasm",
 ]
+
+[[package]]
+name = "lego-tv-wasm"
+version = "0.1.0"
 
 [[package]]
 name = "legoland"
