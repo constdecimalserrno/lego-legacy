@@ -13,3 +13,6 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+
+[dev-dependencies]
+lego-legacy-core = { path = "../../core", version = "=2.0.0" }

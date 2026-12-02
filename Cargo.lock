@@ -109,6 +109,9 @@ dependencies = [
 [[package]]
 name = "lego-tv-wasm"
 version = "0.1.0"
+dependencies = [
+ "lego-legacy-core",
+]
 
 [[package]]
 name = "legoland"

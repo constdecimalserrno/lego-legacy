@@ -502,6 +502,8 @@ impl VideoDecoder {
             self.cursor_visible = hdr.cursor_visible;
         } else {
             self.pointer_flags = 0;
+            self.pointer_shown = false;
+            self.cursor_blank = false;
             self.cursor_visible = true;
         }
         self.payload_offset = hdr.payload_offset;
@@ -1035,6 +1037,47 @@ mod tests {
         assert_eq!(
             dec.process_slice(&delta, 50.0)?,
             ProcessOutcome::DeltaApplied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v1_frame_after_v2_clears_stale_pointer_shown_and_blank_flags() -> Result<(), VideoError> {
+        let mut dec = VideoDecoder::new();
+        let v2_blank = build_v2_frame(
+            FRAME_KIND_PNG_KEYFRAME,
+            1,
+            8,
+            8,
+            4,
+            4,
+            POINTER_FLAG_SHOWN | POINTER_FLAG_BLANK,
+            b"v2",
+        );
+        dec.process_slice(&v2_blank, 10.0)?;
+        assert!(dec.has_pointer());
+        assert!(dec.pointer_shown());
+        assert!(dec.cursor_blank());
+        assert!(!dec.cursor_visible());
+
+        // Subsequent v1 frame (no pointer extension) must clear pointer_shown and
+        // cursor_blank alongside pointer_flags so cursor_visible matches
+        // cursor_overlay_visible(pointer_shown, cursor_blank).
+        let mut v1 = Vec::new();
+        v1.push(FRAME_KIND_PNG_KEYFRAME);
+        v1.extend_from_slice(&2u32.to_le_bytes());
+        v1.extend_from_slice(&8u16.to_le_bytes());
+        v1.extend_from_slice(&8u16.to_le_bytes());
+        v1.extend_from_slice(b"v1");
+        dec.process_slice(&v1, 20.0)?;
+        assert!(!dec.has_pointer());
+        assert_eq!(dec.pointer_flags(), 0);
+        assert!(!dec.pointer_shown());
+        assert!(!dec.cursor_blank());
+        assert!(dec.cursor_visible());
+        assert_eq!(
+            dec.cursor_visible(),
+            cursor_overlay_visible(dec.pointer_shown(), dec.cursor_blank())
         );
         Ok(())
     }
