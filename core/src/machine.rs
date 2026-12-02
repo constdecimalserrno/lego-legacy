@@ -281,6 +281,16 @@ impl Machine {
         self.flip_observer = Some(observer);
     }
 
+    /// Attach a [`crate::control::ControlBus`] as this machine's flip-boundary
+    /// observer, marking the bus machine-attached and installing
+    /// [`crate::control::service_flip_boundary`] (#475).
+    pub fn attach_control_bus(&mut self, bus: crate::control::ControlBus) {
+        bus.set_machine_attached(true);
+        self.set_flip_observer(Box::new(move |machine, host| {
+            crate::control::service_flip_boundary(&bus, machine, host);
+        }));
+    }
+
     /// The declared stub/direct surface, if any.
     #[must_use]
     pub fn surface(&self) -> Option<Surface> {
