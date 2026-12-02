@@ -140,6 +140,7 @@ fn status_reason(code: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Internal Server Error",

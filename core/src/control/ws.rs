@@ -40,6 +40,10 @@ pub const POINTER_FLAG_SHOWN: u8 = 0x01;
 /// Pointer-status byte bit 1: active OS cursor shape is blank (`SetCursor(NULL)` / transparent).
 pub const POINTER_FLAG_BLANK: u8 = 0x02;
 
+/// Binary audio frame header size for `/api/audio` (#460):
+/// `4B LE u32 seq + 4B LE u32 sample_rate_hz`, followed by interleaved stereo `i16 LE` PCM.
+pub const AUDIO_FRAME_HEADER_LEN: usize = 8;
+
 /// Decoded spectator binary video frame header (v1 or v2 with frame-locked pointer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BinaryFrameHeader<'a> {
@@ -496,6 +500,41 @@ pub fn decode_binary_frame_header(data: &[u8]) -> Option<(u8, u32, u16, u16, &[u
     Some((hdr.kind, hdr.flip, hdr.width, hdr.height, hdr.payload))
 }
 
+/// Pack one `/api/audio` binary WebSocket payload into a reusable buffer (#460):
+/// `[4B LE u32 seq][4B LE u32 sample_rate_hz][i16 LE interleaved stereo PCM]`.
+pub fn encode_audio_frame_into(seq: u64, sample_rate_hz: u32, samples: &[i16], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(AUDIO_FRAME_HEADER_LEN.saturating_add(samples.len().saturating_mul(2)));
+    out.extend_from_slice(&(seq as u32).to_le_bytes());
+    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    for &sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+}
+
+/// Pack one `/api/audio` binary WebSocket payload (#460):
+/// `[4B LE u32 seq][4B LE u32 sample_rate_hz][i16 LE interleaved stereo PCM]`.
+#[must_use]
+pub fn encode_audio_frame(seq: u64, sample_rate_hz: u32, samples: &[i16]) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(AUDIO_FRAME_HEADER_LEN.saturating_add(samples.len().saturating_mul(2)));
+    encode_audio_frame_into(seq, sample_rate_hz, samples, &mut out);
+    out
+}
+
+/// Unpack one `/api/audio` binary WebSocket payload into `(seq, sample_rate_hz, pcm_le_bytes)` (#460).
+#[must_use]
+pub fn decode_audio_frame(data: &[u8]) -> Option<(u32, u32, &[u8])> {
+    let hdr = data.get(..AUDIO_FRAME_HEADER_LEN)?;
+    let pcm = data.get(AUDIO_FRAME_HEADER_LEN..)?;
+    if !pcm.len().is_multiple_of(4) {
+        return None;
+    }
+    let seq = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let sample_rate_hz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    Some((seq, sample_rate_hz, pcm))
+}
+
 /// Standard PackBits-RLE encoder operating on an arbitrary byte accessor
 /// (allows zero-copy XOR-on-the-fly encoding without intermediate allocations).
 fn packbits_encode_with<F>(len: usize, byte_at: F) -> Vec<u8>
@@ -889,5 +928,43 @@ mod tests {
             let ramp: Vec<u8> = (0..n).map(|k| (k % 251) as u8).collect();
             assert_eq!(packbits_decode(&packbits_encode(&ramp), n).unwrap(), ramp);
         }
+    }
+
+    #[test]
+    fn audio_frame_encode_decode_round_trip() -> Result<(), String> {
+        let samples = [i16::MIN, -1234, -1, 0, 1, 4321, i16::MAX, -32000];
+        let encoded = encode_audio_frame(42, crate::sound::RATE, &samples);
+        assert_eq!(encoded.len(), AUDIO_FRAME_HEADER_LEN + samples.len() * 2);
+        assert_eq!(&encoded[0..4], &42u32.to_le_bytes());
+        assert_eq!(&encoded[4..8], &crate::sound::RATE.to_le_bytes());
+
+        let (seq, rate, pcm_bytes) =
+            decode_audio_frame(&encoded).ok_or_else(|| "decode_audio_frame failed".to_owned())?;
+        assert_eq!(seq, 42);
+        assert_eq!(rate, crate::sound::RATE);
+        let decoded: Vec<i16> = pcm_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(decoded, samples);
+
+        // Reusable-buffer helper matches byte-for-byte.
+        let mut reused = vec![0xffu8; 32];
+        encode_audio_frame_into(42, crate::sound::RATE, &samples, &mut reused);
+        assert_eq!(reused, encoded);
+
+        // Truncated header and non-stereo-frame PCM payload lengths (1, 2, 3 extra bytes) are rejected cleanly.
+        assert!(decode_audio_frame(&encoded[..AUDIO_FRAME_HEADER_LEN - 1]).is_none());
+        for extra in 1..=3usize {
+            let mut bad = encoded.clone();
+            bad.resize(bad.len() + extra, 0xaa);
+            assert!(
+                decode_audio_frame(&bad).is_none(),
+                "expected rejection for +{extra} trailing bytes"
+            );
+        }
+        Ok(())
     }
 }

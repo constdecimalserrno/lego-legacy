@@ -24,9 +24,9 @@ pub mod unix;
 pub mod ws;
 
 pub use bus::{
-    ActionFeedEntry, AgentState, AgentStatePatch, Command, ControlBus, ControlConfig,
-    ControlStatus, ExecMode, FrameDiff, FrameInfoData, FrameSnapshot, InputOwner, Response,
-    ResponseData, RewindResult, WaitResult,
+    ActionFeedEntry, AgentState, AgentStatePatch, AudioBlock, AudioWait, Command, ControlBus,
+    ControlConfig, ControlStatus, ExecMode, FrameDiff, FrameInfoData, FrameSnapshot, InputOwner,
+    Response, ResponseData, RewindResult, WaitResult, AUDIO_RING_CAPACITY,
 };
 pub use cursor::CursorModel;
 pub use host::{service_flip_boundary, ControlHost};

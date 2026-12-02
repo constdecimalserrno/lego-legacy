@@ -12,10 +12,10 @@ use super::http::{ExtraRoutes, HttpContext, HttpRequest, HttpResponse, StreamIo}
 use super::json::{write_agent_state, write_json_str, write_status, write_window_metrics};
 use super::observe::stuck_loop_warning;
 use super::ws::{
-    encode_binary_frame_with_pointer_state, encode_xor_rle, is_websocket_upgrade,
-    read_client_frame, write_handshake_response, write_ws_frame, WsClientFrame,
-    FRAME_FLAG_PNG_KEYFRAME, FRAME_FLAG_XOR_RLE_DELTA, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING,
-    OPCODE_PONG,
+    encode_audio_frame_into, encode_binary_frame_with_pointer_state, encode_xor_rle,
+    is_websocket_upgrade, read_client_frame, write_handshake_response, write_ws_frame,
+    WsClientFrame, AUDIO_FRAME_HEADER_LEN, FRAME_FLAG_PNG_KEYFRAME, FRAME_FLAG_XOR_RLE_DELTA,
+    OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
 use std::io;
 use std::sync::Arc;
@@ -93,6 +93,10 @@ impl ExtraRoutes for SpectatorRoutes {
             }
             "/api/stream.mjpeg" => {
                 serve_multipart_png_stream(req, ctx, stream)?;
+                Ok(true)
+            }
+            "/api/audio" => {
+                serve_websocket_audio(req, ctx, stream)?;
                 Ok(true)
             }
             "/api/events" => {
@@ -305,6 +309,86 @@ fn serve_websocket_stream(
             last_ctrl_poll = Instant::now();
         } else {
             thread::sleep(IDLE_POLL_SLICE);
+        }
+    }
+    Ok(())
+}
+
+/// Serve the dedicated RFC 6455 WebSocket stereo PCM stream (`GET /api/audio`, #460).
+///
+/// Decoupled from video frame encoding and `BusState`: reads blocks from
+/// [`crate::control::ControlBus::wait_audio_after`] and writes binary WS frames
+/// laid out as `[u32 LE seq][u32 LE sample_rate_hz][i16 LE interleaved stereo PCM]`.
+fn serve_websocket_audio(
+    req: &HttpRequest,
+    ctx: &HttpContext,
+    stream: &mut dyn StreamIo,
+) -> io::Result<()> {
+    if !is_websocket_upgrade(req) {
+        return HttpResponse::error_json(426, "WebSocket upgrade required")
+            .with_header("Upgrade", "websocket")
+            .write_to(stream);
+    }
+    let Some(client_key) = req.headers.get("sec-websocket-key") else {
+        return HttpResponse::error_json(400, "missing Sec-WebSocket-Key").write_to(stream);
+    };
+
+    // Snapshot the starting cursor before writing `101 Switching Protocols` so
+    // any block pushed after the client completes its handshake is delivered.
+    let mut last_seq = match req.query.get("from").map(|s| s.trim()) {
+        Some(v) if v.eq_ignore_ascii_case("oldest") => 0,
+        _ => ctx.bus.latest_audio_seq(),
+    };
+
+    write_handshake_response(stream, client_key)?;
+
+    let _ = stream.set_stream_nodelay(true);
+    let _ = stream.set_stream_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+    let _ = stream.set_stream_read_timeout(Some(Duration::from_millis(1)));
+
+    let mut blocks = Vec::new();
+    let mut frame_buf = Vec::with_capacity(AUDIO_FRAME_HEADER_LEN + crate::sound::BLOCK_FRAMES * 4);
+    let mut last_ping = Instant::now();
+    let mut last_ctrl_poll = Instant::now();
+
+    loop {
+        let wait = ctx
+            .bus
+            .wait_audio_after(last_seq, IDLE_POLL_SLICE, &mut blocks);
+        last_seq = wait.last_seq;
+
+        if !blocks.is_empty() {
+            for block in &blocks {
+                encode_audio_frame_into(
+                    block.seq,
+                    crate::sound::RATE,
+                    &block.samples,
+                    &mut frame_buf,
+                );
+                write_ws_frame(stream, OPCODE_BINARY, &frame_buf)?;
+            }
+            last_ping = Instant::now();
+        }
+
+        if wait.closed {
+            let _ = write_ws_frame(stream, OPCODE_CLOSE, &[]);
+            break;
+        }
+
+        let now = Instant::now();
+        if blocks.is_empty() && now.duration_since(last_ping) >= KEEPALIVE_INTERVAL {
+            write_ws_frame(stream, OPCODE_PING, b"ll")?;
+            last_ping = Instant::now();
+        }
+
+        if stream.supports_read_timeout()
+            && (blocks.is_empty()
+                || now.duration_since(last_ctrl_poll) >= Duration::from_millis(120))
+        {
+            if !poll_ws_control(stream)? {
+                break;
+            }
+            last_ctrl_poll = Instant::now();
         }
     }
     Ok(())
@@ -1599,5 +1683,449 @@ mod tests {
         assert!(!WATCH_HTML.contains("relative_steered"));
         assert!(!WATCH_HTML.contains("software_relative"));
         assert!(!WATCH_HTML.contains("st.pointer_shown && st.cursor_blank"));
+    }
+
+    #[test]
+    fn ws_audio_stream_matches_headless_pcm_bit_for_bit_and_preserves_determinism(
+    ) -> Result<(), String> {
+        use crate::clock::FlipCost;
+        use crate::control::ws::decode_audio_frame;
+
+        static AUDIO_STUB_TITLE: Title = Title {
+            flip_cost: FlipCost::Refresh(60),
+            ..Title::STUB
+        };
+
+        let prog = multi_flip_stub(12);
+        // Distinct stereo PCM tone (6 blocks = ~278 ms at 22,050 Hz).
+        let tone_samples: Vec<i16> = (0..(crate::sound::BLOCK_FRAMES * 2 * 6))
+            .map(|i| {
+                let frame = (i / 2) as i32;
+                let left = ((frame * 97) % 24_000 - 12_000) as i16;
+                let right = -(((frame * 53) % 20_000 - 10_000) as i16);
+                if i % 2 == 0 {
+                    left
+                } else {
+                    right
+                }
+            })
+            .collect();
+
+        // 1. Baseline unattached run on pure Headless.
+        let mut base_host = Headless::new();
+        let mut base_machine =
+            Machine::new(&AUDIO_STUB_TITLE, &mut base_host).map_err(|e| e.to_string())?;
+        base_machine.load_stub().map_err(|e| e.to_string())?;
+        base_machine
+            .arena
+            .write(stub::ENTRY, &prog)
+            .map_err(|e| e.to_string())?;
+        base_machine.state.mixer.play(1, tone_samples.clone(), 0);
+        let mut base_log = RunLog::create("spectator-audio-base", crate::cli::Trace::Off)
+            .map_err(|e| e.to_string())?;
+        let base_finish = base_machine.run(&mut base_host, &mut base_log, 400_000);
+        let base_digest = base_machine.state_digest();
+        let expected_blocks = base_host.audio_blocks.clone();
+        assert!(
+            expected_blocks.len() >= 4,
+            "expected >= 4 audio blocks from 12 flips at 60 Hz, got {}",
+            expected_blocks.len()
+        );
+        assert!(
+            expected_blocks.iter().any(|b| b.iter().any(|&s| s != 0)),
+            "expected non-silent stereo PCM samples"
+        );
+
+        // 2. Live controlled run with active /api/audio WebSocket spectator.
+        let mut control = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                title: &AUDIO_STUB_TITLE,
+                mode: ExecMode::Step,
+                owner: InputOwner::Agent,
+                ..ControlConfig::default()
+            },
+        )
+        .with_deferred_pause(true);
+        let bus = control.bus();
+        bus.set_machine_attached(true);
+        let ctx = Arc::new(HttpContext::new(bus.clone(), None));
+        let mut server = HttpServer::start("127.0.0.1:0", ctx).map_err(|e| e.to_string())?;
+        let addr = server.addr();
+
+        struct ForceCloseOnExit {
+            bus: ControlBus,
+            armed: bool,
+        }
+        impl Drop for ForceCloseOnExit {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.bus.dispatch(Command::Close { force: true });
+                }
+            }
+        }
+
+        let expected_count = expected_blocks.len();
+        let client_bus = bus.clone();
+        let client = thread::spawn(move || -> Result<Vec<(u32, u32, Vec<i16>)>, String> {
+            let mut guard = ForceCloseOnExit {
+                bus: client_bus.clone(),
+                armed: true,
+            };
+            let st = client_bus.wait_until_paused(Some(Duration::from_secs(5)));
+            if !st.paused || st.flip != Some(0) {
+                return Err(format!("expected pause at flip 0, got {st:?}"));
+            }
+
+            // A. Plain HTTP GET /api/audio without WebSocket upgrade returns 426 Upgrade Required.
+            {
+                let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+                s.set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|e| e.to_string())?;
+                write!(
+                    s,
+                    "GET /api/audio HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                )
+                .map_err(|e| e.to_string())?;
+                let mut resp = String::new();
+                s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+                if !resp.starts_with("HTTP/1.1 426 Upgrade Required\r\n") {
+                    return Err(format!("expected 426 on non-WS /api/audio, got: {resp}"));
+                }
+            }
+
+            // B. RFC 6455 WebSocket upgrade on GET /api/audio?from=oldest.
+            let mut ws_sock = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+            ws_sock
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(|e| e.to_string())?;
+            let key = "dGhlIHNhbXBsZSBub25jZQ==";
+            write!(
+                ws_sock,
+                "GET /api/audio?from=oldest HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: {key}\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .map_err(|e| e.to_string())?;
+            let mut ws_reader = BufReader::new(ws_sock);
+            let mut ws_head = String::new();
+            loop {
+                let mut line = String::new();
+                ws_reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                ws_head.push_str(&line);
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            if !ws_head.starts_with("HTTP/1.1 101 Switching Protocols\r\n") {
+                return Err(format!("expected 101 handshake, got: {ws_head}"));
+            }
+            let expected_accept = websocket_accept_key(key);
+            if !ws_head.contains(&format!("Sec-WebSocket-Accept: {expected_accept}\r\n")) {
+                return Err(format!("missing Sec-WebSocket-Accept in: {ws_head}"));
+            }
+
+            // C. Verify client Ping receives Pong while paused.
+            {
+                let mask = [0x11u8, 0x22, 0x33, 0x44];
+                let ping_msg = b"hi";
+                let mut ping_wire = vec![0x80 | OPCODE_PING, 0x80 | (ping_msg.len() as u8)];
+                ping_wire.extend_from_slice(&mask);
+                for (i, &b) in ping_msg.iter().enumerate() {
+                    ping_wire.push(b ^ mask[i & 3]);
+                }
+                let sock = ws_reader.get_mut();
+                sock.write_all(&ping_wire).map_err(|e| e.to_string())?;
+                sock.flush().map_err(|e| e.to_string())?;
+            }
+
+            // D. Switch to Live so the stub finishes all 12 flips and emits every audio block.
+            let resp = client_bus.dispatch(Command::SetMode {
+                mode: ExecMode::Live,
+                step_uncapped: None,
+                pace_route: None,
+            });
+            if !resp.ok {
+                return Err(resp.error.unwrap_or_else(|| "SetMode failed".to_owned()));
+            }
+
+            let mut received = Vec::new();
+            let mut saw_pong = false;
+            loop {
+                let mut h = [0u8; 2];
+                ws_reader.read_exact(&mut h).map_err(|e| e.to_string())?;
+                let opcode = h[0] & 0x0f;
+                if (h[1] & 0x80) != 0 {
+                    return Err("server WS frame must be unmasked".to_owned());
+                }
+                let len7 = h[1] & 0x7f;
+                let len = match len7 {
+                    0..=125 => usize::from(len7),
+                    126 => {
+                        let mut b = [0u8; 2];
+                        ws_reader.read_exact(&mut b).map_err(|e| e.to_string())?;
+                        usize::from(u16::from_be_bytes(b))
+                    }
+                    _ => {
+                        let mut b = [0u8; 8];
+                        ws_reader.read_exact(&mut b).map_err(|e| e.to_string())?;
+                        usize::try_from(u64::from_be_bytes(b)).map_err(|e| e.to_string())?
+                    }
+                };
+                let mut payload = vec![0u8; len];
+                ws_reader
+                    .read_exact(&mut payload)
+                    .map_err(|e| e.to_string())?;
+                match opcode {
+                    OPCODE_PONG => {
+                        if payload == b"hi" {
+                            saw_pong = true;
+                        }
+                    }
+                    OPCODE_BINARY => {
+                        let (seq, rate, pcm_bytes) = decode_audio_frame(&payload)
+                            .ok_or_else(|| "invalid binary audio frame".to_owned())?;
+                        let samples: Vec<i16> = pcm_bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| i16::from_le_bytes(*b))
+                            .collect();
+                        received.push((seq, rate, samples));
+                    }
+                    OPCODE_CLOSE => {
+                        break;
+                    }
+                    other => {
+                        return Err(format!("unexpected WS opcode {other:#x}"));
+                    }
+                }
+                if received.len() > expected_count + 4 {
+                    return Err("received more audio blocks than expected".to_owned());
+                }
+            }
+
+            if !saw_pong {
+                return Err("expected Pong reply to client Ping".to_owned());
+            }
+            guard.armed = false;
+            Ok(received)
+        });
+
+        let mut machine =
+            Machine::new(&AUDIO_STUB_TITLE, &mut control).map_err(|e| e.to_string())?;
+        machine.load_stub().map_err(|e| e.to_string())?;
+        machine
+            .arena
+            .write(stub::ENTRY, &prog)
+            .map_err(|e| e.to_string())?;
+        machine.state.mixer.play(1, tone_samples, 0);
+        let obs_bus = bus.clone();
+        machine.set_flip_observer(Box::new(move |m, h| {
+            service_flip_boundary(&obs_bus, m, h);
+        }));
+        let mut log = RunLog::create("spectator-audio-live", crate::cli::Trace::Off)
+            .map_err(|e| e.to_string())?;
+        let live_finish = machine.run(&mut control, &mut log, 400_000);
+        let live_digest = machine.state_digest();
+        control.mark_finished(&live_finish, &live_digest);
+
+        let received = client
+            .join()
+            .map_err(|_| "client thread panicked".to_owned())??;
+        server.stop();
+
+        let _ = std::fs::remove_dir_all(base_log.dir());
+        let _ = std::fs::remove_dir_all(log.dir());
+
+        assert_eq!(live_finish, base_finish);
+        assert_eq!(
+            live_digest, base_digest,
+            "active /api/audio spectator must not alter guest state"
+        );
+        assert_eq!(received.len(), expected_blocks.len());
+        for (idx, ((seq, rate, samples), expected)) in
+            received.iter().zip(expected_blocks.iter()).enumerate()
+        {
+            assert_eq!(*seq, (idx as u32) + 1, "strictly monotonic 1-based seq");
+            assert_eq!(*rate, crate::sound::RATE);
+            assert_eq!(
+                samples, expected,
+                "block {idx} PCM must match Headless bit-for-bit"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_route_in_memory_streams_oldest_live_edge_and_rejects_non_ws() -> Result<(), String> {
+        use crate::control::ws::decode_audio_frame;
+        use std::collections::BTreeMap;
+
+        struct BufferStream {
+            out: Vec<u8>,
+        }
+        impl Read for BufferStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for BufferStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl StreamIo for BufferStream {}
+
+        let make_ws_req = |from: Option<&str>| -> HttpRequest {
+            let mut headers = BTreeMap::new();
+            headers.insert("upgrade".to_owned(), "websocket".to_owned());
+            headers.insert("connection".to_owned(), "Upgrade".to_owned());
+            headers.insert(
+                "sec-websocket-key".to_owned(),
+                "dGhlIHNhbXBsZSBub25jZQ==".to_owned(),
+            );
+            let mut query = BTreeMap::new();
+            if let Some(v) = from {
+                query.insert("from".to_owned(), v.to_owned());
+            }
+            HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/audio".to_owned(),
+                query,
+                headers,
+                body: Vec::new(),
+            }
+        };
+
+        type ParsedWsStream = (String, Vec<(u8, Vec<u8>)>);
+        let parse_ws_stream = |bytes: &[u8]| -> Result<ParsedWsStream, String> {
+            let sep = bytes
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| "missing HTTP header terminator".to_owned())?;
+            let head = String::from_utf8_lossy(&bytes[..sep + 4]).into_owned();
+            let mut cursor = io::Cursor::new(&bytes[sep + 4..]);
+            let mut frames = Vec::new();
+            while (cursor.position() as usize) < bytes.len() - (sep + 4) {
+                let mut h = [0u8; 2];
+                cursor.read_exact(&mut h).map_err(|e| e.to_string())?;
+                let opcode = h[0] & 0x0f;
+                let len7 = h[1] & 0x7f;
+                let len = match len7 {
+                    0..=125 => usize::from(len7),
+                    126 => {
+                        let mut b = [0u8; 2];
+                        cursor.read_exact(&mut b).map_err(|e| e.to_string())?;
+                        usize::from(u16::from_be_bytes(b))
+                    }
+                    _ => {
+                        let mut b = [0u8; 8];
+                        cursor.read_exact(&mut b).map_err(|e| e.to_string())?;
+                        usize::try_from(u64::from_be_bytes(b)).map_err(|e| e.to_string())?
+                    }
+                };
+                let mut payload = vec![0u8; len];
+                cursor.read_exact(&mut payload).map_err(|e| e.to_string())?;
+                frames.push((opcode, payload));
+            }
+            Ok((head, frames))
+        };
+
+        // 1. Non-WS request gets 426 Upgrade Required.
+        let bus = ControlBus::new(ControlConfig::default());
+        let ctx = HttpContext::new(bus.clone(), None);
+        let non_ws = HttpRequest {
+            method: "GET".to_owned(),
+            path: "/api/audio".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let mut s_426 = BufferStream { out: Vec::new() };
+        let handled = SpectatorRoutes
+            .handle_stream(&non_ws, &ctx, &mut s_426)
+            .map_err(|e| e.to_string())?;
+        assert!(handled);
+        let resp_426 = String::from_utf8_lossy(&s_426.out);
+        assert!(resp_426.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
+        assert!(resp_426.contains("Upgrade: websocket\r\n"));
+
+        // 2. Push 3 blocks, mark finished, and read with ?from=oldest -> receives blocks 1..=3 + Close.
+        let b1 = vec![10i16, -10, 20, -20];
+        let b2 = vec![30i16, -30, 40, -40];
+        let b3 = vec![50i16, -50, 60, -60];
+        bus.push_audio(&b1);
+        bus.push_audio(&b2);
+        bus.push_audio(&b3);
+        bus.mark_dropped();
+
+        let mut s_old = BufferStream { out: Vec::new() };
+        let handled = SpectatorRoutes
+            .handle_stream(&make_ws_req(Some("oldest")), &ctx, &mut s_old)
+            .map_err(|e| e.to_string())?;
+        assert!(handled);
+        let (head, frames) = parse_ws_stream(&s_old.out)?;
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert_eq!(frames.len(), 4);
+        for (i, expected) in [&b1, &b2, &b3].iter().enumerate() {
+            assert_eq!(frames[i].0, OPCODE_BINARY);
+            let (seq, rate, pcm) = decode_audio_frame(&frames[i].1)
+                .ok_or_else(|| "decode_audio_frame failed".to_owned())?;
+            assert_eq!(seq, (i as u32) + 1);
+            assert_eq!(rate, crate::sound::RATE);
+            let got: Vec<i16> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            assert_eq!(&got, *expected);
+        }
+        assert_eq!(frames[3].0, OPCODE_CLOSE);
+
+        // 3. Default live-edge connect skips already-emitted blocks and delivers only new ones.
+        let live_bus = ControlBus::new(ControlConfig::default());
+        live_bus.push_audio(&b1);
+        live_bus.push_audio(&b2);
+        let live_ctx = HttpContext::new(live_bus.clone(), None);
+        let pusher_bus = live_bus.clone();
+        let b3_clone = b3.clone();
+        let pusher = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            pusher_bus.push_audio(&b3_clone);
+            pusher_bus.mark_dropped();
+        });
+        let mut s_live = BufferStream { out: Vec::new() };
+        let handled = SpectatorRoutes
+            .handle_stream(&make_ws_req(None), &live_ctx, &mut s_live)
+            .map_err(|e| e.to_string())?;
+        pusher
+            .join()
+            .map_err(|_| "pusher thread panicked".to_owned())?;
+        assert!(handled);
+        let (_, live_frames) = parse_ws_stream(&s_live.out)?;
+        assert_eq!(live_frames.len(), 2);
+        assert_eq!(live_frames[0].0, OPCODE_BINARY);
+        let (seq, rate, pcm) = decode_audio_frame(&live_frames[0].1)
+            .ok_or_else(|| "decode_audio_frame failed".to_owned())?;
+        assert_eq!(seq, 3);
+        assert_eq!(rate, crate::sound::RATE);
+        let got: Vec<i16> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, b3);
+        assert_eq!(live_frames[1].0, OPCODE_CLOSE);
+        Ok(())
     }
 }

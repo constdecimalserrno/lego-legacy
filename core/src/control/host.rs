@@ -220,6 +220,7 @@ impl<H: Host> Host for ControlHost<H> {
     }
 
     fn audio(&mut self, samples: &[i16]) {
+        self.bus.push_audio(samples);
         self.inner.audio(samples);
     }
 
