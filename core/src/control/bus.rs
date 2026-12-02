@@ -25,10 +25,34 @@ const DIK_ESCAPE: u32 = 0x01;
 
 /// Maximum entries retained in [`AgentState::action_feed`].
 pub const MAX_ACTION_FEED: usize = 200;
+/// Capacity of the bounded stereo PCM audio ring on [`ControlBus`] (~1.86 s at
+/// `sound::RATE = 22_050 Hz` and `BLOCK_FRAMES = 1024`, #460).
+pub const AUDIO_RING_CAPACITY: usize = 40;
 /// Minimum configurable pace multiplier in `Live` mode.
 pub const MIN_PACE: f64 = 0.25;
 /// Maximum configurable pace multiplier in `Live` mode.
 pub const MAX_PACE: f64 = 4.0;
+
+/// One timestamped block of mixed stereo `i16` PCM read from [`ControlBus`]'s
+/// bounded audio ring (#460).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioBlock {
+    /// Strictly monotonic 1-based sequence number.
+    pub seq: u64,
+    /// Interleaved stereo `i16` PCM samples at [`crate::sound::RATE`].
+    pub samples: Vec<i16>,
+}
+
+/// Outcome of [`ControlBus::wait_audio_after`] (#460).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioWait {
+    /// Newest sequence number returned, or the caller's `last_seq` if none arrived.
+    pub last_seq: u64,
+    /// Blocks skipped because the reader fell further behind than [`AUDIO_RING_CAPACITY`].
+    pub dropped: u64,
+    /// `true` once the control session has finished or dropped and no more blocks will arrive.
+    pub closed: bool,
+}
 
 /// Execution mode for [`super::host::ControlHost`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -901,10 +925,40 @@ impl BusState {
     }
 }
 
+struct AudioSlot {
+    seq: u64,
+    samples: Vec<i16>,
+}
+
+struct AudioRing {
+    slots: Vec<AudioSlot>,
+    latest_seq: u64,
+    closed: bool,
+}
+
+impl AudioRing {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(AUDIO_RING_CAPACITY);
+        for _ in 0..AUDIO_RING_CAPACITY {
+            slots.push(AudioSlot {
+                seq: 0,
+                samples: Vec::new(),
+            });
+        }
+        Self {
+            slots,
+            latest_seq: 0,
+            closed: false,
+        }
+    }
+}
+
 struct ControlInner {
     state: Mutex<BusState>,
     wake_host: Condvar,
     wake_client: Condvar,
+    audio: Mutex<AudioRing>,
+    wake_audio: Condvar,
 }
 
 /// Thread-safe handle to the unified control plane shared between
@@ -922,6 +976,8 @@ impl ControlBus {
                 state: Mutex::new(BusState::new(config)),
                 wake_host: Condvar::new(),
                 wake_client: Condvar::new(),
+                audio: Mutex::new(AudioRing::new()),
+                wake_audio: Condvar::new(),
             }),
         }
     }
@@ -931,6 +987,125 @@ impl ControlBus {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_audio(&self) -> MutexGuard<'_, AudioRing> {
+        self.inner
+            .audio
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Latest monotonic audio block sequence number pushed into the bounded ring
+    /// (`0` before any block has been pushed, #460).
+    #[must_use]
+    pub fn latest_audio_seq(&self) -> u64 {
+        self.lock_audio().latest_seq
+    }
+
+    /// Push one mixed stereo `i16` PCM block into the decoupled bounded audio ring
+    /// and wake waiting `/api/audio` spectators (#460).
+    ///
+    /// Reuses fixed slot buffers so steady-state calls perform zero heap allocations
+    /// after warmup and never block the emulator thread or contend with `BusState`.
+    pub fn push_audio(&self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut ring = self.lock_audio();
+        let next_seq = ring.latest_seq.saturating_add(1);
+        let cap = AUDIO_RING_CAPACITY as u64;
+        let idx = usize::try_from((next_seq - 1) % cap).unwrap_or(0);
+        if let Some(slot) = ring.slots.get_mut(idx) {
+            slot.seq = next_seq;
+            slot.samples.clear();
+            slot.samples.extend_from_slice(samples);
+        }
+        ring.latest_seq = next_seq;
+        drop(ring);
+        self.inner.wake_audio.notify_all();
+    }
+
+    /// Wait up to `timeout` for audio blocks strictly newer than `last_seq` (or
+    /// session close), copying them into `out` in monotonic sequence order (#460).
+    ///
+    /// If the reader fell behind by more than [`AUDIO_RING_CAPACITY`] blocks, it
+    /// jumps cleanly to the oldest retained block and reports the skip count in
+    /// [`AudioWait::dropped`] without blocking the producer.
+    pub fn wait_audio_after(
+        &self,
+        last_seq: u64,
+        timeout: Duration,
+        out: &mut Vec<AudioBlock>,
+    ) -> AudioWait {
+        out.clear();
+        let deadline = Instant::now().checked_add(timeout);
+        let mut ring = self.lock_audio();
+        while ring.latest_seq <= last_seq && !ring.closed {
+            ring = match deadline {
+                Some(dl) => {
+                    let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, _) = self
+                        .inner
+                        .wake_audio
+                        .wait_timeout(ring, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g
+                }
+                None => self
+                    .inner
+                    .wake_audio
+                    .wait(ring)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
+        }
+
+        if ring.latest_seq > last_seq {
+            let cap = AUDIO_RING_CAPACITY as u64;
+            let oldest_seq = ring.latest_seq.saturating_sub(cap - 1).max(1);
+            let want_seq = last_seq.saturating_add(1);
+            let (start_seq, dropped) = if want_seq < oldest_seq {
+                (oldest_seq, oldest_seq - want_seq)
+            } else {
+                (want_seq, 0)
+            };
+            for seq in start_seq..=ring.latest_seq {
+                let idx = usize::try_from((seq - 1) % cap).unwrap_or(0);
+                if let Some(slot) = ring.slots.get(idx) {
+                    if slot.seq == seq {
+                        out.push(AudioBlock {
+                            seq: slot.seq,
+                            samples: slot.samples.clone(),
+                        });
+                    }
+                }
+            }
+            AudioWait {
+                last_seq: ring.latest_seq,
+                dropped,
+                closed: ring.closed,
+            }
+        } else {
+            AudioWait {
+                last_seq,
+                dropped: 0,
+                closed: ring.closed,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn audio_slot_buffers(&self) -> Vec<(*const i16, usize)> {
+        self.lock_audio()
+            .slots
+            .iter()
+            .map(|slot| (slot.samples.as_ptr(), slot.samples.capacity()))
+            .collect()
     }
 
     fn wait_for_host_wake<'a>(
@@ -1427,6 +1602,11 @@ impl ControlBus {
         state.rewind_target_flip = None;
         state.route_abort_pending = false;
         drop(state);
+        {
+            let mut audio = self.lock_audio();
+            audio.closed = true;
+        }
+        self.inner.wake_audio.notify_all();
         fail_pending_ops(inspects, snapshots, rewinds, reason);
         self.notify_client();
         self.notify_host();
@@ -3369,6 +3549,125 @@ mod tests {
         assert!(!bus.lock().should_pause(true));
         assert!(bus.pace_snapshot().uncapped);
         assert!(!bus.pace_snapshot().wall_pace_live);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_ring_monotonic_wrap_lagged_skip_zero_realloc_and_close_wakeup() -> Result<(), String> {
+        let bus = ControlBus::new(ControlConfig::default());
+        assert_eq!(bus.latest_audio_seq(), 0);
+
+        // Empty slice is a no-op.
+        bus.push_audio(&[]);
+        assert_eq!(bus.latest_audio_seq(), 0);
+
+        let make_block = |seq: u64| -> Vec<i16> {
+            let base = (seq as i16).wrapping_mul(17);
+            (0..crate::sound::BLOCK_FRAMES * 2)
+                .map(|i| base.wrapping_add(i as i16))
+                .collect()
+        };
+
+        // 1. Push 5 blocks and read them back bit-for-bit in strictly monotonic order.
+        for seq in 1..=5u64 {
+            bus.push_audio(&make_block(seq));
+        }
+        assert_eq!(bus.latest_audio_seq(), 5);
+        let mut out = Vec::new();
+        let res = bus.wait_audio_after(0, Duration::from_millis(50), &mut out);
+        assert!(!res.closed);
+        assert_eq!(res.dropped, 0);
+        assert_eq!(res.last_seq, 5);
+        assert_eq!(out.len(), 5);
+        for (i, block) in out.iter().enumerate() {
+            let expected_seq = (i as u64) + 1;
+            assert_eq!(block.seq, expected_seq);
+            assert_eq!(block.samples, make_block(expected_seq));
+        }
+
+        // 2. Warm up all AUDIO_RING_CAPACITY slots, snapshot pointers, then wrap past capacity
+        //    and verify zero slot buffer reallocations in steady state.
+        for seq in 6..=(AUDIO_RING_CAPACITY as u64) {
+            bus.push_audio(&make_block(seq));
+        }
+        let warmed = bus.audio_slot_buffers();
+        assert_eq!(warmed.len(), AUDIO_RING_CAPACITY);
+
+        let total = (AUDIO_RING_CAPACITY as u64) + 25;
+        for seq in ((AUDIO_RING_CAPACITY as u64) + 1)..=total {
+            bus.push_audio(&make_block(seq));
+        }
+        assert_eq!(bus.latest_audio_seq(), total);
+        assert_eq!(
+            bus.audio_slot_buffers(),
+            warmed,
+            "steady-state push_audio must reuse ring slot buffers with zero heap allocations"
+        );
+
+        // 3. Lagged reader (last_seq = 5) skips cleanly to oldest retained without blocking.
+        let oldest = total - (AUDIO_RING_CAPACITY as u64) + 1;
+        let lagged = bus.wait_audio_after(5, Duration::from_millis(50), &mut out);
+        assert!(!lagged.closed);
+        assert_eq!(lagged.last_seq, total);
+        assert_eq!(lagged.dropped, oldest - 6);
+        assert_eq!(out.len(), AUDIO_RING_CAPACITY);
+        for (i, block) in out.iter().enumerate() {
+            let expected_seq = oldest + (i as u64);
+            assert_eq!(block.seq, expected_seq);
+            assert_eq!(block.samples, make_block(expected_seq));
+        }
+
+        // 4. Blocking wait wakes promptly on push and on mark_finished.
+        let push_bus = bus.clone();
+        let expected_next = total + 1;
+        let next_samples = make_block(expected_next);
+        let push_samples = next_samples.clone();
+        let pusher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            push_bus.push_audio(&push_samples);
+        });
+        let woke = bus.wait_audio_after(total, Duration::from_secs(2), &mut out);
+        pusher
+            .join()
+            .map_err(|_| "pusher thread panicked".to_owned())?;
+        assert!(!woke.closed);
+        assert_eq!(woke.dropped, 0);
+        assert_eq!(woke.last_seq, expected_next);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, expected_next);
+        assert_eq!(out[0].samples, next_samples);
+
+        let finish_bus = bus.clone();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let finish = Finish {
+                outcome: crate::machine::Outcome::Exited { code: 0 },
+                cursor: 0,
+                flips: 0,
+                declared_millis: 0,
+            };
+            finish_bus.mark_finished(&finish, "digest");
+        });
+        let done = bus.wait_audio_after(expected_next, Duration::from_secs(2), &mut out);
+        finisher
+            .join()
+            .map_err(|_| "finisher thread panicked".to_owned())?;
+        assert!(done.closed);
+        assert!(out.is_empty());
+
+        // 5. mark_dropped also wakes blocked audio readers cleanly.
+        let drop_bus = ControlBus::new(ControlConfig::default());
+        let closer_bus = drop_bus.clone();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            closer_bus.mark_dropped();
+        });
+        let dropped_wait = drop_bus.wait_audio_after(0, Duration::from_secs(2), &mut out);
+        closer
+            .join()
+            .map_err(|_| "closer thread panicked".to_owned())?;
+        assert!(dropped_wait.closed);
+        assert!(out.is_empty());
         Ok(())
     }
 }

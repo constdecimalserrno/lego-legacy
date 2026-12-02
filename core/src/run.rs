@@ -9,7 +9,11 @@ use crate::control::{
     service_flip_boundary, write_session_registry, ControlConfig, ControlHost, ExecMode,
     HttpContext, HttpServer, InputOwner, SessionRegistryGuard, StdioBridge,
 };
-use crate::host::{headless::Headless, telemetry::TelemetryHost, Host};
+use crate::host::{
+    headless::{Headless, HeadlessAudio},
+    telemetry::TelemetryHost,
+    Host,
+};
 use crate::machine::{Finish, Machine, Outcome};
 use crate::runlog::RunLog;
 use crate::Title;
@@ -439,7 +443,23 @@ pub fn main(title: &'static Title) -> ExitCode {
     if cli.control_enabled() {
         host.discard_history();
     }
-    match run(title, &cli, &mut host, u64::MAX) {
+    let ran = if cli.audio {
+        match HeadlessAudio::open(host) {
+            Ok(mut audio_host) => {
+                if cli.control_enabled() {
+                    audio_host.set_external_pace(true);
+                }
+                run(title, &cli, &mut audio_host, u64::MAX)
+            }
+            Err((e, mut silent_host)) => {
+                eprintln!("lego-legacy: --audio: running silent, no audio device: {e}");
+                run(title, &cli, &mut silent_host, u64::MAX)
+            }
+        }
+    } else {
+        run(title, &cli, &mut host, u64::MAX)
+    };
+    match ran {
         Ok((finish, log)) => {
             report(title, &cli, &finish, &log);
             status(&finish)
