@@ -134,7 +134,17 @@ impl ControlRig {
         })
     }
 
-    fn in_process_with_runner<F>(
+    /// Launch a custom in-process guest runner on a background thread under
+    /// [`ControlHost<Headless>`] with a loopback [`HttpServer`] bound to
+    /// `127.0.0.1:0`.
+    ///
+    /// If `scratch` is `Some(dir)`, `dir` is removed automatically when the
+    /// returned `ControlRig` is dropped (or immediately if server startup
+    /// fails).
+    ///
+    /// # Errors
+    /// Returns an error if the loopback HTTP server cannot bind or spawn.
+    pub fn in_process_with_runner<F>(
         config: ControlConfig,
         data_root: Option<PathBuf>,
         scratch: Option<PathBuf>,
@@ -1423,260 +1433,9 @@ pub fn fraction_diff(a: &[u8], b: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Trace;
     use crate::control::bus::{FrameDiff, FrameSnapshot};
     use crate::control::json::parse_action_obj;
     use crate::control::observe::render_frame_png;
-    use crate::guest::GuestMem;
-    use crate::machine::Machine;
-    use crate::runlog::RunLog;
-    use crate::stub;
-
-    fn multi_flip_stub(count: u32) -> Vec<u8> {
-        let mut code = Vec::new();
-        code.push(0xb9);
-        code.extend_from_slice(&count.to_le_bytes());
-        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
-        code.extend_from_slice(&[0xa3, 0x00, 0x00, 0x10, 0x00]);
-        code.extend_from_slice(&[0xcd, stub::INT_PRESENT]);
-        code.push(0x40);
-        code.push(0x49);
-        code.extend_from_slice(&[0x75, (-11i8) as u8]);
-        code.extend_from_slice(&[0xcd, stub::INT_EXIT]);
-        code
-    }
-
-    fn stub_rig(flips: u32, scratch: PathBuf) -> ControlRig {
-        let prog = multi_flip_stub(flips);
-        let config = ControlConfig {
-            mode: ExecMode::Step,
-            owner: InputOwner::Agent,
-            step_uncapped: true,
-            ..ControlConfig::default()
-        };
-        let data_root = Some(scratch.join("data-root"));
-        ControlRig::in_process_with_runner(config, data_root, Some(scratch), move |control| {
-            let mut control = control.with_deferred_pause(true);
-            let obs_bus = control.bus();
-            obs_bus.set_machine_attached(true);
-            let mut machine = Machine::new(&Title::STUB, &mut control).expect("machine");
-            machine.load_stub().expect("load stub");
-            machine.arena.write(stub::ENTRY, &prog).expect("write stub");
-            let mut log = RunLog::create("spectator-stub-test", Trace::Off).expect("runlog");
-            machine.set_flip_observer(Box::new(move |m, h| {
-                service_flip_boundary(&obs_bus, m, h);
-            }));
-            let finish = machine.run(&mut control, &mut log, 200_000);
-            let digest = machine.state_digest();
-            control.mark_finished(&finish, &digest);
-        })
-        .expect("start stub rig")
-    }
-
-    #[test]
-    fn multi_flip_stub_loopback_draining_ws_survives_idle_and_delivers_keyframes_and_deltas() {
-        let scratch = create_rig_scratch("spectator-stub").expect("scratch dir");
-        let rig = stub_rig(12, scratch);
-        let bus = rig.bus().expect("in-process rig exposes ControlBus");
-        let st0 = bus.wait_until_paused(Some(Duration::from_secs(5)));
-        assert!(
-            st0.paused && st0.flip == Some(0),
-            "initial flip 0 pause: {st0:?}"
-        );
-
-        // Non-WS HTTP calls work before opening `/api/stream`.
-        let pre_meta = rig.http().meta().expect("pre-WS GET /api/meta");
-        assert_eq!(
-            pre_meta.as_object().unwrap()["title"].as_str(),
-            Some("stub")
-        );
-
-        let client = rig.connect().expect("connect SpectatorClient");
-        let meta = client.meta().expect("GET /api/meta");
-        assert_eq!(meta.as_object().unwrap()["title"].as_str(), Some("stub"));
-
-        let f0 = client
-            .wait_for_any_frame(Duration::from_secs(5))
-            .expect("initial keyframe");
-        assert_eq!(f0.kind, FRAME_FLAG_PNG_KEYFRAME);
-        assert_eq!(f0.flip, 0);
-        assert_eq!((f0.width, f0.height), (4, 4));
-        let snap0 = bus.latest_frame().expect("snap 0");
-        assert_eq!(count_diff_pixels(&f0.bgra, &snap0.bgra), 0);
-
-        let png0 = client
-            .frame_png(ObserveOptions::default())
-            .expect("GET /api/frame.png");
-        let (pw, ph, bgra0) = decode_to_bgra(&png0).expect("decode /api/frame.png");
-        assert_eq!((pw, ph), (4, 4));
-        assert_eq!(bgra0, f0.bgra);
-
-        client.step(1).expect("step 1");
-        let snap1 = bus.latest_frame().expect("snap 1");
-        assert_eq!(snap1.flip, 1);
-        let f1 = client
-            .wait_for_matching_frame(
-                &snap1.bgra,
-                snap1.pointer_pos,
-                snap1.pointer_shown,
-                1,
-                1,
-                Duration::from_secs(5),
-            )
-            .expect("wait_for_matching_frame flip 1");
-        assert_eq!(f1.kind, FRAME_FLAG_XOR_RLE_DELTA);
-        assert_eq!(count_diff_pixels(&f1.bgra, &snap1.bgra), 0);
-        assert_eq!(count_diff_pixels(&f0.bgra, &f1.bgra), 1);
-
-        // Exceed server STREAM_WRITE_TIMEOUT (2 s) while idle to prove draining WS stays alive.
-        thread::sleep(Duration::from_millis(2_300));
-        assert!(
-            !client.is_closed(),
-            "draining WS client must survive > STREAM_WRITE_TIMEOUT (2 s) idle without disconnect"
-        );
-
-        client
-            .act(&Action::Move {
-                x: 2,
-                y: 1,
-                glide_flips: 1,
-            })
-            .expect("typed act move");
-        let st_after_move = client.status().expect("GET /api/status");
-        let flip_after_move = st_after_move.as_object().unwrap()["status"]
-            .as_object()
-            .unwrap()["flip"]
-            .as_u64()
-            .expect("flip");
-        let snap_move = bus.latest_frame().expect("post-move snap");
-        let f_move = client
-            .wait_for_pixels(flip_after_move, &snap_move.bgra, Duration::from_secs(5))
-            .expect("wait_for_pixels after idle");
-        assert_eq!(count_diff_pixels(&f_move.bgra, &snap_move.bgra), 0);
-
-        client
-            .act_json(
-                r#"{"action":"key_hold","key":"Space","hold_flips":1,"wait":true,"auto_step":true}"#,
-            )
-            .expect("act_json key_hold");
-        client
-            .pipe(
-                "#lego-legacy-route 1\nflip +1 key Space down\n",
-                true,
-                false,
-            )
-            .expect("pipe route");
-        client.step(1).expect("step after pipe");
-        let snap_end = bus.latest_frame().expect("end snap");
-        let _ = client
-            .wait_for_pixels(snap_end.flip, &snap_end.bgra, Duration::from_secs(5))
-            .expect("wait_for_pixels end");
-
-        let (keyframes, deltas) = client.counts();
-        assert!(
-            keyframes >= 1 && deltas >= 1,
-            "expected keyframes >= 1 && deltas >= 1, got ({keyframes}, {deltas})"
-        );
-    }
-
-    #[test]
-    fn in_process_rig_and_client_clean_up_on_panic() {
-        let scratch = create_rig_scratch("spectator-panic").expect("scratch");
-        let scratch_check = scratch.clone();
-        let addr_slot: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-        let addr_for_panic = Arc::clone(&addr_slot);
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let rig = stub_rig(20, scratch);
-            *addr_for_panic.lock().unwrap() = Some(rig.addr());
-            let bus = rig.bus().unwrap();
-            let _ = bus.wait_until_paused(Some(Duration::from_secs(5)));
-            let client = rig.connect().expect("connect WS");
-            let _ = client
-                .wait_for_any_frame(Duration::from_secs(5))
-                .expect("first frame");
-            panic!("intentional test panic to prove Drop cleanup");
-        }));
-        assert!(panicked.is_err(), "closure must panic");
-        assert!(
-            !scratch_check.exists(),
-            "rig-owned scratch dir must be deleted during panic unwind"
-        );
-        let addr = addr_slot.lock().unwrap().expect("captured addr");
-        assert!(
-            TcpStream::connect(addr).is_err(),
-            "loopback HTTP server must be stopped and port closed after Drop"
-        );
-    }
-
-    #[test]
-    fn in_process_default_stub_runs_and_cleans_owned_scratch() {
-        let cli = Cli {
-            stub: true,
-            ..Cli::default()
-        };
-        let rig = ControlRig::in_process(&Title::STUB, cli, 100_000).expect("in_process stub");
-        assert!(rig.data_root().is_some());
-        let bus = rig.bus().expect("bus");
-        let paused = bus.wait_until_paused(Some(Duration::from_secs(5)));
-        assert!(paused.paused && paused.flip == Some(0));
-        let client = rig.connect().expect("connect");
-        let frame = client
-            .wait_for_any_frame(Duration::from_secs(5))
-            .expect("stub frame 0");
-        assert_eq!(frame.flip, 0);
-        assert_eq!((frame.width, frame.height), (4, 4));
-    }
-
-    #[test]
-    fn spawn_binary_cleans_up_data_root_on_early_exit() {
-        let data_root = create_rig_scratch("spectator-spawn-fail").expect("scratch");
-        let missing = data_root.join("does-not-exist-binary");
-        let err = ControlRig::spawn_binary(&missing, &data_root, &[])
-            .err()
-            .expect("missing binary must fail");
-        assert!(err.contains("spawn"), "unexpected error: {err}");
-        assert!(
-            !data_root.exists(),
-            "data_root must be removed when spawn_binary fails"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn spawn_binary_parses_control_url_drains_stderr_and_cleans_up_on_drop() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let script_dir = create_rig_scratch("spectator-spawn-bin").expect("script dir");
-        let script = script_dir.join("fake-title.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n\
-             echo 'booting fake title...' >&2\n\
-             echo 'lego-legacy: control http://127.0.0.1:43210/' >&2\n\
-             echo 'extra stderr line' >&2\n\
-             exec sleep 30\n",
-        )
-        .expect("write fake binary");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake binary");
-
-        let data_root = create_rig_scratch("spectator-spawn-data").expect("data_root");
-        let data_root_check = data_root.clone();
-        {
-            let rig =
-                ControlRig::spawn_binary(&script, &data_root, &["--stub"]).expect("spawn_binary");
-            assert_eq!(rig.addr(), "127.0.0.1:43210".parse::<SocketAddr>().unwrap());
-            assert!(rig.bus().is_none(), "spawned rig has no in-process bus");
-            assert_eq!(rig.data_root(), Some(data_root_check.as_path()));
-            assert!(data_root_check.exists());
-        }
-        assert!(
-            !data_root_check.exists(),
-            "spawn_binary Drop must remove data_root after killing child"
-        );
-        let _ = std::fs::remove_dir_all(&script_dir);
-    }
 
     fn make_snap(
         w: u32,

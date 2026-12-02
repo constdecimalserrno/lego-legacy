@@ -387,7 +387,7 @@ pub fn service_flip_boundary(
 }
 
 #[cfg(test)]
-pub(crate) fn render_3x3_cursor_bgra(w: u32, h: u32, cx: i32, cy: i32) -> Vec<u8> {
+fn render_3x3_cursor_bgra(w: u32, h: u32, cx: i32, cy: i32) -> Vec<u8> {
     let mut bgra = vec![0x10u8; (w * h * 4) as usize];
     for dy in -1..=1 {
         for dx in -1..=1 {
@@ -403,7 +403,7 @@ pub(crate) fn render_3x3_cursor_bgra(w: u32, h: u32, cx: i32, cy: i32) -> Vec<u8
 }
 
 #[cfg(test)]
-pub(crate) fn find_green_cursor_centroid(bgra: &[u8], w: u32, h: u32) -> (i32, i32) {
+fn find_green_cursor_centroid(bgra: &[u8], w: u32, h: u32) -> (i32, i32) {
     let (mut sx, mut sy, mut n) = (0i64, 0i64, 0i64);
     for y in 0..h {
         for x in 0..w {
@@ -420,7 +420,7 @@ pub(crate) fn find_green_cursor_centroid(bgra: &[u8], w: u32, h: u32) -> (i32, i
 }
 
 #[cfg(test)]
-pub(crate) fn png_crosshair_red_center(png: &[u8]) -> (i32, i32) {
+fn png_crosshair_red_center(png: &[u8]) -> (i32, i32) {
     let (w, h, rgb) = crate::png::decode_png_to_rgb(png);
     for y in 0..h {
         for x in 0..w {

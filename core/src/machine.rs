@@ -95,7 +95,7 @@ pub struct Finish {
 
 /// Flip-boundary observer callback (#309, #313): serves read-only introspection
 /// as well as instant live `LLSNAP v2` snapshot/restore operations.
-pub(crate) type FlipObserver = Box<dyn Fn(&mut Machine, &mut dyn Host)>;
+pub type FlipObserver = Box<dyn Fn(&mut Machine, &mut dyn Host)>;
 
 /// The whole machine.
 pub struct Machine {
@@ -276,8 +276,8 @@ impl Machine {
         })
     }
 
-    /// Install a read-only flip-boundary observer (strictly outside guest state, #309).
-    pub(crate) fn set_flip_observer(&mut self, observer: FlipObserver) {
+    /// Install a flip-boundary observer (strictly outside guest state, #309, #313).
+    pub fn set_flip_observer(&mut self, observer: FlipObserver) {
         self.flip_observer = Some(observer);
     }
 
