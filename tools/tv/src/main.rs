@@ -3,7 +3,7 @@
 use lego_legacy_core::host::{headless::Headless, Host};
 use lego_tv::cli::{parse_args, ParsedCli, TvCli, USAGE};
 use lego_tv::playlist::PlaylistConfig;
-use lego_tv::runner::{run_stub_child, RunnerConfig};
+use lego_tv::runner::{ChildLauncher, RunnerConfig};
 use lego_tv::server::{ServerConfig, TvServer};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -19,13 +19,6 @@ fn main() -> ExitCode {
             println!("lego-tv {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(ParsedCli::StubChild(stub_cfg)) => match run_stub_child(&stub_cfg) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("lego-tv --stub-child: {err}");
-                ExitCode::FAILURE
-            }
-        },
         Ok(ParsedCli::Daemon(cli)) => run_daemon(cli),
         Err(err) => {
             eprintln!("lego-tv: {err}");
@@ -82,7 +75,6 @@ fn run_daemon(cli: TvCli) -> ExitCode {
         explicit_route: cli.route,
         channel: cli.channel,
         include_short: cli.include_short,
-        stub_mode: cli.stub,
         ..PlaylistConfig::default()
     };
 
@@ -95,9 +87,7 @@ fn run_daemon(cli: TvCli) -> ExitCode {
             Some(Duration::from_secs(cli.max_duration_secs))
         },
         local_audio: cli.local_audio,
-        stub_mode: cli.stub,
-        stub_exe: None,
-        stub_flip_delay_ms: 20,
+        child_launcher: ChildLauncher::real(),
         ephemeral_root: None,
     };
 

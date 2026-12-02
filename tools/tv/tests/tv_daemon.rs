@@ -1,59 +1,41 @@
-//! End-to-end loopback `--stub` integration tests for `lego-tv` (#461).
+//! End-to-end loopback integration tests for `lego-tv` (#461, #474).
 //!
-//! Spawns `CARGO_BIN_EXE_lego-tv --stub-child` (zero discs required) behind a
-//! real `TvServer` bound to `127.0.0.1:0` and verifies cycling, persistent
+//! Injects the test-only deterministic child simulator (`common::stub_child_launcher`)
+//! into a real `TvServer` bound to `127.0.0.1:0` and verifies cycling, persistent
 //! `/api/stream` + `/api/audio` WebSocket relays across channel switches, agent
 //! auto-claim, human takeover/release, session registry lifecycle, SSE events,
-//! and live playlist refresh.
+//! live playlist refresh, and that the shipped `lego-tv` binary contains zero
+//! stub flags or code (`PROG-045`).
 
+mod common;
+
+use common::{connect_ws, raw_http_call, read_ws_binary_frame, stub_child_launcher, ScratchDir};
 use lego_legacy_core::control::json::{parse_json, JsonValue};
 use lego_legacy_core::control::ws::{
-    decode_audio_frame, decode_binary_frame, websocket_accept_key, FRAME_FLAG_PNG_KEYFRAME,
-    OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
+    decode_audio_frame, decode_binary_frame, FRAME_FLAG_PNG_KEYFRAME,
 };
 use lego_legacy_core::png::decode_to_bgra;
 use lego_legacy_core::testkit::spectator::HttpClient;
 use lego_tv::playlist::{ChannelMode, PlaylistConfig, RunnableTitle};
 use lego_tv::runner::RunnerConfig;
 use lego_tv::server::{ServerConfig, TvServer};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-const WS_TEST_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const STUB_ENTRYPOINT: &str = "stub_child_process_entrypoint";
 
-/// RAII scratch directory guard ensuring cleanup even on early `?` error returns.
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new(label: &str) -> Result<Self, String> {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("lego-tv-it-{label}-{}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("create scratch {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
+/// Internal test-binary entrypoint spawned by [`common::stub_child_launcher`].
+#[test]
+#[ignore = "internal child simulator entrypoint spawned by tv_daemon tests"]
+fn stub_child_process_entrypoint() -> Result<(), String> {
+    common::run_stub_child_from_env()
 }
 
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn stub_bin_path() -> PathBuf {
+fn shipped_lego_tv_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lego-tv"))
 }
 
@@ -90,7 +72,6 @@ fn start_stub_tv(
         include_default_disk_roots: false,
         channel: ChannelMode::All,
         include_short: false,
-        stub_mode: true,
         runnable_override: Some(two_stub_titles()),
         bundled_routes: &[],
         ..PlaylistConfig::default()
@@ -100,9 +81,7 @@ fn start_stub_tv(
         linger,
         max_duration: None,
         local_audio: false,
-        stub_mode: true,
-        stub_exe: Some(stub_bin_path()),
-        stub_flip_delay_ms: flip_delay_ms,
+        child_launcher: stub_child_launcher(STUB_ENTRYPOINT, flip_delay_ms),
         ephemeral_root: Some(scratch.join("ephemeral")),
     };
     let cfg = ServerConfig {
@@ -141,138 +120,66 @@ fn wait_for_generation(
     }
 }
 
-fn connect_ws(addr: SocketAddr, path: &str) -> Result<BufReader<TcpStream>, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .map_err(|e| format!("WS connect {addr}{path}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {WS_TEST_KEY}\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    )
-    .map_err(|e| format!("write WS handshake {path}: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("flush WS handshake {path}: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .map_err(|e| format!("read WS status {path}: {e}"))?;
-    if !status.contains(" 101 ") {
-        return Err(format!("WS {path} expected 101, got: {}", status.trim()));
-    }
-    let expected = websocket_accept_key(WS_TEST_KEY);
-    let mut ok_accept = false;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read WS header {path}: {e}"))?;
-        if n == 0 {
-            return Err(format!("EOF during WS handshake {path}"));
-        }
-        let h = line.trim_end_matches(['\r', '\n']);
-        if h.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == expected {
-                ok_accept = true;
-            }
-        }
-    }
-    if !ok_accept {
-        return Err(format!("WS {path} missing valid Sec-WebSocket-Accept"));
-    }
-    Ok(reader)
+fn first_i16_le(pcm: &[u8]) -> Result<i16, String> {
+    let pair = pcm.get(0..2).ok_or("PCM payload shorter than 2 bytes")?;
+    let bytes: [u8; 2] = pair
+        .try_into()
+        .map_err(|_| "PCM header slice length mismatch".to_owned())?;
+    Ok(i16::from_le_bytes(bytes))
 }
 
-fn write_masked_pong(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
-    let len = payload.len().min(125);
-    let mask = [0x11u8, 0x22, 0x33, 0x44];
-    let mut out = Vec::with_capacity(6 + len);
-    out.push(0x80 | OPCODE_PONG);
-    out.push(0x80 | (len as u8));
-    out.extend_from_slice(&mask);
-    for (i, &b) in payload.iter().take(len).enumerate() {
-        out.push(b ^ mask[i & 3]);
-    }
-    stream.write_all(&out)?;
-    stream.flush()
-}
+#[test]
+fn shipped_lego_tv_binary_has_no_stub_flags_or_code() -> Result<(), String> {
+    let bin = shipped_lego_tv_bin();
 
-fn read_ws_binary_frame(
-    reader: &mut BufReader<TcpStream>,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let deadline = Instant::now() + timeout;
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(250)));
-    loop {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for WS binary frame".to_owned());
-        }
-        let mut hdr = [0u8; 2];
-        match reader.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(format!("WS read header failed: {e}")),
-        }
-        let opcode = hdr[0] & 0x0f;
-        let len7 = hdr[1] & 0x7f;
-        let len: usize = match len7 {
-            0..=125 => usize::from(len7),
-            126 => {
-                let mut b = [0u8; 2];
-                reader
-                    .read_exact(&mut b)
-                    .map_err(|e| format!("WS len16: {e}"))?;
-                usize::from(u16::from_be_bytes(b))
-            }
-            _ => {
-                let mut b = [0u8; 8];
-                reader
-                    .read_exact(&mut b)
-                    .map_err(|e| format!("WS len64: {e}"))?;
-                usize::try_from(u64::from_be_bytes(b)).map_err(|_| "WS len overflow".to_owned())?
-            }
-        };
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            reader
-                .read_exact(&mut payload)
-                .map_err(|e| format!("WS payload ({len}B): {e}"))?;
-        }
-        match opcode {
-            OPCODE_BINARY => return Ok(payload),
-            OPCODE_PING => {
-                let _ = write_masked_pong(reader.get_mut(), &payload);
-            }
-            OPCODE_PONG => {}
-            OPCODE_CLOSE => return Err("WS closed unexpectedly by server".to_owned()),
-            other => return Err(format!("unexpected WS opcode {other:#x}")),
-        }
+    for flag in ["--stub", "--stub-child"] {
+        let out = Command::new(&bin)
+            .arg(flag)
+            .output()
+            .map_err(|e| format!("run {} {flag}: {e}", bin.display()))?;
+        assert!(
+            !out.status.success(),
+            "expected `{flag}` to fail on shipped lego-tv binary, got status {}",
+            out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown argument"),
+            "expected stderr for `{flag}` to contain `unknown argument`, got:\n{stderr}"
+        );
     }
+
+    let help = Command::new(&bin)
+        .arg("--help")
+        .output()
+        .map_err(|e| format!("run {} --help: {e}", bin.display()))?;
+    assert!(
+        help.status.success(),
+        "expected `--help` to succeed, got {}",
+        help.status
+    );
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !help_stdout.contains("--stub"),
+        "`--help` must not advertise removed `--stub` flag:\n{help_stdout}"
+    );
+
+    let raw = std::fs::read(&bin).map_err(|e| format!("read {}: {e}", bin.display()))?;
+    for forbidden in [
+        b"--stub-child".as_slice(),
+        b"stub-child bind".as_slice(),
+        b"StubAudioHost".as_slice(),
+        b"run_stub_child".as_slice(),
+    ] {
+        let present = raw.windows(forbidden.len()).any(|w| w == forbidden);
+        assert!(
+            !present,
+            "shipped binary {} unexpectedly contains forbidden stub marker {:?}",
+            bin.display(),
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -400,18 +307,12 @@ fn persistent_stream_and_audio_ws_relays_survive_channel_switch() -> Result<(), 
     // (or produces PCM bytes distinct from segment 1's audio tag).
     let audio_deadline = Instant::now() + Duration::from_secs(8);
     let mut saw_seg2_audio = false;
-    let first_sample_a1 = pcm1
-        .get(0..2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-        .unwrap_or(0);
+    let first_sample_a1 = first_i16_le(pcm1)?;
     while Instant::now() < audio_deadline {
         let frame = read_ws_binary_frame(&mut audio_ws, Duration::from_secs(4))?;
         let (_, rate2, pcm2) = decode_audio_frame(&frame).ok_or("invalid relayed audio frame")?;
         assert_eq!(rate2, lego_legacy_core::sound::RATE);
-        let sample = pcm2
-            .get(0..2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .unwrap_or(0);
+        let sample = first_i16_le(pcm2)?;
         // Segment 1 and segment 2 emit distinct constant per-segment title audio tags in channel 0.
         if sample != first_sample_a1 {
             saw_seg2_audio = true;
@@ -938,38 +839,4 @@ fn free_play_agent_and_human_tune_launch_without_route_and_reject_non_ws_streams
 
     server.stop();
     Ok(())
-}
-
-fn raw_http_call(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-) -> Result<(u16, String, Vec<u8>), String> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .map_err(|e| format!("connect {addr}{path}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|e| format!("write {method} {path}: {e}"))?;
-    stream.flush().map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read {method} {path}: {e}"))?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("missing header separator on {method} {path}"))?;
-    let hdr_bytes = raw.get(..sep).ok_or("header slice out of range")?;
-    let body = raw.get(sep + 4..).unwrap_or_default().to_vec();
-    let hdr_str = String::from_utf8_lossy(hdr_bytes).into_owned();
-    let status = hdr_str
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("invalid HTTP status line: {hdr_str}"))?;
-    Ok((status, hdr_str, body))
 }

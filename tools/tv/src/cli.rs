@@ -30,7 +30,6 @@ usage: lego-tv [flags]
   --local-audio              also pass --audio to child title binaries for host speaker output
   --no-session-registry      skip writing ~/.local/state/lego-legacy/sessions/<pid>.json
   --open                     open the TV URL in the system default browser on startup
-  --stub                     run built-in deterministic stub child mode (no discs required)
   -V, --version              print version and exit
   -h, --help                 print this help and exit";
 
@@ -50,7 +49,6 @@ pub struct TvCli {
     pub local_audio: bool,
     pub no_session_registry: bool,
     pub open_browser: bool,
-    pub stub: bool,
 }
 
 impl Default for TvCli {
@@ -69,31 +67,6 @@ impl Default for TvCli {
             local_audio: false,
             no_session_registry: false,
             open_browser: false,
-            stub: false,
-        }
-    }
-}
-
-/// Internal `--stub-child` arguments used when `lego-tv --stub` spawns itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StubChildCli {
-    pub title_key: String,
-    pub control_bind: String,
-    pub route: Option<PathBuf>,
-    pub data_root: Option<PathBuf>,
-    pub pace_route: bool,
-    pub flip_delay_ms: u64,
-}
-
-impl Default for StubChildCli {
-    fn default() -> Self {
-        Self {
-            title_key: "stub".to_owned(),
-            control_bind: "127.0.0.1:0".to_owned(),
-            route: None,
-            data_root: None,
-            pace_route: true,
-            flip_delay_ms: 20,
         }
     }
 }
@@ -104,7 +77,6 @@ pub enum ParsedCli {
     Help,
     Version,
     Daemon(TvCli),
-    StubChild(StubChildCli),
 }
 
 fn parse_u64_flag(flag: &str, value: &str) -> Result<u64, String> {
@@ -148,9 +120,6 @@ where
     S: Into<String>,
 {
     let raw: Vec<String> = args.into_iter().map(Into::into).collect();
-    if raw.iter().any(|a| a == "--stub-child") {
-        return parse_stub_child_args(&raw).map(ParsedCli::StubChild);
-    }
 
     let mut cfg = TvCli::default();
     let mut i = 0usize;
@@ -216,54 +185,12 @@ where
             "--local-audio" => cfg.local_audio = true,
             "--no-session-registry" => cfg.no_session_registry = true,
             "--open" => cfg.open_browser = true,
-            "--stub" => cfg.stub = true,
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 1;
     }
 
     Ok(ParsedCli::Daemon(cfg))
-}
-
-fn parse_stub_child_args(raw: &[String]) -> Result<StubChildCli, String> {
-    let mut cfg = StubChildCli::default();
-    let mut i = 0usize;
-    while let Some(arg) = raw.get(i) {
-        let (flag, inline_val) = split_flag_eq(arg);
-        match flag {
-            "--stub-child" | "--headless" | "--no-session-registry" | "--audio" => {}
-            "--pace-route" => cfg.pace_route = true,
-            "--control-mode" => {
-                let _ = next_flag_value(raw, &mut i, "--control-mode", inline_val)?;
-            }
-            "--control" => {
-                cfg.control_bind = next_flag_value(raw, &mut i, "--control", inline_val)?;
-            }
-            "--route" => {
-                cfg.route = Some(PathBuf::from(next_flag_value(
-                    raw, &mut i, "--route", inline_val,
-                )?));
-            }
-            "--data-root" => {
-                cfg.data_root = Some(PathBuf::from(next_flag_value(
-                    raw,
-                    &mut i,
-                    "--data-root",
-                    inline_val,
-                )?));
-            }
-            "--stub-title" => {
-                cfg.title_key = next_flag_value(raw, &mut i, "--stub-title", inline_val)?;
-            }
-            "--stub-flip-delay-ms" => {
-                let v = next_flag_value(raw, &mut i, "--stub-flip-delay-ms", inline_val)?;
-                cfg.flip_delay_ms = parse_u64_flag("--stub-flip-delay-ms", &v)?;
-            }
-            other => return Err(format!("unknown --stub-child argument `{other}`")),
-        }
-        i += 1;
-    }
-    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -299,7 +226,6 @@ mod tests {
             "--local-audio",
             "--no-session-registry",
             "--open",
-            "--stub",
         ])?;
         assert_eq!(
             parsed,
@@ -317,7 +243,6 @@ mod tests {
                 local_audio: true,
                 no_session_registry: true,
                 open_browser: true,
-                stub: true,
             })
         );
         Ok(())
@@ -335,6 +260,23 @@ mod tests {
         assert!(parse_args(["--channel", "turbo"]).is_err());
         assert!(parse_args(["--linger-secs", "-1"]).is_err());
         assert!(parse_args(["--routes-dir"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_removed_stub_flags() -> Result<(), String> {
+        for flag in ["--stub", "--stub-child"] {
+            let err = match parse_args([flag]) {
+                Ok(parsed) => {
+                    return Err(format!("expected `{flag}` to be rejected, got {parsed:?}"));
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("unknown argument"),
+                "expected `unknown argument` for `{flag}`, got `{err}`"
+            );
+        }
         Ok(())
     }
 }

@@ -1,22 +1,10 @@
-//! Child process supervisor, ephemeral `--data-root` lifecycle, atomic session
-//! registry, and built-in deterministic `--stub-child` mode for `lego-tv` (#461).
+//! Child process supervisor, ephemeral `--data-root` lifecycle, and atomic
+//! session registry for `lego-tv` (#461, #474).
 
-use crate::cli::StubChildCli;
 use crate::playlist::{build_playlist, PlaylistConfig, RouteSource};
 use crate::proxy::{apply_child_mode_effect, child_get_json, child_post_json};
 use crate::state::{ChildModeEffect, SharedState, TuneTarget, TvMode, TvState};
-use lego_legacy_catalog::TITLES;
-use lego_legacy_core::cli::Trace;
 use lego_legacy_core::control::json::{write_json_str, JsonValue};
-use lego_legacy_core::control::{
-    ControlBus, ControlConfig, ControlHost, ExecMode, HttpContext, HttpServer, InputOwner,
-};
-use lego_legacy_core::guest::GuestMem;
-use lego_legacy_core::host::{headless::Headless, Frame, Host, HostError, Input, Mapping};
-use lego_legacy_core::machine::Machine;
-use lego_legacy_core::route::Route;
-use lego_legacy_core::runlog::RunLog;
-use lego_legacy_core::{stub, Title};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader};
 use std::net::SocketAddr;
@@ -156,6 +144,107 @@ impl Drop for SessionRegistry {
     }
 }
 
+/// Parameters passed to a [`ChildLauncher`] when spawning one title segment.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildSpawnSpec<'a> {
+    pub title_key: &'a str,
+    pub route_path: Option<&'a Path>,
+    pub ephemeral_dir: &'a Path,
+    pub runs_dir: &'a Path,
+    pub local_audio: bool,
+    pub data_dir: Option<&'a Path>,
+}
+
+type ChildLaunchFn = dyn Fn(&ChildSpawnSpec<'_>) -> Result<Command, String> + Send + Sync;
+
+/// Constructor-injected strategy for building a segment child [`Command`].
+///
+/// Defaults to [`ChildLauncher::real`], which launches the real sibling
+/// `<title_key>` binary. Integration tests inject a test-only simulator via
+/// [`ChildLauncher::custom`] so zero stub code ships in `lego-tv` (`PROG-045`).
+#[derive(Clone)]
+pub struct ChildLauncher {
+    inner: Option<Arc<ChildLaunchFn>>,
+}
+
+impl ChildLauncher {
+    /// Default launcher that runs the real sibling title binary.
+    #[must_use]
+    pub fn real() -> Self {
+        Self { inner: None }
+    }
+
+    /// Custom launcher callback (used by integration tests).
+    #[must_use]
+    pub fn custom<F>(f: F) -> Self
+    where
+        F: Fn(&ChildSpawnSpec<'_>) -> Result<Command, String> + Send + Sync + 'static,
+    {
+        Self {
+            inner: Some(Arc::new(f)),
+        }
+    }
+
+    /// Build the child [`Command`] for `spec`.
+    ///
+    /// # Errors
+    /// Propagates any error returned by the configured launcher callback.
+    pub fn build(&self, spec: &ChildSpawnSpec<'_>) -> Result<Command, String> {
+        match &self.inner {
+            Some(f) => f(spec),
+            None => real_title_command(spec),
+        }
+    }
+}
+
+impl Default for ChildLauncher {
+    fn default() -> Self {
+        Self::real()
+    }
+}
+
+impl std::fmt::Debug for ChildLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            Some(_) => f.write_str("ChildLauncher::Custom(<fn>)"),
+            None => f.write_str("ChildLauncher::Real"),
+        }
+    }
+}
+
+/// Build the standard [`Command`] that launches a real `<title_key>` binary
+/// under the headless live control plane.
+///
+/// # Errors
+/// Returns `Ok` for all valid specs; signature matches [`ChildLauncher::custom`]
+/// so callers can compose or wrap real title launches uniformly.
+pub fn real_title_command(spec: &ChildSpawnSpec<'_>) -> Result<Command, String> {
+    let program = resolve_title_binary(spec.title_key);
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "--headless",
+        "--control",
+        "127.0.0.1:0",
+        "--control-mode",
+        "live",
+        "--no-session-registry",
+    ])
+    .arg("--data-root")
+    .arg(spec.ephemeral_dir)
+    .env("LEGO_LEGACY_RUNS", spec.runs_dir);
+
+    if let Some(rp) = spec.route_path {
+        cmd.arg("--pace-route").arg("--route").arg(rp);
+    }
+    if spec.local_audio {
+        cmd.arg("--audio");
+    }
+    if let Some(data_dir) = spec.data_dir {
+        cmd.env("LEGO_LEGACY_GAME_DATA", data_dir);
+    }
+    Ok(cmd)
+}
+
 /// Configuration for the child supervisor.
 #[derive(Clone, Debug)]
 pub struct RunnerConfig {
@@ -163,11 +252,7 @@ pub struct RunnerConfig {
     pub linger: Duration,
     pub max_duration: Option<Duration>,
     pub local_audio: bool,
-    pub stub_mode: bool,
-    /// Optional explicit binary path for `--stub-child` (defaults to `current_exe()`).
-    pub stub_exe: Option<PathBuf>,
-    /// Per-flip delay in milliseconds for `--stub-child` (default 20ms).
-    pub stub_flip_delay_ms: u64,
+    pub child_launcher: ChildLauncher,
     /// Optional root directory for ephemeral `--data-root` segment directories.
     pub ephemeral_root: Option<PathBuf>,
 }
@@ -179,9 +264,7 @@ impl Default for RunnerConfig {
             linger: Duration::from_secs(8),
             max_duration: Some(Duration::from_secs(600)),
             local_audio: false,
-            stub_mode: false,
-            stub_exe: None,
-            stub_flip_delay_ms: 20,
+            child_launcher: ChildLauncher::real(),
             ephemeral_root: None,
         }
     }
@@ -207,8 +290,9 @@ pub enum SupervisorCmd {
     Shutdown,
 }
 
-/// Resolve `<title_key>` binary beside `current_exe()`, in `CARGO_TARGET_DIR/release`,
-/// in `play-kit/`, or on `PATH`.
+/// Resolve `<title_key>` binary beside `current_exe()`, in its parent profile
+/// directory when running under `deps/`, in `CARGO_TARGET_DIR/release`, in
+/// `play-kit/`, or on `PATH`.
 #[must_use]
 pub fn resolve_title_binary(title_key: &str) -> PathBuf {
     let bin_name = format!("{title_key}{}", std::env::consts::EXE_SUFFIX);
@@ -219,6 +303,12 @@ pub fn resolve_title_binary(title_key: &str) -> PathBuf {
                 return beside;
             }
             if let Some(parent) = dir.parent() {
+                if dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+                    let in_profile = parent.join(&bin_name);
+                    if in_profile.is_file() {
+                        return in_profile;
+                    }
+                }
                 let kit = parent.join("play-kit").join(&bin_name);
                 if kit.is_file() {
                     return kit;
@@ -324,51 +414,25 @@ impl ManagedChild {
         };
 
         let runs_dir = ephemeral_dir.join("runs");
-        let mut cmd = if config.stub_mode {
-            let exe = match &config.stub_exe {
-                Some(p) => p.clone(),
-                None => std::env::current_exe().map_err(|e| {
-                    let _ = std::fs::remove_dir_all(&ephemeral_dir);
-                    format!("locate current_exe for --stub-child: {e}")
-                })?,
-            };
-            let mut c = Command::new(&exe);
-            c.arg("--stub-child")
-                .arg("--stub-title")
-                .arg(title_key)
-                .arg("--stub-flip-delay-ms")
-                .arg(config.stub_flip_delay_ms.to_string());
-            c
-        } else {
-            let program = resolve_title_binary(title_key);
-            Command::new(program)
+        let spec = ChildSpawnSpec {
+            title_key,
+            route_path: route_path.as_deref(),
+            ephemeral_dir: &ephemeral_dir,
+            runs_dir: &runs_dir,
+            local_audio: config.local_audio,
+            data_dir: config.playlist_config.data_dir.as_deref(),
+        };
+        let mut cmd = match config.child_launcher.build(&spec) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&ephemeral_dir);
+                return Err(err);
+            }
         };
 
-        cmd.args([
-            "--headless",
-            "--control",
-            "127.0.0.1:0",
-            "--control-mode",
-            "live",
-            "--no-session-registry",
-        ])
-        .arg("--data-root")
-        .arg(&ephemeral_dir)
-        .env("LEGO_LEGACY_RUNS", &runs_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        if let Some(rp) = &route_path {
-            cmd.arg("--pace-route").arg("--route").arg(rp);
-        }
-
-        if config.local_audio {
-            cmd.arg("--audio");
-        }
-        if let Some(data_dir) = &config.playlist_config.data_dir {
-            cmd.env("LEGO_LEGACY_GAME_DATA", data_dir);
-        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| {
             let _ = std::fs::remove_dir_all(&ephemeral_dir);
@@ -1073,146 +1137,6 @@ fn run_supervisor_loop(
     if let Some(mut seg) = active.take() {
         seg.child.stop();
     }
-}
-
-/// Deterministic x86 stub program that loops presenting mutated pixels until closed.
-fn looping_stub_program(seed: u32) -> Vec<u8> {
-    let mut code = Vec::with_capacity(24);
-    code.push(0xb8); // mov eax, seed
-    code.extend_from_slice(&seed.to_le_bytes());
-    // loop (offset 5):
-    code.extend_from_slice(&[0xa3, 0x00, 0x00, 0x10, 0x00]); // mov [0x100000], eax
-    code.extend_from_slice(&[0xa3, 0x04, 0x00, 0x10, 0x00]); // mov [0x100004], eax
-    code.extend_from_slice(&[0xcd, stub::INT_PRESENT]); // int 0x20
-    code.extend_from_slice(&[0x05, 0x07, 0x03, 0x01, 0x00]); // add eax, 0x00010307
-    code.extend_from_slice(&[0xeb, (-19i8) as u8]); // jmp short loop (offset 5)
-    code
-}
-
-fn fnv1a_u32(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in bytes {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
-}
-
-struct StubAudioHost {
-    inner: Headless,
-    bus: ControlBus,
-    audio_tag: i16,
-    audio_flip_seq: u32,
-    flip_delay: Duration,
-}
-
-impl Host for StubAudioHost {
-    fn present(&mut self, frame: &Frame<'_>) {
-        self.inner.present(frame);
-        self.audio_flip_seq = self.audio_flip_seq.saturating_add(1);
-        let mut samples = [0i16; 64];
-        for (idx, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            pair[0] = self.audio_tag;
-            pair[1] = (self.audio_flip_seq as i16).wrapping_add(idx as i16);
-        }
-        self.bus.push_audio(&samples);
-        if !self.flip_delay.is_zero() && self.inner.closes() == 0 && !self.bus.status().finished {
-            thread::sleep(self.flip_delay);
-        }
-    }
-
-    fn poll_input(&mut self, flip: u64) -> Vec<Input> {
-        self.inner.poll_input(flip)
-    }
-
-    fn audio(&mut self, samples: &[i16]) {
-        self.inner.audio(samples);
-    }
-
-    fn map(&mut self, len: usize) -> Result<Mapping, HostError> {
-        self.inner.map(len)
-    }
-}
-
-/// Run the built-in deterministic `--stub-child` emulator server for disc-less
-/// `lego-tv --stub` operation and loopback integration tests (#461).
-///
-/// # Errors
-/// Returns an error if the control server, stub machine, or route fails to initialize.
-pub fn run_stub_child(cfg: &StubChildCli) -> Result<(), String> {
-    let title: &'static Title = TITLES
-        .iter()
-        .copied()
-        .find(|t| t.key.eq_ignore_ascii_case(&cfg.title_key))
-        .unwrap_or(&Title::STUB);
-
-    let mut seed_input = cfg.title_key.as_bytes().to_vec();
-    if let Some(rp) = &cfg.route {
-        seed_input.extend_from_slice(rp.to_string_lossy().as_bytes());
-    }
-    let seed = fnv1a_u32(&seed_input) | 0xff00_0000;
-    let audio_tag = ((seed & 0x7fff) as i16).max(1);
-
-    let config = ControlConfig {
-        title,
-        mode: ExecMode::Live,
-        owner: InputOwner::Agent,
-        start_paused: false,
-        step_uncapped: true,
-        pace: 1.0,
-        pace_route: cfg.pace_route,
-    };
-
-    let bus = ControlBus::new(config);
-    bus.set_machine_attached(true);
-
-    let mut inner = Headless::new();
-    inner.discard_history();
-    let stub_host = StubAudioHost {
-        inner,
-        bus: bus.clone(),
-        audio_tag,
-        audio_flip_seq: 0,
-        flip_delay: Duration::from_millis(cfg.flip_delay_ms),
-    };
-    let mut control = ControlHost::with_bus(stub_host, bus.clone());
-
-    let http_ctx = Arc::new(HttpContext::new(bus, None));
-    let mut server = HttpServer::start(&cfg.control_bind, http_ctx)
-        .map_err(|e| format!("stub-child bind {}: {e}", cfg.control_bind))?;
-    eprintln!("lego-legacy: control-url {}", server.url());
-
-    let mut log = RunLog::create(title.key, Trace::Off)
-        .map_err(|e| format!("stub-child create run log: {e}"))?;
-    let mut machine =
-        Machine::new(title, &mut control).map_err(|e| format!("stub-child Machine::new: {e}"))?;
-    machine
-        .load_stub()
-        .map_err(|e| format!("stub-child load_stub: {e}"))?;
-
-    let prog = looping_stub_program(seed);
-    machine
-        .arena
-        .write(stub::ENTRY, &prog)
-        .map_err(|e| format!("stub-child write program: {e}"))?;
-
-    if let Some(route_path) = &cfg.route {
-        let route = Route::load(route_path)?;
-        machine.route = Some(route);
-    }
-    machine.recording = Some(Route::new());
-
-    if let Some(data_root) = &cfg.data_root {
-        let _ = machine
-            .set_profile(data_root.join("profile"))
-            .map_err(|e| format!("stub-child set_profile: {e}"))?;
-    }
-
-    let finish = machine.run(&mut control, &mut log, u64::MAX);
-    let digest = machine.state_digest();
-    control.mark_finished(&finish, &digest);
-    server.stop();
-    Ok(())
 }
 
 #[cfg(test)]

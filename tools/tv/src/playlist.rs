@@ -100,7 +100,6 @@ pub struct PlaylistConfig {
     pub explicit_route: Option<PathBuf>,
     pub channel: ChannelMode,
     pub include_short: bool,
-    pub stub_mode: bool,
     /// Optional explicit runnable title list (bypasses disc probing for tests).
     pub runnable_override: Option<Vec<RunnableTitle>>,
     /// Optional custom bundled routes slice (defaults to `BUNDLED_ROUTES`).
@@ -119,7 +118,6 @@ impl Default for PlaylistConfig {
             explicit_route: None,
             channel: ChannelMode::All,
             include_short: false,
-            stub_mode: false,
             runnable_override: None,
             bundled_routes: BUNDLED_ROUTES,
             shuffle_seed: None,
@@ -245,15 +243,6 @@ pub fn parse_route_stats(text: &str) -> Result<RouteStats, String> {
 pub fn discover_runnable_titles(config: &PlaylistConfig) -> Vec<RunnableTitle> {
     if let Some(override_titles) = &config.runnable_override {
         return override_titles.clone();
-    }
-    if config.stub_mode {
-        return TITLES
-            .iter()
-            .map(|t| RunnableTitle {
-                key: t.key.to_owned(),
-                name: t.name.to_owned(),
-            })
-            .collect();
     }
     TITLES
         .iter()
