@@ -3,7 +3,8 @@
 
 use crate::playlist::{build_playlist, ChannelMode};
 use crate::proxy::{
-    apply_child_mode_effect, forward_http_to_child, is_agent_mutating_request, serve_ws_relay,
+    apply_child_mode_effect_via, forward_http_via, is_agent_mutating_request, serve_ws_relay,
+    ChildHttpTransport, RealHttpTransport,
 };
 use crate::runner::{
     resolve_session_dir, RunnerConfig, SessionRegistry, SupervisorCmd, SupervisorHandle,
@@ -500,13 +501,15 @@ fn parse_optional_json_object(body: &[u8]) -> Result<BTreeMap<String, JsonValue>
     }
 }
 
-fn call_supervisor(
-    tx: &mpsc::Sender<SupervisorCmd>,
+fn call_supervisor_with<F>(
+    send_supervisor: F,
     build: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> SupervisorCmd,
-) -> Result<(), HttpResponse> {
+) -> Result<(), HttpResponse>
+where
+    F: FnOnce(SupervisorCmd) -> Result<(), HttpResponse>,
+{
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    tx.send(build(reply_tx))
-        .map_err(|_| HttpResponse::error_json(503, "supervisor is shutting down"))?;
+    send_supervisor(build(reply_tx))?;
     match reply_rx.recv_timeout(SUPERVISOR_CMD_TIMEOUT) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(HttpResponse::error_json(503, &e)),
@@ -517,25 +520,37 @@ fn call_supervisor(
     }
 }
 
-fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
+/// Dispatch one `/api/tv/*` control request using an injected child HTTP
+/// transport, monotonic millisecond timestamp, and supervisor command sender.
+pub fn dispatch_tv_api_with<T, F>(
+    req: &ParsedRequest,
+    state: &SharedState,
+    transport: &T,
+    now_ms: u64,
+    send_supervisor: F,
+) -> HttpResponse
+where
+    T: ChildHttpTransport + ?Sized,
+    F: FnOnce(SupervisorCmd) -> Result<(), HttpResponse>,
+{
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/tv/status") => HttpResponse::json(200, ctx.state.status_json()),
-        ("GET", "/api/tv/playlist") => HttpResponse::json(200, ctx.state.playlist_json()),
+        ("GET", "/api/tv/status") => HttpResponse::json(200, state.status_json_at(now_ms)),
+        ("GET", "/api/tv/playlist") => HttpResponse::json(200, state.playlist_json()),
         ("POST", "/api/tv/next") => {
             if let Err(resp) =
-                call_supervisor(&ctx.supervisor_tx, |reply| SupervisorCmd::Next { reply })
+                call_supervisor_with(send_supervisor, |reply| SupervisorCmd::Next { reply })
             {
                 return resp;
             }
-            HttpResponse::json(200, ctx.state.status_json())
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/prev") => {
             if let Err(resp) =
-                call_supervisor(&ctx.supervisor_tx, |reply| SupervisorCmd::Prev { reply })
+                call_supervisor_with(send_supervisor, |reply| SupervisorCmd::Prev { reply })
             {
                 return resp;
             }
-            HttpResponse::json(200, ctx.state.status_json())
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/tune") => {
             let obj = match parse_optional_json_object(&req.body) {
@@ -566,14 +581,12 @@ fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
                 Some(JsonValue::Bool(b)) => Some(*b),
                 Some(_) => return HttpResponse::error_json(400, "`human` must be a boolean"),
             };
-            let target = match ctx
-                .state
-                .read(|s| s.find_tune_target(index, title, route, agent, human))
+            let target = match state.read(|s| s.find_tune_target(index, title, route, agent, human))
             {
                 Ok(t) => t,
                 Err(e) => return HttpResponse::error_json(404, &e),
             };
-            if let Err(resp) = call_supervisor(&ctx.supervisor_tx, |reply| SupervisorCmd::Tune {
+            if let Err(resp) = call_supervisor_with(send_supervisor, |reply| SupervisorCmd::Tune {
                 target,
                 agent,
                 human,
@@ -581,32 +594,36 @@ fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
             }) {
                 return resp;
             }
-            HttpResponse::json(200, ctx.state.status_json())
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/takeover") => {
             // Confirm child takeover BEFORE committing Human mode so a child failure never poisons state.
-            if let (_, Some(addr)) = ctx.state.active_child() {
-                if let Err(e) = apply_child_mode_effect(addr, ChildModeEffect::HumanTakeover) {
+            if let (_, Some(addr)) = state.active_child() {
+                if let Err(e) =
+                    apply_child_mode_effect_via(transport, addr, ChildModeEffect::HumanTakeover)
+                {
                     return HttpResponse::error_json(503, &format!("child takeover failed: {e}"));
                 }
             }
-            ctx.state.write(|s| {
+            state.write(|s| {
                 let _ = s.human_takeover();
                 if let Some(np) = &mut s.now_playing {
                     np.route_active = false;
                 }
             });
-            HttpResponse::json(200, ctx.state.status_json())
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/release") => {
-            ctx.state.write(|s| s.human_release(Instant::now()));
-            HttpResponse::json(200, ctx.state.status_json())
+            state.write(|s| s.human_release(now_ms));
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/agent/claim") => {
-            let needs_abort = ctx.state.read(|s| s.mode == TvMode::Script);
+            let needs_abort = state.read(|s| s.mode == TvMode::Script);
             if needs_abort {
-                if let (_, Some(addr)) = ctx.state.active_child() {
-                    if let Err(e) = apply_child_mode_effect(addr, ChildModeEffect::AbortRoute) {
+                if let (_, Some(addr)) = state.active_child() {
+                    if let Err(e) =
+                        apply_child_mode_effect_via(transport, addr, ChildModeEffect::AbortRoute)
+                    {
                         return HttpResponse::error_json(
                             503,
                             &format!("child agent claim abort_route failed: {e}"),
@@ -614,19 +631,19 @@ fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
                     }
                 }
             }
-            ctx.state.write(|s| {
-                let _ = s.claim_agent(Instant::now());
+            state.write(|s| {
+                let _ = s.claim_agent(now_ms);
                 if needs_abort {
                     if let Some(np) = &mut s.now_playing {
                         np.route_active = false;
                     }
                 }
             });
-            HttpResponse::json(200, ctx.state.status_json())
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/agent/release") => {
-            ctx.state.write(TvState::release_agent);
-            HttpResponse::json(200, ctx.state.status_json())
+            state.write(TvState::release_agent);
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/shuffle") => {
             let obj = match parse_optional_json_object(&req.body) {
@@ -638,8 +655,8 @@ fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
                 Some(JsonValue::Bool(b)) => Some(*b),
                 Some(_) => return HttpResponse::error_json(400, "`enabled` must be a boolean"),
             };
-            ctx.state.write(|s| s.set_shuffle(enabled));
-            HttpResponse::json(200, ctx.state.status_json())
+            state.write(|s| s.set_shuffle(enabled));
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/pause-cycle") => {
             let obj = match parse_optional_json_object(&req.body) {
@@ -651,32 +668,60 @@ fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
                 Some(JsonValue::Bool(b)) => Some(*b),
                 Some(_) => return HttpResponse::error_json(400, "`paused` must be a boolean"),
             };
-            ctx.state.write(|s| s.set_cycle_paused(paused));
-            HttpResponse::json(200, ctx.state.status_json())
+            state.write(|s| s.set_cycle_paused(paused));
+            HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/refresh-playlist") => {
-            if let Err(resp) = call_supervisor(&ctx.supervisor_tx, |reply| {
+            if let Err(resp) = call_supervisor_with(send_supervisor, |reply| {
                 SupervisorCmd::RefreshPlaylist { reply }
             }) {
                 return resp;
             }
-            HttpResponse::json(200, ctx.state.playlist_json())
+            HttpResponse::json(200, state.playlist_json())
         }
         _ => HttpResponse::error_json(404, &format!("no route for {} {}", req.method, req.path)),
     }
 }
 
-fn handle_proxy_http(req: &ParsedRequest, ctx: &ServerContext, stream: &mut TcpStream) {
-    let (_, maybe_addr) = ctx.state.active_child();
+fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
+    dispatch_tv_api_with(
+        req,
+        &ctx.state,
+        &RealHttpTransport,
+        ctx.state.now_ms(),
+        |cmd| {
+            ctx.supervisor_tx
+                .send(cmd)
+                .map_err(|_| HttpResponse::error_json(503, "supervisor is shutting down"))
+        },
+    )
+}
+
+/// Proxy one standard `/api/*` request through `transport` and write the raw
+/// HTTP/1.1 response to `stream`, auto-claiming `Agent` mode on non-human
+/// mutating requests.
+pub fn handle_proxy_http_with<T, W>(
+    req: &ParsedRequest,
+    state: &SharedState,
+    transport: &T,
+    now_ms: u64,
+    stream: &mut W,
+) where
+    T: ChildHttpTransport + ?Sized,
+    W: Write + ?Sized,
+{
+    let (_, maybe_addr) = state.active_child();
     let Some(child_addr) = maybe_addr else {
         let _ = HttpResponse::error_json(503, "no active child").write_to(stream);
         return;
     };
 
     if is_agent_mutating_request(&req.method, &req.path, &req.body) {
-        let needs_abort = ctx.state.read(|s| s.mode == TvMode::Script);
+        let needs_abort = state.read(|s| s.mode == TvMode::Script);
         if needs_abort {
-            if let Err(e) = apply_child_mode_effect(child_addr, ChildModeEffect::AbortRoute) {
+            if let Err(e) =
+                apply_child_mode_effect_via(transport, child_addr, ChildModeEffect::AbortRoute)
+            {
                 let _ = HttpResponse::error_json(
                     503,
                     &format!("failed to abort active route on agent claim: {e}"),
@@ -685,8 +730,8 @@ fn handle_proxy_http(req: &ParsedRequest, ctx: &ServerContext, stream: &mut TcpS
                 return;
             }
         }
-        ctx.state.write(|s| {
-            let _ = s.claim_agent(Instant::now());
+        state.write(|s| {
+            let _ = s.claim_agent(now_ms);
             if needs_abort {
                 if let Some(np) = &mut s.now_playing {
                     np.route_active = false;
@@ -695,7 +740,8 @@ fn handle_proxy_http(req: &ParsedRequest, ctx: &ServerContext, stream: &mut TcpS
         });
     }
 
-    match forward_http_to_child(
+    match forward_http_via(
+        transport,
         child_addr,
         &req.method,
         &req.raw_target,
@@ -711,6 +757,16 @@ fn handle_proxy_http(req: &ParsedRequest, ctx: &ServerContext, stream: &mut TcpS
                 HttpResponse::error_json(503, &format!("child unavailable: {e}")).write_to(stream);
         }
     }
+}
+
+fn handle_proxy_http(req: &ParsedRequest, ctx: &ServerContext, stream: &mut TcpStream) {
+    handle_proxy_http_with(
+        req,
+        &ctx.state,
+        &RealHttpTransport,
+        ctx.state.now_ms(),
+        stream,
+    );
 }
 
 fn peer_still_connected(stream: &mut TcpStream) -> bool {
