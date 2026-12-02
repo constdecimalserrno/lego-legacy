@@ -229,7 +229,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn title_guide_serializes_valid_json_and_declares_calibrated_metadata() {
+    fn title_guide_serializes_valid_json_and_declares_calibrated_metadata() -> Result<(), String> {
         assert!(!LEGO_STUNT_RALLY.guide.is_empty());
         const { assert!(!LEGO_STUNT_RALLY.guide.escape_quits) };
         assert_eq!(LEGO_STUNT_RALLY.guide.resolution, (640, 480));
@@ -242,57 +242,109 @@ mod tests {
             }
         );
 
-        let meta = parse_json(&format_meta_json(&LEGO_STUNT_RALLY)).expect("valid meta JSON");
-        let meta_obj = meta.as_object().expect("meta object");
-        assert_eq!(meta_obj["ok"].as_bool(), Some(true));
-        assert_eq!(meta_obj["title"].as_str(), Some("lego-stunt-rally"));
-        let declared = meta_obj["declared"].as_object().expect("declared object");
-        assert_eq!(declared["megabytes"].as_u64(), Some(128));
-        assert_eq!(declared["joliet"].as_bool(), Some(true));
-        assert_eq!(declared["floppy"].as_bool(), Some(false));
-        let speed = meta_obj["pointer_speed"]
-            .as_array()
-            .expect("pointer_speed array");
-        assert!((speed[0].as_f64().expect("speed x") - 1.0).abs() < 1e-9);
-        assert!((speed[1].as_f64().expect("speed y") - 1.0).abs() < 1e-9);
-
-        let guide_json = meta_obj["guide"].as_object().expect("guide object");
+        let meta = parse_json(&format_meta_json(&LEGO_STUNT_RALLY))
+            .map_err(|e| format!("valid meta JSON: {e}"))?;
+        let meta_obj = meta
+            .as_object()
+            .ok_or_else(|| "meta JSON must be an object".to_owned())?;
+        assert_eq!(meta_obj.get("ok").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
-            guide_json["display_name"].as_str(),
+            meta_obj.get("title").and_then(|v| v.as_str()),
+            Some("lego-stunt-rally")
+        );
+        let declared = meta_obj
+            .get("declared")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "meta JSON missing declared object".to_owned())?;
+        assert_eq!(
+            declared.get("megabytes").and_then(|v| v.as_u64()),
+            Some(128)
+        );
+        assert_eq!(declared.get("joliet").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            declared.get("floppy").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let speed = meta_obj
+            .get("pointer_speed")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "meta JSON missing pointer_speed array".to_owned())?;
+        let speed_x = speed
+            .first()
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "meta JSON missing pointer_speed[0] f64".to_owned())?;
+        let speed_y = speed
+            .get(1)
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "meta JSON missing pointer_speed[1] f64".to_owned())?;
+        assert!((speed_x - 1.0).abs() < 1e-9);
+        assert!((speed_y - 1.0).abs() < 1e-9);
+
+        let guide_json = meta_obj
+            .get("guide")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "meta JSON missing guide object".to_owned())?;
+        assert_eq!(
+            guide_json.get("display_name").and_then(|v| v.as_str()),
             Some("LEGO Stunt Rally")
         );
-        let res = guide_json["resolution"]
-            .as_array()
-            .expect("resolution array");
-        assert_eq!(res[0].as_u64(), Some(640));
-        assert_eq!(res[1].as_u64(), Some(480));
-        assert_eq!(guide_json["bpp"].as_u64(), Some(16));
-        assert_eq!(guide_json["refresh_hz"].as_u64(), Some(60));
-        let mm = guide_json["mouse_mode"]
-            .as_object()
-            .expect("mouse_mode object");
-        assert_eq!(mm["kind"].as_str(), Some("software_absolute"));
-        assert_eq!(mm["requires_poll_release"].as_bool(), Some(false));
-        assert_eq!(mm["is_relative"].as_bool(), Some(false));
-        assert_eq!(mm["click_requires_poll_release"].as_bool(), Some(false));
-
-        let controls =
-            parse_json(&format_controls_json(&LEGO_STUNT_RALLY)).expect("valid controls JSON");
-        let ctrl_obj = controls.as_object().expect("controls object");
-        assert_eq!(ctrl_obj["ok"].as_bool(), Some(true));
-        assert_eq!(ctrl_obj["escape_quits"].as_bool(), Some(false));
+        let res = guide_json
+            .get("resolution")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "guide JSON missing resolution array".to_owned())?;
+        assert_eq!(res.first().and_then(|v| v.as_u64()), Some(640));
+        assert_eq!(res.get(1).and_then(|v| v.as_u64()), Some(480));
+        assert_eq!(guide_json.get("bpp").and_then(|v| v.as_u64()), Some(16));
         assert_eq!(
-            ctrl_obj["mouse_mode"].as_object().expect("ctrl mm")["kind"].as_str(),
+            guide_json.get("refresh_hz").and_then(|v| v.as_u64()),
+            Some(60)
+        );
+        let mm = guide_json
+            .get("mouse_mode")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "guide JSON missing mouse_mode object".to_owned())?;
+        assert_eq!(
+            mm.get("kind").and_then(|v| v.as_str()),
             Some("software_absolute")
         );
-        assert!(
-            ctrl_obj["controls"]
-                .as_array()
-                .expect("controls array")
-                .len()
-                >= 10
+        assert_eq!(
+            mm.get("requires_poll_release").and_then(|v| v.as_bool()),
+            Some(false)
         );
-        let hazards = ctrl_obj["hazards"].as_array().expect("hazards array");
+        assert_eq!(mm.get("is_relative").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            mm.get("click_requires_poll_release")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let controls = parse_json(&format_controls_json(&LEGO_STUNT_RALLY))
+            .map_err(|e| format!("valid controls JSON: {e}"))?;
+        let ctrl_obj = controls
+            .as_object()
+            .ok_or_else(|| "controls JSON must be an object".to_owned())?;
+        assert_eq!(ctrl_obj.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            ctrl_obj.get("escape_quits").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            ctrl_obj
+                .get("mouse_mode")
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.get("kind"))
+                .and_then(|v| v.as_str()),
+            Some("software_absolute")
+        );
+        let controls_arr = ctrl_obj
+            .get("controls")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "controls JSON missing controls array".to_owned())?;
+        assert!(controls_arr.len() >= 10);
+        let hazards = ctrl_obj
+            .get("hazards")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "controls JSON missing hazards array".to_owned())?;
         assert!(hazards.len() >= 6);
         assert!(
             hazards
@@ -313,15 +365,26 @@ mod tests {
             "hazards must document unskippable legospin.avi intro"
         );
 
-        let goals = parse_json(&format_goals_json(&LEGO_STUNT_RALLY)).expect("valid goals JSON");
-        let goals_obj = goals.as_object().expect("goals object");
-        assert_eq!(goals_obj["ok"].as_bool(), Some(true));
-        let goal_list = goals_obj["goals"].as_array().expect("goals array");
+        let goals = parse_json(&format_goals_json(&LEGO_STUNT_RALLY))
+            .map_err(|e| format!("valid goals JSON: {e}"))?;
+        let goals_obj = goals
+            .as_object()
+            .ok_or_else(|| "goals JSON must be an object".to_owned())?;
+        assert_eq!(goals_obj.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let goal_list = goals_obj
+            .get("goals")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "goals JSON missing goals array".to_owned())?;
         assert_eq!(goal_list.len(), 4);
         let mut ids = BTreeSet::new();
         for g in goal_list {
-            let obj = g.as_object().expect("goal object");
-            let id = obj["id"].as_str().expect("goal id");
+            let obj = g
+                .as_object()
+                .ok_or_else(|| format!("goal entry must be object, got {g:?}"))?;
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("goal entry missing string id: {obj:?}"))?;
             assert!(ids.insert(id), "duplicate goal id {id}");
         }
         assert!(ids.contains("boot-main-menu"));
@@ -329,12 +392,16 @@ mod tests {
         assert!(ids.contains("construction-mode"));
         assert!(ids.contains("defeat-mr-x"));
 
-        let saves: Vec<&str> = goals_obj["save_files"]
-            .as_array()
-            .expect("save_files array")
+        let saves: Vec<&str> = goals_obj
+            .get("save_files")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "goals JSON missing save_files array".to_owned())?
             .iter()
-            .map(|v| v.as_str().expect("save file path"))
-            .collect();
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| format!("save_files entry must be string, got {v:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
             saves,
             [
@@ -343,6 +410,7 @@ mod tests {
                 "SavedTracks/Images/*.tga",
             ]
         );
+        Ok(())
     }
 
     #[test]
