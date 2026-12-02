@@ -6,8 +6,8 @@
 
 use crate::cli::{Cli, CliError};
 use crate::control::{
-    service_flip_boundary, write_session_registry, ControlConfig, ControlHost, ExecMode,
-    HttpContext, HttpServer, InputOwner, SessionRegistryGuard, StdioBridge,
+    write_session_registry, ControlConfig, ControlHost, ExecMode, HttpContext, HttpServer,
+    InputOwner, SessionRegistryGuard, StdioBridge,
 };
 use crate::host::{
     headless::{Headless, HeadlessAudio},
@@ -139,10 +139,7 @@ pub fn run_digested(
                 // disc/image reload time is not billed to flip 0 (#349).
                 control.reset_for_rewind();
             }
-            let obs_bus = bus.clone();
-            machine.set_flip_observer(Box::new(move |m, h| {
-                service_flip_boundary(&obs_bus, m, h);
-            }));
+            machine.attach_control_bus(bus.clone());
             let finish = machine.run(&mut control, &mut log, budget);
             if let Some((_name, bm)) = bus.take_pending_rewind() {
                 match crate::route::Route::parse(&bm.route_text) {
