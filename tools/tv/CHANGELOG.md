@@ -1,0 +1,13 @@
+# Changelog: lego-tv
+
+One heading per version, newest first. What each part of a tool's version means is in
+[ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
+
+## 0.1.0 — 2026-12-01
+
+Initial zero-crate `lego-tv` daemon (`tools/tv`, #461):
+
+- Live-scanned + bundled route playlist discovery merging disk roots (`--routes-dir`, `./titles/<key>/routes/`, `~/.local/share/lego-legacy/routes/<key>/`) over `lego_legacy_catalog::BUNDLED_ROUTES`, longest-first ranking, 0-event stub filtering (`--include-short`), `all`/`longest`/`shuffle` channel modes, `--title`/`--route` filters, and live playlist refresh on wrap or `POST /api/tv/refresh-playlist`.
+- Child supervisor spawning headless paced title binaries (`--headless --control 127.0.0.1:0 --control-mode live --pace-route --no-session-registry --data-root <ephemeral-dir> --route <file>`) and a built-in disc-less `--stub` / `--stub-child` mode, with background stdout/stderr draining, status monitoring, linger/max-duration cycling, and RAII child + ephemeral directory cleanup.
+- 3-mode state machine (`Script`, `Agent`, `Human`) supporting explicit and automatic non-human mutating `/api/*` agent claim with route abort, human takeover mid-script or mid-agent with restoration on release, and configurable agent idle timeout.
+- Persistent single-port HTTP/1.1 + RFC 6455 WebSocket (`/api/stream`, `/api/audio`) + unified SSE (`/api/tv/events`) server with transparent `/api/*` HTTP proxying, seamless upstream WebSocket re-dial across channel switches, TV control endpoints (`/api/tv/*`), and atomic single-session registry updates for zero-change `lego-ctrl` / `lego-mcp` discovery.

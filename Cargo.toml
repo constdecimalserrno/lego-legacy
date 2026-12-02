@@ -6,6 +6,7 @@ members = [
     "launcher",
     "tools/ctrl",
     "tools/mcp",
+    "tools/tv",
     "titles/lego-rock-raiders",
     "titles/hotwheels-stunt-track-driver",
     "titles/lego-alpha-team",
