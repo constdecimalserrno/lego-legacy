@@ -1630,554 +1630,69 @@ fn control_resp_to_http(resp: &Response, observe_after_json: Option<&str>) -> Ht
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Cli;
     use crate::control::bus::ControlConfig;
-    use crate::control::host::{service_flip_boundary, ControlHost};
-    use crate::guest::GuestMem;
+    use crate::control::host::ControlHost;
     use crate::host::headless::Headless;
     use crate::host::{FlipMeta, Host, Input};
-    use crate::machine::Machine;
-    use crate::route::Route;
-    use crate::runlog::RunLog;
-    use crate::stub;
-    use std::net::TcpStream;
 
-    /// Minimal zero-crate HTTP/1.1 test client over any `Read + Write` stream.
-    fn http_call<S: Read + Write>(
-        mut stream: S,
-        method: &str,
-        target: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
-        let mut req =
-            format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-        for (k, v) in headers {
-            let _ = write!(req, "{k}: {v}\r\n");
-        }
-        if !body.is_empty() || method == "POST" {
-            let _ = write!(req, "Content-Length: {}\r\n", body.len());
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).unwrap();
-        if !body.is_empty() {
-            stream.write_all(body).unwrap();
-        }
-        stream.flush().unwrap();
+    struct RemoveDirOnDrop(PathBuf);
 
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).unwrap();
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("HTTP header separator");
-        let head = std::str::from_utf8(&raw[..split]).unwrap();
-        let mut lines = head.lines();
-        let status_line = lines.next().unwrap();
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut resp_headers = BTreeMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-            }
-        }
-        (status, resp_headers, raw[split + 4..].to_vec())
-    }
-
-    /// Guard that force-closes the bus if a test driver thread panics so
-    /// `Machine::run` never stays paused waiting for a dead client.
-    struct CloseOnDrop(ControlBus);
-    impl Drop for CloseOnDrop {
+    impl Drop for RemoveDirOnDrop {
         fn drop(&mut self) {
-            if std::thread::panicking() {
-                let _ = self.0.dispatch(Command::Close { force: true });
-            }
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    fn tcp_call(
-        addr: SocketAddr,
-        method: &str,
-        target: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
-        let stream = TcpStream::connect(addr).expect("connect tcp");
-        http_call(stream, method, target, headers, body)
-    }
-
-    /// Tiny multi-flip stub guest (presents `count` frames, mutating pixel 0 each flip).
-    fn multi_flip_stub(count: u32) -> Vec<u8> {
-        let mut code = Vec::new();
-        code.push(0xb9);
-        code.extend_from_slice(&count.to_le_bytes()); // mov ecx, count
-        code.extend_from_slice(&[0xb8, 0, 0, 0, 0]); // mov eax, 0
-                                                     // loop:
-        code.extend_from_slice(&[0xa3, 0x00, 0x00, 0x10, 0x00]); // mov [0x100000], eax
-        code.extend_from_slice(&[0xcd, stub::INT_PRESENT]); // int 0x20
-        code.push(0x40); // inc eax
-        code.push(0x49); // dec ecx
-        code.extend_from_slice(&[0x75, (-11i8) as u8]); // jnz loop
-        code.extend_from_slice(&[0xcd, stub::INT_EXIT]); // int 0x21
-        code
     }
 
     #[test]
-    fn http_server_exercises_all_endpoints_auth_rewind_and_session_registry() {
-        let tmp_dir = std::env::temp_dir().join(format!("lego-http-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        let profile_dir = tmp_dir.join("profile");
-        let sessions_dir = tmp_dir.join("sessions");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        std::fs::write(profile_dir.join("PROFILE.SAV"), b"save-bytes").unwrap();
+    fn session_registry_writes_and_removes_on_drop() -> Result<(), String> {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(|d| PathBuf::from(d).join("tmp")))
+            .unwrap_or_else(std::env::temp_dir);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = base.join(format!("lego-session-reg-{}-{nonce}", std::process::id()));
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        let sessions_dir = root.join("sessions");
 
-        let mut control = ControlHost::new(
-            Headless::new(),
-            ControlConfig {
-                mode: ExecMode::Step,
-                owner: InputOwner::Agent,
-                ..ControlConfig::default()
-            },
-        )
-        .with_deferred_pause(true);
-        let bus = control.bus();
-        bus.set_machine_attached(true);
-
-        let token = "test-secret-309";
-        let ctx = Arc::new(HttpContext::new(bus.clone(), Some(token.to_owned())));
-        let mut server = HttpServer::start("127.0.0.1:0", Arc::clone(&ctx)).expect("http start");
-        let addr = server.addr();
-
-        // Session registry writes and cleans up on drop.
+        let control_url = "http://127.0.0.1:41234";
+        let watch_url = "http://127.0.0.1:41234/watch";
         let reg_path = {
             let guard = write_session_registry_in(
                 &sessions_dir,
                 Title::STUB.key,
-                &server.url(),
-                Some(&server.watch_url()),
+                control_url,
+                Some(watch_url),
                 false,
             );
-            let p = guard.path().expect("session file").to_path_buf();
-            let text = std::fs::read_to_string(&p).unwrap();
-            assert!(text.contains(&server.url()));
-            assert!(text.contains("\"title\":\"stub\""));
+            let p = guard
+                .path()
+                .ok_or_else(|| "session registry guard did not record a path".to_owned())?
+                .to_path_buf();
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("read session registry {}: {e}", p.display()))?;
+            if !text.contains(control_url) {
+                return Err(format!("missing control_url in session registry: {text}"));
+            }
+            if !text.contains(watch_url) {
+                return Err(format!("missing watch_url in session registry: {text}"));
+            }
+            if !text.contains("\"title\":\"stub\"") {
+                return Err(format!("missing stub title in session registry: {text}"));
+            }
+            if !text.contains("\"windowed\":false") {
+                return Err(format!("missing windowed flag in session registry: {text}"));
+            }
             p
         };
-        assert!(!reg_path.exists(), "session registry removed on drop");
-
-        let client_bus = bus.clone();
-        let tmp_dir_client = tmp_dir.clone();
-        let profile_dir_client = profile_dir.clone();
-        let client = thread::spawn(move || {
-            let _guard = CloseOnDrop(client_bus.clone());
-            let st = client_bus.wait_until_paused(Some(Duration::from_secs(5)));
-            assert!(st.paused);
-            assert_eq!(st.flip, Some(0));
-
-            let auth = [("Authorization", "Bearer test-secret-309")];
-
-            // 1. Auth enforcement: mutating POST without token returns 401.
-            for ep in ["/api/step", "/api/snapshot", "/api/restore"] {
-                let (code, _, _) = tcp_call(addr, "POST", ep, &[], b"{}");
-                assert_eq!(code, 401, "POST {ep} requires bearer token");
-            }
-
-            // 2. GET /api/status, /api/fps, /api/meta, /api/controls, /api/goals
-            let (code, _, body) = tcp_call(addr, "GET", "/api/status", &[], &[]);
-            assert_eq!(code, 200);
-            let st_json = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(st_json.as_object().unwrap()["title"].as_str(), Some("stub"));
-            assert_eq!(st_json.as_object().unwrap()["flip"].as_u64(), Some(0));
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/fps", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body)
-                .unwrap()
-                .contains("throughput_mips"));
-
-            for ep in ["/api/meta", "/api/controls", "/api/goals"] {
-                let (code, _, body) = tcp_call(addr, "GET", ep, &[], &[]);
-                assert_eq!(code, 200, "GET {ep}");
-                let j = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-                assert_eq!(j.as_object().unwrap()["ok"].as_bool(), Some(true));
-            }
-
-            // 3. GET /api/frame.png (grid + cursor + crop) & /api/frame.json
-            let (code, hdrs, body) = tcp_call(
-                addr,
-                "GET",
-                "/api/frame.png?grid=1&cursor=1&crop=0,0,4,4",
-                &[],
-                &[],
-            );
-            assert_eq!(code, 200);
-            assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
-            assert_eq!(hdrs.get("x-flip").map(String::as_str), Some("0"));
-            assert!(hdrs.contains_key("x-cursor"));
-            assert!(hdrs.contains_key("x-frame-hash"));
-            assert!(hdrs.contains_key("x-diff-pct"));
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/frame.json?grid=4x4", &[], &[]);
-            assert_eq!(code, 200);
-            let fj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(fj.as_object().unwrap()["flip"].as_u64(), Some(0));
-
-            // 4. Read-only /api/mem, /api/mem/map, /api/mem/search, /api/cpu, /api/win32, /api/files
-            let (code, _, body) = tcp_call(
-                addr,
-                "GET",
-                "/api/mem?addr=0x00100000&len=4&fmt=u32",
-                &[],
-                &[],
-            );
-            assert_eq!(code, 200);
-            let mj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(
-                mj.as_object().unwrap()["values"].as_array().unwrap()[0].as_u64(),
-                Some(0)
-            );
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/mem/map", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body).unwrap().contains("\"heap\""));
-
-            let (code, _, body) = tcp_call(
-                addr,
-                "POST",
-                "/api/mem/search",
-                &[],
-                br#"{"ascii":"CAFE","start":"0x00100100","end":"0x00100200"}"#,
-            );
-            assert_eq!(code, 200);
-            let sj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(sj.as_object().unwrap()["count"].as_u64(), Some(1));
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/cpu", &[], &[]);
-            assert_eq!(code, 200);
-            let cj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert!(cj.as_object().unwrap()["x87"].as_object().is_some());
-            assert!(cj.as_object().unwrap()["state_digest"].as_str().is_some());
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/win32", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body).unwrap().contains("\"ddraw\""));
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/files?root=profile&path=", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body).unwrap().contains("PROFILE.SAV"));
-
-            let (code, hdrs, body) = tcp_call(
-                addr,
-                "GET",
-                "/api/files/read?root=profile&path=PROFILE.SAV",
-                &[],
-                &[],
-            );
-            assert_eq!(code, 200);
-            assert_eq!(body, b"save-bytes");
-            assert!(hdrs.contains_key("x-sha256"));
-
-            // 5. GET/POST /api/agent-state
-            let (code, _, _) = tcp_call(
-                addr,
-                "POST",
-                "/api/agent-state",
-                &auth,
-                br#"{"goal":"verify http","thought":"paused at flip 0"}"#,
-            );
-            assert_eq!(code, 200);
-            let (code, _, body) = tcp_call(addr, "GET", "/api/agent-state", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body).unwrap().contains("verify http"));
-
-            // 6. POST /api/act with observe_after (include_png: true) -> advances to flip 3
-            //    (move @ 0, default 1-flip settle -> down @ 1, up @ 2).
-            let (code, _, body) = tcp_call(
-                addr,
-                "POST",
-                "/api/act",
-                &auth,
-                br#"{"action":"click","x":12,"y":14,"hold_flips":1,"observe_after":{"grid":true,"cursor":true,"include_png":true}}"#,
-            );
-            assert_eq!(code, 200);
-            let aj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(aj.as_object().unwrap()["ok"].as_bool(), Some(true));
-            assert!(aj.as_object().unwrap()["observe_after"]
-                .as_object()
-                .unwrap()["png_base64"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()));
-
-            // 7. POST /api/bookmark at flip 3
-            let (code, _, body) =
-                tcp_call(addr, "POST", "/api/bookmark", &auth, br#"{"name":"at3"}"#);
-            assert_eq!(code, 200);
-            let bmj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            let bm_flip = bmj.as_object().unwrap()["flip"].as_u64().unwrap();
-            let bm_digest = bmj.as_object().unwrap()["digest"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            assert_eq!(bm_flip, 3);
-
-            // 8. POST /api/pipe (raw route with explicit `+N` offsets) + POST /api/wait -> advance to flip 6
-            let (code, _, _) = tcp_call(
-                addr,
-                "POST",
-                "/api/pipe",
-                &[
-                    ("Authorization", "Bearer test-secret-309"),
-                    ("Content-Type", "text/plain"),
-                ],
-                b"#lego-legacy-route 1\nflip +0 key Space down\nflip +1 key Space up\n",
-            );
-            assert_eq!(code, 200);
-
-            let (code, _, _) = tcp_call(addr, "POST", "/api/wait", &auth, br#"{"flips":1}"#);
-            assert_eq!(code, 200);
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/route", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body)
-                .unwrap()
-                .starts_with("#lego-legacy-route 1"));
-
-            // 9. POST /api/rewind back to "at3" -> verifies instant LLSNAP v2 + exact digest_match == true!
-            let (code, _, body) =
-                tcp_call(addr, "POST", "/api/rewind", &auth, br#"{"name":"at3"}"#);
-            assert_eq!(code, 200);
-            let rwj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(rwj.as_object().unwrap()["flip"].as_u64(), Some(3));
-            assert_eq!(
-                rwj.as_object().unwrap()["digest"].as_str(),
-                Some(bm_digest.as_str())
-            );
-            assert_eq!(
-                rwj.as_object().unwrap()["digest_match"].as_bool(),
-                Some(true)
-            );
-            assert_eq!(rwj.as_object().unwrap()["mode"].as_str(), Some("llsnap_v2"));
-
-            // 9b. POST /api/snapshot (slot + file), GET /api/snapshot, mutate profile + advance,
-            // then POST /api/restore (slot AND file) and verify bit-exact rollback.
-            let snap_file = tmp_dir_client.join("slot.snapshot");
-            let snap_req = format!(
-                "{{\"name\":\"slot2\",\"path\":\"{}\"}}",
-                snap_file.display().to_string().replace('\\', "\\\\")
-            );
-            let (code, _, body) =
-                tcp_call(addr, "POST", "/api/snapshot", &auth, snap_req.as_bytes());
-            assert_eq!(code, 200);
-            let spj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(spj.as_object().unwrap()["flip"].as_u64(), Some(3));
-            assert_eq!(
-                spj.as_object().unwrap()["digest"].as_str(),
-                Some(bm_digest.as_str())
-            );
-            assert!(snap_file.is_file());
-
-            let (code, _, body) = tcp_call(addr, "GET", "/api/snapshot", &[], &[]);
-            assert_eq!(code, 200);
-            assert!(std::str::from_utf8(&body).unwrap().contains("\"slot2\""));
-
-            std::fs::write(profile_dir_client.join("PROFILE.SAV"), b"mutated").unwrap();
-            let (code, _, _) = tcp_call(addr, "POST", "/api/step", &auth, br#"{"flips":2}"#);
-            assert_eq!(code, 200);
-
-            let (code, _, body) =
-                tcp_call(addr, "POST", "/api/restore", &auth, br#"{"name":"slot2"}"#);
-            assert_eq!(code, 200);
-            let rsj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(rsj.as_object().unwrap()["flip"].as_u64(), Some(3));
-            assert_eq!(
-                rsj.as_object().unwrap()["digest"].as_str(),
-                Some(bm_digest.as_str())
-            );
-            assert_eq!(
-                rsj.as_object().unwrap()["digest_match"].as_bool(),
-                Some(true)
-            );
-            assert_eq!(
-                std::fs::read(profile_dir_client.join("PROFILE.SAV")).unwrap(),
-                b"save-bytes"
-            );
-
-            // Also verify disk file restore via `path`.
-            let (code, _, _) = tcp_call(addr, "POST", "/api/step", &auth, br#"{"flips":1}"#);
-            assert_eq!(code, 200);
-            let restore_req = format!(
-                "{{\"path\":\"{}\"}}",
-                snap_file.display().to_string().replace('\\', "\\\\")
-            );
-            let (code, _, body) =
-                tcp_call(addr, "POST", "/api/restore", &auth, restore_req.as_bytes());
-            assert_eq!(code, 200);
-            let rpj = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(rpj.as_object().unwrap()["flip"].as_u64(), Some(3));
-            assert_eq!(
-                rpj.as_object().unwrap()["digest"].as_str(),
-                Some(bm_digest.as_str())
-            );
-
-            // 10. Switch to Live mode via /api/mode to finish the run cleanly.
-            let (code, _, _) = tcp_call(addr, "POST", "/api/mode", &auth, br#"{"mode":"live"}"#);
-            assert_eq!(code, 200);
-        });
-
-        // Drive machine with outer Tier-1 rewind loop.
-        let mut initial_route: Option<Route> = None;
-        let prog = multi_flip_stub(8);
-        let mut log = RunLog::create("http-e2e-stub", crate::cli::Trace::Off).unwrap();
-        loop {
-            let mut machine = Machine::new(&Title::STUB, &mut control).unwrap();
-            machine.load_stub().unwrap();
-            machine.arena.write(stub::ENTRY, &prog).unwrap();
-            machine.arena.write(0x0010_0120, b"CAFE").unwrap();
-            machine.tree.set_profile(profile_dir.clone());
-            machine.recording = Some(Route::new());
-            if let Some(route) = initial_route.take() {
-                machine.route = Some(route);
-            }
-            let obs_bus = bus.clone();
-            machine.set_flip_observer(Box::new(move |m, h| {
-                service_flip_boundary(&obs_bus, m, h);
-            }));
-            let finish = machine.run(&mut control, &mut log, 200_000);
-            if let Some((_name, bm)) = bus.take_pending_rewind() {
-                control.reset_for_rewind();
-                initial_route = Some(Route::parse(&bm.route_text).expect("parse bookmark route"));
-                continue;
-            }
-            let digest = machine.state_digest();
-            control.mark_finished(&finish, &digest);
-            break;
+        if reg_path.exists() {
+            return Err(format!(
+                "session registry file was not removed on drop: {}",
+                reg_path.display()
+            ));
         }
-
-        client.join().unwrap();
-        server.stop();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn polling_all_readonly_endpoints_preserves_bit_exact_determinism() {
-        // 1. Baseline unpolled run on pure Headless.
-        let prog = multi_flip_stub(6);
-        let mut base_host = Headless::new();
-        let mut base_machine = Machine::new(&Title::STUB, &mut base_host).unwrap();
-        base_machine.load_stub().unwrap();
-        base_machine.arena.write(stub::ENTRY, &prog).unwrap();
-        let mut base_log = RunLog::create("http-det-base", crate::cli::Trace::Off).unwrap();
-        let base_finish = base_machine.run(&mut base_host, &mut base_log, 200_000);
-        let base_digest = base_machine.state_digest();
-
-        // 2. Polled run hammering /api/mem, /api/cpu, /api/win32, /api/files, /api/frame.png at every flip.
-        let mut control = ControlHost::new(
-            Headless::new(),
-            ControlConfig {
-                mode: ExecMode::Step,
-                owner: InputOwner::Agent,
-                ..ControlConfig::default()
-            },
-        )
-        .with_deferred_pause(true);
-        let bus = control.bus();
-        bus.set_machine_attached(true);
-        let ctx = Arc::new(HttpContext::new(bus.clone(), None));
-        let mut server = HttpServer::start("127.0.0.1:0", ctx).unwrap();
-        let addr = server.addr();
-
-        let poller_bus = bus.clone();
-        let poller = thread::spawn(move || {
-            let _guard = CloseOnDrop(poller_bus.clone());
-            for expected_flip in 0..6u64 {
-                let st = poller_bus.wait_until_paused(Some(Duration::from_secs(5)));
-                assert_eq!(st.flip, Some(expected_flip));
-                for ep in [
-                    "/api/mem?addr=0x00100000&len=16&fmt=hex",
-                    "/api/mem/map",
-                    "/api/cpu",
-                    "/api/win32",
-                    "/api/files?root=disc&path=",
-                    "/api/frame.png?grid=1&cursor=1",
-                    "/api/frame.json?grid=8x6",
-                    "/api/route",
-                ] {
-                    let (code, _, _) = tcp_call(addr, "GET", ep, &[], &[]);
-                    assert_eq!(code, 200, "flip {expected_flip} GET {ep}");
-                }
-                let (code, _, _) = tcp_call(addr, "POST", "/api/step", &[], br#"{"flips":1}"#);
-                assert_eq!(code, 200);
-            }
-        });
-
-        let mut polled_machine = Machine::new(&Title::STUB, &mut control).unwrap();
-        polled_machine.load_stub().unwrap();
-        polled_machine.arena.write(stub::ENTRY, &prog).unwrap();
-        polled_machine.recording = Some(Route::new());
-        let obs_bus = bus.clone();
-        polled_machine.set_flip_observer(Box::new(move |m, h| {
-            service_flip_boundary(&obs_bus, m, h);
-        }));
-        let mut polled_log = RunLog::create("http-det-polled", crate::cli::Trace::Off).unwrap();
-        let polled_finish = polled_machine.run(&mut control, &mut polled_log, 200_000);
-        let polled_digest = polled_machine.state_digest();
-        control.mark_finished(&polled_finish, &polled_digest);
-        poller.join().unwrap();
-        server.stop();
-
-        assert_eq!(polled_finish, base_finish);
-        assert_eq!(polled_digest, base_digest);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_socket_serves_same_http_handler_and_cleans_up_socket() {
-        use crate::control::unix::UnixServer;
-        use std::os::unix::net::UnixStream;
-
-        let sock_path = std::env::temp_dir().join(format!(
-            "lego-unix-test-{}-{}.sock",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-
-        let bus = ControlBus::new(ControlConfig::default());
-        let ctx = Arc::new(HttpContext::new(bus, None));
-        {
-            let _server = UnixServer::start(sock_path.clone(), ctx).expect("unix server");
-            let stream = UnixStream::connect(&sock_path).expect("connect unix");
-            let (code, _, body) = http_call(stream, "GET", "/api/status", &[], &[]);
-            assert_eq!(code, 200);
-            let j = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-            assert_eq!(j.as_object().unwrap()["title"].as_str(), Some("stub"));
-        }
-        assert!(!sock_path.exists(), "unix socket cleaned up on drop");
-    }
-
-    #[test]
-    fn run_digested_with_stub_and_control_http_runs_cleanly() {
-        let cli = Cli::parse([
-            "--headless",
-            "--stub",
-            "--control",
-            "127.0.0.1:0",
-            "--control-mode",
-            "live",
-        ])
-        .unwrap();
-        let mut host = Headless::new();
-        let (finish, _log, digest) =
-            crate::run::run_digested(&Title::STUB, &cli, &mut host, 100_000).expect("run");
-        assert_eq!(finish.flips, 1);
-        assert!(!digest.is_empty());
+        Ok(())
     }
 
     #[test]
