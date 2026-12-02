@@ -23,10 +23,13 @@ use lego_legacy_core::route::Route;
 use lego_legacy_core::runlog::RunLog;
 use lego_legacy_core::{stub, Title};
 use lego_tv::runner::{ChildLauncher, ChildSpawnSpec};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -470,4 +473,261 @@ pub fn raw_http_call(
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| format!("invalid HTTP status line: {hdr_str}"))?;
     Ok((status, hdr_str, body))
+}
+
+// ---------------------------------------------------------------------------
+// In-memory deterministic WebSocket stream & raw wire inspection helpers
+// (test-only per `PROG-045`, shared by `tests/sim.rs` and `tests/tv_daemon.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum SimWsWireItem {
+    Bytes(VecDeque<u8>),
+    WouldBlock(u32),
+}
+
+#[derive(Debug, Default)]
+struct SimWsHalf {
+    items: VecDeque<SimWsWireItem>,
+    write_closed: bool,
+    read_dropped: bool,
+}
+
+impl SimWsHalf {
+    fn push_bytes(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(SimWsWireItem::Bytes(q)) = self.items.back_mut() {
+            q.extend(data);
+        } else {
+            self.items
+                .push_back(SimWsWireItem::Bytes(data.iter().copied().collect()));
+        }
+    }
+
+    fn push_would_blocks(&mut self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.items.push_back(SimWsWireItem::WouldBlock(count));
+    }
+
+    fn read_into(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.items.front_mut() {
+                Some(SimWsWireItem::Bytes(q)) => {
+                    let mut n = 0usize;
+                    for slot in out.iter_mut() {
+                        match q.pop_front() {
+                            Some(b) => {
+                                *slot = b;
+                                n += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if q.is_empty() {
+                        self.items.pop_front();
+                    }
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                }
+                Some(SimWsWireItem::WouldBlock(rem)) => {
+                    if *rem == 0 {
+                        self.items.pop_front();
+                        continue;
+                    }
+                    *rem -= 1;
+                    if *rem == 0 {
+                        self.items.pop_front();
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "simulated WS WouldBlock",
+                    ));
+                }
+                None => {
+                    if self.write_closed {
+                        return Ok(0);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "simulated WS empty",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Paired in-memory bidirectional byte stream for deterministic WebSocket
+/// simulation (`PROG-045`): returns `WouldBlock` when open & empty and `Ok(0)`
+/// when the peer has closed and all buffered bytes are drained.
+#[derive(Debug)]
+pub struct SimWsStream {
+    rx: Rc<RefCell<SimWsHalf>>,
+    tx: Rc<RefCell<SimWsHalf>>,
+}
+
+impl SimWsStream {
+    #[must_use]
+    pub fn pair() -> (Self, Self) {
+        let a_to_b = Rc::new(RefCell::new(SimWsHalf::default()));
+        let b_to_a = Rc::new(RefCell::new(SimWsHalf::default()));
+        let a = Self {
+            rx: Rc::clone(&b_to_a),
+            tx: Rc::clone(&a_to_b),
+        };
+        let b = Self {
+            rx: a_to_b,
+            tx: b_to_a,
+        };
+        (a, b)
+    }
+
+    /// Queue `count` consecutive `WouldBlock` read stalls onto the peer's receive buffer.
+    pub fn inject_would_blocks(&mut self, count: u32) {
+        self.tx.borrow_mut().push_would_blocks(count);
+    }
+
+    /// Half-close the outbound direction (peer observes `Ok(0)` EOF once buffered bytes drain).
+    pub fn close_write(&mut self) {
+        self.tx.borrow_mut().write_closed = true;
+    }
+
+    /// Return `true` when any unread bytes are buffered on the receive side.
+    #[must_use]
+    pub fn has_pending_rx(&self) -> bool {
+        !self.rx.borrow().items.is_empty()
+    }
+}
+
+impl Read for SimWsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.rx.borrow_mut().read_into(buf)
+    }
+}
+
+impl Write for SimWsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut tx = self.tx.borrow_mut();
+        if tx.write_closed || tx.read_dropped {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated WS peer closed",
+            ));
+        }
+        tx.push_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SimWsStream {
+    fn drop(&mut self) {
+        self.tx.borrow_mut().write_closed = true;
+        self.rx.borrow_mut().read_dropped = true;
+    }
+}
+
+/// Decoded raw RFC 6455 wire frame preserving FIN and mask-bit metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimWsFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Drain a complete HTTP/1.1 header block (`...\r\n\r\n`) from `stream`,
+/// returning the header text.
+pub fn drain_sim_http_headers(stream: &mut impl Read) -> Result<String, String> {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => return Err("unexpected EOF reading simulated HTTP headers".to_owned()),
+            Ok(_) => {
+                let [b] = byte;
+                raw.push(b);
+                if raw.ends_with(b"\r\n\r\n") {
+                    return String::from_utf8(raw)
+                        .map_err(|e| format!("non-UTF-8 simulated HTTP headers: {e}"));
+                }
+                if raw.len() > 16 * 1024 {
+                    return Err("simulated HTTP header block exceeded 16 KiB".to_owned());
+                }
+            }
+            Err(e) => return Err(format!("read simulated HTTP headers: {e}")),
+        }
+    }
+}
+
+/// Non-blocking read of one raw RFC 6455 frame from `stream`.
+/// Returns `Ok(None)` when no header byte is buffered (`WouldBlock`), and
+/// `Err(UnexpectedEof)` on peer EOF.
+pub fn read_sim_ws_frame_raw(stream: &mut impl Read) -> io::Result<Option<SimWsFrame>> {
+    let mut first = [0u8; 1];
+    match stream.read(&mut first) {
+        Ok(0) => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sim WS peer closed",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut second = [0u8; 1];
+    stream.read_exact(&mut second)?;
+
+    let [b0] = first;
+    let [b1] = second;
+    let fin = (b0 & 0x80) != 0;
+    let opcode = b0 & 0x0f;
+    let masked = (b1 & 0x80) != 0;
+    let len7 = b1 & 0x7f;
+    let len: usize = match len7 {
+        0..=125 => usize::from(len7),
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext)?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext)?;
+            usize::try_from(u64::from_be_bytes(ext))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sim WS len overflow"))?
+        }
+    };
+    let mut mask_key = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask_key)?;
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload)?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                let m = mask_key.get(i & 3).copied().unwrap_or(0);
+                *b ^= m;
+            }
+        }
+    }
+    Ok(Some(SimWsFrame {
+        fin,
+        opcode,
+        masked,
+        payload,
+    }))
 }

@@ -13,20 +13,28 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Upper bound on proxied HTTP response body size (32 MiB).
 const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Upper bound on a single upstream WS payload (64 MiB).
-const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// RFC 6455 client key used when dialing child WebSocket endpoints.
-const UPSTREAM_WS_KEY: &str = "bGVnby10di11cHN0cmVhbQ==";
+pub const UPSTREAM_WS_KEY: &str = "bGVnby10di11cHN0cmVhbQ==";
 /// Socket write timeout for streaming clients.
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upstream WS poll slice so generation switches and shutdowns wake promptly.
 const UPSTREAM_POLL_SLICE: Duration = Duration::from_millis(25);
-/// Keepalive ping cadence for idle downstream WS clients.
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Keepalive ping cadence in milliseconds for idle downstream WS clients.
+pub const KEEPALIVE_INTERVAL_MS: u64 = 10_000;
+/// Minimum interval in milliseconds between active-stream downstream control polls.
+const CTRL_POLL_INTERVAL_MS: u64 = 80;
+/// Maximum consecutive `WouldBlock`/`TimedOut` retries mid-frame before failing.
+pub const MAX_MID_FRAME_RETRIES: u32 = 80;
+/// Maximum consecutive `WouldBlock`/`TimedOut` retries reading a handshake line (~3s at 25ms).
+const MAX_HANDSHAKE_LINE_RETRIES: u32 = 120;
+/// Upper bound on a single HTTP handshake header line (8 KiB).
+const MAX_HANDSHAKE_LINE_BYTES: usize = 8 * 1024;
 
 /// Raw HTTP response read from an upstream child control server.
 #[derive(Clone, Debug)]
@@ -546,8 +554,42 @@ pub fn apply_child_mode_effect(
     apply_child_mode_effect_via(&RealHttpTransport, child_addr, effect)
 }
 
+/// Transport seam for dialing an upstream child WebSocket stream (`PROG-043`).
+pub trait WsUpstreamTransport {
+    type Stream: Read + Write;
+
+    /// Open a raw byte stream to `addr` for the RFC 6455 upgrade of `raw_target`.
+    ///
+    /// # Errors
+    /// Returns any connection or socket configuration error.
+    fn connect(&mut self, addr: SocketAddr, raw_target: &str) -> io::Result<Self::Stream>;
+}
+
+/// Production TCP transport for upstream child WebSocket relays.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealWsTransport;
+
+impl WsUpstreamTransport for RealWsTransport {
+    type Stream = TcpStream;
+
+    fn connect(&mut self, addr: SocketAddr, _raw_target: &str) -> io::Result<Self::Stream> {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(UPSTREAM_POLL_SLICE));
+        let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+        Ok(stream)
+    }
+}
+
 /// Write a masked client-to-server RFC 6455 control frame to an upstream child WS.
-fn write_masked_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
+///
+/// # Errors
+/// Returns any I/O error writing or flushing `stream`.
+pub fn write_masked_ws_frame<W: Write + ?Sized>(
+    stream: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
     let len = payload.len().min(125);
     let mask = [0x37u8, 0xfa, 0x21, 0x3d];
     let mut out = Vec::with_capacity(6 + len);
@@ -555,26 +597,66 @@ fn write_masked_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> 
     out.push(0x80 | (len as u8));
     out.extend_from_slice(&mask);
     for (i, &b) in payload.iter().take(len).enumerate() {
-        out.push(b ^ mask[i & 3]);
+        let m = mask.get(i & 3).copied().unwrap_or(0);
+        out.push(b ^ m);
     }
     stream.write_all(&out)?;
     stream.flush()
 }
 
-/// Connect to an upstream child WebSocket endpoint (`GET <raw_target>`) and verify `101`.
-fn dial_upstream_ws(
-    upstream_addr: SocketAddr,
-    raw_target: &str,
-) -> io::Result<BufReader<TcpStream>> {
-    let mut stream = TcpStream::connect_timeout(&upstream_addr, Duration::from_secs(2))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+fn read_handshake_line_retrying<R: BufRead>(reader: &mut R) -> io::Result<String> {
+    let mut raw = Vec::new();
+    let mut retries = 0u32;
+    loop {
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => {
+                return Ok(String::from_utf8_lossy(&raw).into_owned());
+            }
+            Ok(_) => {
+                if raw.len() > MAX_HANDSHAKE_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "upstream WS handshake header line too long",
+                    ));
+                }
+                if raw.ends_with(b"\n") {
+                    return Ok(String::from_utf8_lossy(&raw).into_owned());
+                }
+                retries = 0;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                retries += 1;
+                if retries > MAX_HANDSHAKE_LINE_RETRIES {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
+/// Perform the RFC 6455 client upgrade handshake (`GET <raw_target>`) over an
+/// already-connected `stream`, verifying HTTP `101` and `Sec-WebSocket-Accept`.
+///
+/// # Errors
+/// Returns an I/O error on transport failure, rejected upgrade status, EOF
+/// during headers, or missing/mismatched `Sec-WebSocket-Accept`.
+pub fn dial_upstream_ws_via<S: Read + Write>(
+    mut stream: S,
+    addr: SocketAddr,
+    raw_target: &str,
+) -> io::Result<BufReader<S>> {
     write!(
         stream,
         "GET {raw_target} HTTP/1.1\r\n\
-         Host: {upstream_addr}\r\n\
+         Host: {addr}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {UPSTREAM_WS_KEY}\r\n\
@@ -583,9 +665,8 @@ fn dial_upstream_ws(
     stream.flush()?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line)?;
-    if n == 0 || !status_line.contains(" 101 ") {
+    let status_line = read_handshake_line_retrying(&mut reader)?;
+    if status_line.is_empty() || !status_line.contains(" 101 ") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("upstream WS handshake rejected: {}", status_line.trim()),
@@ -594,11 +675,9 @@ fn dial_upstream_ws(
 
     let expected_accept = websocket_accept_key(UPSTREAM_WS_KEY);
     let mut got_accept = false;
-    let mut line = String::new();
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
+        let line = read_handshake_line_retrying(&mut reader)?;
+        if line.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "upstream WS closed during handshake headers",
@@ -622,12 +701,17 @@ fn dial_upstream_ws(
             "upstream WS missing/mismatched Sec-WebSocket-Accept",
         ));
     }
-    let _ = reader.get_ref().set_read_timeout(Some(UPSTREAM_POLL_SLICE));
     Ok(reader)
 }
 
-fn read_exact_retrying(
-    reader: &mut BufReader<TcpStream>,
+/// Read exact bytes into `buf`, retrying transient `WouldBlock`/`TimedOut`/`Interrupted`
+/// up to [`MAX_MID_FRAME_RETRIES`] consecutive times while honoring `stop`.
+///
+/// # Errors
+/// Returns `UnexpectedEof` if the peer closes mid-frame, `Interrupted` if `stop`
+/// is set while retrying, or the underlying I/O error if retries are exhausted.
+pub fn read_exact_retrying<R: Read>(
+    reader: &mut R,
     mut buf: &mut [u8],
     stop: &AtomicBool,
 ) -> io::Result<()> {
@@ -641,7 +725,10 @@ fn read_exact_retrying(
                 ));
             }
             Ok(n) => {
-                buf = &mut buf[n..];
+                let Some(rest) = buf.get_mut(n..) else {
+                    return Err(io::Error::other("upstream WS read length overflow"));
+                };
+                buf = rest;
                 timeouts = 0;
             }
             Err(e)
@@ -656,7 +743,7 @@ fn read_exact_retrying(
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
                 }
                 timeouts += 1;
-                if timeouts > 80 {
+                if timeouts > MAX_MID_FRAME_RETRIES {
                     return Err(e);
                 }
             }
@@ -668,8 +755,12 @@ fn read_exact_retrying(
 
 /// Poll one unmasked server-to-client WebSocket frame from upstream.
 /// Returns `Ok(None)` when a read timeout expires before any frame header byte arrives.
-fn read_upstream_ws_frame(
-    reader: &mut BufReader<TcpStream>,
+///
+/// # Errors
+/// Returns `UnexpectedEof` on close, `InvalidData` on fragmented (`FIN=0`),
+/// masked server, or oversized (`> MAX_WS_PAYLOAD_BYTES`) frames, or any I/O error.
+pub fn read_upstream_ws_frame<R: Read>(
+    reader: &mut R,
     stop: &AtomicBool,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut first = [0u8; 1];
@@ -695,21 +786,24 @@ fn read_upstream_ws_frame(
     let mut second = [0u8; 1];
     read_exact_retrying(reader, &mut second, stop)?;
 
-    if (first[0] & 0x80) == 0 {
+    let [b0] = first;
+    let [b1] = second;
+
+    if (b0 & 0x80) == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported fragmented upstream WS frame (FIN=0)",
         ));
     }
-    let opcode = first[0] & 0x0f;
-    let masked = (second[0] & 0x80) != 0;
+    let opcode = b0 & 0x0f;
+    let masked = (b1 & 0x80) != 0;
     if masked {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "upstream server sent masked WS frame",
         ));
     }
-    let len7 = second[0] & 0x7f;
+    let len7 = b1 & 0x7f;
     let len: usize = match len7 {
         0..=125 => usize::from(len7),
         126 => {
@@ -738,7 +832,12 @@ fn read_upstream_ws_frame(
     Ok(Some((opcode, payload)))
 }
 
-fn poll_downstream_control(client: &mut TcpStream) -> io::Result<bool> {
+/// Poll one downstream client control frame, answering `Ping` with unmasked `Pong`
+/// and returning `Ok(false)` on `Close`.
+///
+/// # Errors
+/// Returns any underlying I/O or client protocol error.
+pub fn poll_downstream_control<S: Read + Write>(client: &mut S) -> io::Result<bool> {
     match read_client_frame(client) {
         Ok(Some(WsClientFrame::Close(_))) => {
             let _ = write_ws_frame(client, OPCODE_CLOSE, &[]);
@@ -750,6 +849,226 @@ fn poll_downstream_control(client: &mut TcpStream) -> io::Result<bool> {
         }
         Ok(Some(WsClientFrame::Pong(_) | WsClientFrame::Data { .. }) | None) => Ok(true),
         Err(e) => Err(e),
+    }
+}
+
+/// Outcome of one bounded step of [`WsRelaySession::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsStepOutcome {
+    /// Forward progress occurred (dialed upstream, relayed a frame, answered ping,
+    /// or dropped a closed/faulted upstream ready for immediate re-dial).
+    Continue,
+    /// Idle: waiting for an active child, dial backoff, or upstream data.
+    Wait,
+    /// Session closed cleanly due to downstream `OPCODE_CLOSE` or `stop` flag.
+    Closed,
+}
+
+struct ActiveUpstream<S: Read + Write> {
+    generation: u64,
+    addr: SocketAddr,
+    reader: BufReader<S>,
+}
+
+/// Steppable RFC 6455 WebSocket relay session that seamlessly re-dials the active
+/// child across generation switches without disconnecting the downstream client.
+pub struct WsRelaySession<T: WsUpstreamTransport> {
+    transport: T,
+    raw_target: String,
+    upstream: Option<ActiveUpstream<T::Stream>>,
+    last_ping_ms: u64,
+    last_ctrl_poll_ms: u64,
+    ctrl_poll_initialized: bool,
+}
+
+impl<T: WsUpstreamTransport> WsRelaySession<T> {
+    /// Construct a new relay session for `raw_target` starting at monotonic `now_ms`.
+    #[must_use]
+    pub const fn new(transport: T, raw_target: String, now_ms: u64) -> Self {
+        Self {
+            transport,
+            raw_target,
+            upstream: None,
+            last_ping_ms: now_ms,
+            last_ctrl_poll_ms: now_ms,
+            ctrl_poll_initialized: false,
+        }
+    }
+
+    /// Borrow the underlying upstream transport.
+    #[must_use]
+    pub const fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Mutably borrow the underlying upstream transport.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// Return `true` when currently connected to an upstream child WebSocket.
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        self.upstream.is_some()
+    }
+
+    /// Return the active upstream child's generation when connected.
+    #[must_use]
+    pub fn active_generation(&self) -> Option<u64> {
+        self.upstream.as_ref().map(|u| u.generation)
+    }
+
+    fn close_upstream(&mut self) {
+        if let Some(mut up) = self.upstream.take() {
+            let _ = write_masked_ws_frame(up.reader.get_mut(), OPCODE_CLOSE, &[]);
+        }
+    }
+
+    fn maybe_send_keepalive<W: Write>(&mut self, client: &mut W, now_ms: u64) -> io::Result<()> {
+        if now_ms.saturating_sub(self.last_ping_ms) >= KEEPALIVE_INTERVAL_MS {
+            write_ws_frame(client, OPCODE_PING, b"tv")?;
+            self.last_ping_ms = now_ms;
+        }
+        Ok(())
+    }
+
+    /// Advance the relay by one bounded step using monotonic timestamp `now_ms`.
+    ///
+    /// Checks `state.active_child()` BEFORE reading upstream so generation switches
+    /// while upstream is idle immediately send masked `OPCODE_CLOSE` to the old
+    /// upstream and re-dial the new child without waiting for upstream data.
+    ///
+    /// # Errors
+    /// Returns any unrecoverable downstream client I/O error.
+    pub fn step(
+        &mut self,
+        client: &mut (impl Read + Write),
+        state: &SharedState,
+        stop: &AtomicBool,
+        now_ms: u64,
+    ) -> io::Result<WsStepOutcome> {
+        if stop.load(Ordering::Relaxed) {
+            self.close_upstream();
+            let _ = write_ws_frame(client, OPCODE_CLOSE, &[]);
+            return Ok(WsStepOutcome::Closed);
+        }
+
+        let mut polled_downstream = false;
+        let due_ctrl_poll = self.upstream.is_none()
+            || !self.ctrl_poll_initialized
+            || now_ms.saturating_sub(self.last_ctrl_poll_ms) >= CTRL_POLL_INTERVAL_MS;
+        if due_ctrl_poll {
+            polled_downstream = true;
+            self.last_ctrl_poll_ms = now_ms;
+            self.ctrl_poll_initialized = true;
+            match poll_downstream_control(client) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.close_upstream();
+                    return Ok(WsStepOutcome::Closed);
+                }
+                Err(e) => {
+                    self.close_upstream();
+                    return Err(e);
+                }
+            }
+        }
+
+        let (cur_gen, maybe_addr) = state.active_child();
+        if let Some(up) = &self.upstream {
+            if up.generation != cur_gen || Some(up.addr) != maybe_addr {
+                self.close_upstream();
+            }
+        }
+
+        if self.upstream.is_none() {
+            let Some(upstream_addr) = maybe_addr else {
+                self.maybe_send_keepalive(client, now_ms)?;
+                return Ok(WsStepOutcome::Wait);
+            };
+            return match self
+                .transport
+                .connect(upstream_addr, &self.raw_target)
+                .and_then(|stream| dial_upstream_ws_via(stream, upstream_addr, &self.raw_target))
+            {
+                Ok(reader) => {
+                    self.upstream = Some(ActiveUpstream {
+                        generation: cur_gen,
+                        addr: upstream_addr,
+                        reader,
+                    });
+                    Ok(WsStepOutcome::Continue)
+                }
+                Err(_) => {
+                    self.maybe_send_keepalive(client, now_ms)?;
+                    Ok(WsStepOutcome::Wait)
+                }
+            };
+        }
+
+        let read_res = match &mut self.upstream {
+            Some(up) => read_upstream_ws_frame(&mut up.reader, stop),
+            None => return Ok(WsStepOutcome::Wait),
+        };
+
+        match read_res {
+            Ok(Some((OPCODE_BINARY, payload))) => {
+                if let Err(e) = write_ws_frame(client, OPCODE_BINARY, &payload) {
+                    self.close_upstream();
+                    return Err(e);
+                }
+                self.last_ping_ms = now_ms;
+                Ok(WsStepOutcome::Continue)
+            }
+            Ok(Some((OPCODE_TEXT, payload))) => {
+                if let Err(e) = write_ws_frame(client, OPCODE_TEXT, &payload) {
+                    self.close_upstream();
+                    return Err(e);
+                }
+                self.last_ping_ms = now_ms;
+                Ok(WsStepOutcome::Continue)
+            }
+            Ok(Some((OPCODE_PING, payload))) => {
+                if let Some(up) = &mut self.upstream {
+                    let _ = write_masked_ws_frame(up.reader.get_mut(), OPCODE_PONG, &payload);
+                }
+                Ok(WsStepOutcome::Continue)
+            }
+            Ok(Some((OPCODE_PONG, _))) => Ok(WsStepOutcome::Continue),
+            Ok(Some((OPCODE_CLOSE, _))) | Err(_) => {
+                // Upstream closed (e.g. child exiting or switching) or faulted:
+                // keep downstream open and re-dial cleanly on the next step.
+                self.upstream = None;
+                if stop.load(Ordering::Relaxed) {
+                    let _ = write_ws_frame(client, OPCODE_CLOSE, &[]);
+                    return Ok(WsStepOutcome::Closed);
+                }
+                Ok(WsStepOutcome::Continue)
+            }
+            Ok(Some(_)) => Ok(WsStepOutcome::Continue),
+            Ok(None) => {
+                if let Err(e) = self.maybe_send_keepalive(client, now_ms) {
+                    self.close_upstream();
+                    return Err(e);
+                }
+                if !polled_downstream {
+                    self.last_ctrl_poll_ms = now_ms;
+                    self.ctrl_poll_initialized = true;
+                    match poll_downstream_control(client) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.close_upstream();
+                            return Ok(WsStepOutcome::Closed);
+                        }
+                        Err(e) => {
+                            self.close_upstream();
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(WsStepOutcome::Wait)
+            }
+        }
     }
 }
 
@@ -775,80 +1094,19 @@ pub fn serve_ws_relay(
     let _ = client.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
     let _ = client.set_read_timeout(Some(Duration::from_millis(1)));
 
-    let mut last_ping = Instant::now();
-
-    while !stop.load(Ordering::Relaxed) {
-        if !poll_downstream_control(client)? {
-            return Ok(());
-        }
-        let mut last_ctrl_poll = Instant::now();
-
-        let (gen, maybe_addr) = state.active_child();
-        let Some(upstream_addr) = maybe_addr else {
-            if Instant::now().duration_since(last_ping) >= KEEPALIVE_INTERVAL {
-                write_ws_frame(client, OPCODE_PING, b"tv")?;
-                last_ping = Instant::now();
-            }
-            let ver = state.read(|s| s.state_version);
-            let _ = state.wait_for_change(ver, Duration::from_millis(30));
-            continue;
-        };
-
-        let mut upstream = match dial_upstream_ws(upstream_addr, raw_target) {
-            Ok(u) => u,
-            Err(_) => {
-                // Brief backoff while child finishes starting or switching.
-                let ver = state.read(|s| s.state_version);
-                let _ = state.wait_for_change(ver, Duration::from_millis(40));
-                continue;
-            }
-        };
-
-        while !stop.load(Ordering::Relaxed) {
-            let (cur_gen, cur_addr) = state.active_child();
-            if cur_gen != gen || cur_addr != Some(upstream_addr) {
-                let _ = write_masked_ws_frame(upstream.get_mut(), OPCODE_CLOSE, &[]);
-                break;
-            }
-
-            match read_upstream_ws_frame(&mut upstream, stop) {
-                Ok(Some((OPCODE_BINARY, payload))) => {
-                    write_ws_frame(client, OPCODE_BINARY, &payload)?;
-                    last_ping = Instant::now();
-                }
-                Ok(Some((OPCODE_TEXT, payload))) => {
-                    write_ws_frame(client, OPCODE_TEXT, &payload)?;
-                    last_ping = Instant::now();
-                }
-                Ok(Some((OPCODE_PING, payload))) => {
-                    let _ = write_masked_ws_frame(upstream.get_mut(), OPCODE_PONG, &payload);
-                }
-                Ok(Some((OPCODE_PONG, _))) => {}
-                Ok(Some((OPCODE_CLOSE, _))) | Err(_) => {
-                    // Upstream closed (e.g. child exiting or switching); keep downstream open and re-dial!
-                    break;
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if Instant::now().duration_since(last_ping) >= KEEPALIVE_INTERVAL {
-                        write_ws_frame(client, OPCODE_PING, b"tv")?;
-                        last_ping = Instant::now();
-                    }
+    let mut session = WsRelaySession::new(RealWsTransport, raw_target.to_owned(), state.now_ms());
+    loop {
+        match session.step(client, state, stop, state.now_ms())? {
+            WsStepOutcome::Continue => {}
+            WsStepOutcome::Wait => {
+                if !session.is_connected() {
+                    let ver = state.read(|s| s.state_version);
+                    let _ = state.wait_for_change(ver, Duration::from_millis(35));
                 }
             }
-
-            if Instant::now().duration_since(last_ctrl_poll) >= Duration::from_millis(80) {
-                if !poll_downstream_control(client)? {
-                    let _ = write_masked_ws_frame(upstream.get_mut(), OPCODE_CLOSE, &[]);
-                    return Ok(());
-                }
-                last_ctrl_poll = Instant::now();
-            }
+            WsStepOutcome::Closed => return Ok(()),
         }
     }
-
-    let _ = write_ws_frame(client, OPCODE_CLOSE, &[]);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -999,6 +1257,92 @@ mod tests {
             .map_err(|e| format!("write_to head: {e}"))?;
         let head_text = String::from_utf8_lossy(&head_out);
         assert!(head_text.contains("Content-Length: 12345\r\n"));
+        Ok(())
+    }
+
+    struct DuplexCursor {
+        rx: io::Cursor<Vec<u8>>,
+        tx: Vec<u8>,
+    }
+
+    impl DuplexCursor {
+        fn new(rx_bytes: Vec<u8>) -> Self {
+            Self {
+                rx: io::Cursor::new(rx_bytes),
+                tx: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for DuplexCursor {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.rx.read(buf)
+        }
+    }
+
+    impl Write for DuplexCursor {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.tx.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dial_upstream_ws_via_validates_101_and_accept_key() -> Result<(), String> {
+        let addr: SocketAddr = "127.0.0.1:41234"
+            .parse()
+            .map_err(|e| format!("parse addr: {e}"))?;
+        let accept = websocket_accept_key(UPSTREAM_WS_KEY);
+        let ok_wire = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        let reader = dial_upstream_ws_via(
+            DuplexCursor::new(ok_wire.into_bytes()),
+            addr,
+            "/api/stream?fps=30",
+        )
+        .map_err(|e| format!("expected 101 handshake to succeed: {e}"))?;
+        let sent = String::from_utf8_lossy(&reader.get_ref().tx);
+        assert!(sent.starts_with("GET /api/stream?fps=30 HTTP/1.1\r\n"));
+        assert!(sent.contains(&format!("Sec-WebSocket-Key: {UPSTREAM_WS_KEY}\r\n")));
+
+        let bad_status = b"HTTP/1.1 503 Service Unavailable\r\n\r\n".to_vec();
+        assert!(dial_upstream_ws_via(DuplexCursor::new(bad_status), addr, "/api/stream").is_err());
+
+        let bad_accept =
+            b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong==\r\n\r\n".to_vec();
+        assert!(dial_upstream_ws_via(DuplexCursor::new(bad_accept), addr, "/api/stream").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_upstream_ws_frame_rejects_fragmented_masked_and_oversized() -> Result<(), String> {
+        let stop = AtomicBool::new(false);
+
+        // Fragmented FIN=0 frame rejected.
+        let mut frag = io::Cursor::new(vec![0x02u8, 0x02, b'a', b'b']);
+        assert!(read_upstream_ws_frame(&mut frag, &stop).is_err());
+
+        // Masked server frame rejected.
+        let mut masked = io::Cursor::new(vec![0x82u8, 0x82, 1, 2, 3, 4, 5, 6]);
+        assert!(read_upstream_ws_frame(&mut masked, &stop).is_err());
+
+        // Oversized payload rejected before allocation.
+        let mut over = vec![0x82u8, 127];
+        over.extend_from_slice(&((MAX_WS_PAYLOAD_BYTES as u64) + 1).to_be_bytes());
+        let mut over_cursor = io::Cursor::new(over);
+        assert!(read_upstream_ws_frame(&mut over_cursor, &stop).is_err());
+
+        // Valid unmasked binary frame decodes cleanly.
+        let mut ok_wire = vec![0x82u8, 3, 0x10, 0x20, 0x30];
+        let mut ok_cursor = io::Cursor::new(std::mem::take(&mut ok_wire));
+        let frame = read_upstream_ws_frame(&mut ok_cursor, &stop)
+            .map_err(|e| format!("valid frame failed: {e}"))?;
+        assert_eq!(frame, Some((OPCODE_BINARY, vec![0x10, 0x20, 0x30])));
         Ok(())
     }
 }

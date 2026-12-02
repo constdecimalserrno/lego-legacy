@@ -9,20 +9,37 @@
 
 mod common;
 
-use common::{connect_ws, raw_http_call, read_ws_binary_frame, stub_child_launcher, ScratchDir};
+use common::{
+    connect_ws, drain_sim_http_headers, raw_http_call, read_sim_ws_frame_raw, read_ws_binary_frame,
+    stub_child_launcher, ScratchDir, SimWsStream,
+};
 use lego_legacy_core::control::json::{parse_json, JsonValue};
 use lego_legacy_core::control::ws::{
-    decode_audio_frame, decode_binary_frame, FRAME_FLAG_PNG_KEYFRAME,
+    decode_audio_frame, decode_binary_frame, encode_binary_frame, websocket_accept_key,
+    write_handshake_response, write_ws_frame, FRAME_FLAG_PNG_KEYFRAME, OPCODE_BINARY, OPCODE_CLOSE,
 };
 use lego_legacy_core::png::decode_to_bgra;
 use lego_legacy_core::testkit::spectator::HttpClient;
-use lego_tv::playlist::{ChannelMode, PlaylistConfig, RunnableTitle};
-use lego_tv::runner::RunnerConfig;
-use lego_tv::server::{ServerConfig, TvServer};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use lego_tv::playlist::{
+    build_playlist_with, ChannelMode, PlaylistConfig, RouteSource, RunnableTitle,
+};
+use lego_tv::proxy::{
+    ChildHttpTransport, WsRelaySession, WsStepOutcome, WsUpstreamTransport, UPSTREAM_WS_KEY,
+};
+use lego_tv::runner::{ChildHandle, RunnerConfig, SupervisorBackend, SupervisorEngine};
+use lego_tv::server::{
+    dispatch_tv_api_with, handle_proxy_http_with, read_http_request, ServerConfig, TvServer,
+};
+use lego_tv::state::{SharedState, TvState};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Cursor, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -838,5 +855,848 @@ fn free_play_agent_and_human_tune_launch_without_route_and_reject_non_ws_streams
     );
 
     server.stop();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 Sim-vs-Real Drift Check (`PROG-006`, #477)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DriftStepRecord {
+    label: &'static str,
+    http_status: u16,
+    mode: String,
+    agent_claimed: bool,
+    channel_index: u64,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DriftRunTrace {
+    playlist_status: u16,
+    playlist_len: u64,
+    playlist_titles: Vec<String>,
+    steps: Vec<DriftStepRecord>,
+    ws_gen_before: u64,
+    ws_gen_after: u64,
+    ws_delivered_post_switch_frame: bool,
+}
+
+fn parse_status_fields(body: &[u8]) -> Result<(String, bool, u64, u64), String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("status utf8: {e}"))?;
+    let val = parse_json(text)?;
+    let obj = val.as_object().ok_or("status JSON not an object")?;
+    let mode = obj
+        .get("mode")
+        .and_then(JsonValue::as_str)
+        .ok_or("status missing `mode`")?
+        .to_owned();
+    let agent_claimed = obj
+        .get("agent_claimed")
+        .and_then(JsonValue::as_bool)
+        .ok_or("status missing `agent_claimed`")?;
+    let channel_index = obj
+        .get("channel_index")
+        .and_then(JsonValue::as_u64)
+        .ok_or("status missing `channel_index`")?;
+    let generation = obj
+        .get("generation")
+        .and_then(JsonValue::as_u64)
+        .ok_or("status missing `generation`")?;
+    Ok((mode, agent_claimed, channel_index, generation))
+}
+
+fn parse_playlist_summary(body: &[u8]) -> Result<(u64, Vec<String>), String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("playlist utf8: {e}"))?;
+    let val = parse_json(text)?;
+    let obj = val.as_object().ok_or("playlist JSON not an object")?;
+    let len = obj
+        .get("playlist_len")
+        .and_then(JsonValue::as_u64)
+        .ok_or("playlist missing `playlist_len`")?;
+    let entries = obj
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .ok_or("playlist missing `entries`")?;
+    let mut titles = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let title = entry
+            .as_object()
+            .and_then(|o| o.get("title"))
+            .and_then(JsonValue::as_str)
+            .ok_or("playlist entry missing `title`")?;
+        titles.push(title.to_owned());
+    }
+    Ok((len, titles))
+}
+
+fn run_drift_sequence_on_real_server() -> Result<DriftRunTrace, String> {
+    let scratch = ScratchDir::new("drift-real")?;
+    let routes_root = scratch.path().join("routes");
+    write_route(&routes_root, "lego-racers", "drift-a", 5000)?;
+    write_route(&routes_root, "lego-island", "drift-b", 4000)?;
+
+    let mut server = start_stub_tv(
+        scratch.path(),
+        &routes_root,
+        Duration::from_secs(5),
+        15,
+        true,
+    )?;
+    let http = HttpClient::new(server.addr()).with_timeout(Duration::from_secs(10));
+    let _ = wait_for_generation(&http, 1, Duration::from_secs(10))?;
+
+    // 1. Initial playlist load & status.
+    let (playlist_status, playlist_body) = http.http_request("GET", "/api/tv/playlist", None)?;
+    let (playlist_len, playlist_titles) = parse_playlist_summary(&playlist_body)?;
+    let (st_code, st_body) = http.http_request("GET", "/api/tv/status", None)?;
+    let (m, ac, ci, g) = parse_status_fields(&st_body)?;
+    let mut steps = vec![DriftStepRecord {
+        label: "initial_status",
+        http_status: st_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    }];
+
+    // 2. Human `/api/act` -> stays Script, agent_claimed == false.
+    let (h_act_code, _) = http.http_request(
+        "POST",
+        "/api/act",
+        Some(r#"{"action":"move","x":120,"y":90,"source":"human","wait":false}"#),
+    )?;
+    let (_, st2) = http.http_request("GET", "/api/tv/status", None)?;
+    let (m, ac, ci, g) = parse_status_fields(&st2)?;
+    steps.push(DriftStepRecord {
+        label: "human_act",
+        http_status: h_act_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 3. Agent `/api/act` -> auto-claims Agent, agent_claimed == true.
+    let (a_act_code, _) = http.http_request(
+        "POST",
+        "/api/act",
+        Some(r#"{"action":"move","x":140,"y":100,"wait":false}"#),
+    )?;
+    let (_, st3) = http.http_request("GET", "/api/tv/status", None)?;
+    let (m, ac, ci, g) = parse_status_fields(&st3)?;
+    steps.push(DriftStepRecord {
+        label: "agent_act",
+        http_status: a_act_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 4. Human takeover -> Human, agent_claimed preserved true.
+    let (take_code, take_body) = http.http_request("POST", "/api/tv/takeover", Some("{}"))?;
+    let (m, ac, ci, g) = parse_status_fields(&take_body)?;
+    steps.push(DriftStepRecord {
+        label: "human_takeover",
+        http_status: take_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 5a. Human `/api/mode` (`source: "human"`) leaves Human + agent_claimed preserved.
+    let (h_mode_code, _) = http.http_request(
+        "POST",
+        "/api/mode",
+        Some(r#"{"pace":1.0,"source":"human"}"#),
+    )?;
+    let (_, st5a) = http.http_request("GET", "/api/tv/status", None)?;
+    let (m, ac, ci, g) = parse_status_fields(&st5a)?;
+    steps.push(DriftStepRecord {
+        label: "human_mode",
+        http_status: h_mode_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 5b. `POST /api/tv/release` -> restores Agent.
+    let (rel_code, rel_body) = http.http_request("POST", "/api/tv/release", Some("{}"))?;
+    let (m, ac, ci, g) = parse_status_fields(&rel_body)?;
+    steps.push(DriftStepRecord {
+        label: "human_release",
+        http_status: rel_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 6. `POST /api/tv/agent/release` -> restores Script, agent_claimed == false.
+    let (arel_code, arel_body) = http.http_request("POST", "/api/tv/agent/release", Some("{}"))?;
+    let (m, ac, ci, g_before) = parse_status_fields(&arel_body)?;
+    steps.push(DriftStepRecord {
+        label: "agent_release",
+        http_status: arel_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g_before,
+    });
+
+    // 7. Persistent `/api/stream?fps=30` WS across `POST /api/tv/next`.
+    let mut video_ws = connect_ws(server.addr(), "/api/stream?fps=30")?;
+    let v1_bytes = read_ws_binary_frame(&mut video_ws, Duration::from_secs(6))?;
+    let v1_hdr = decode_binary_frame(&v1_bytes).ok_or("real drift: invalid v1 binary header")?;
+    assert_eq!(v1_hdr.kind, FRAME_FLAG_PNG_KEYFRAME);
+    let (_, _, v1_bgra) = decode_to_bgra(v1_hdr.payload)?;
+    let seg1_pixel = v1_bgra
+        .get(0..4)
+        .ok_or("real drift: v1 frame too short")?
+        .to_vec();
+
+    let (next_code, next_body) = http.http_request("POST", "/api/tv/next", Some("{}"))?;
+    let (m, ac, ci, g_after) = parse_status_fields(&next_body)?;
+    steps.push(DriftStepRecord {
+        label: "tv_next",
+        http_status: next_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g_after,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_seg2 = false;
+    while Instant::now() < deadline {
+        let frame = read_ws_binary_frame(&mut video_ws, Duration::from_secs(4))?;
+        let hdr = decode_binary_frame(&frame).ok_or("real drift: invalid relayed header")?;
+        if hdr.kind == FRAME_FLAG_PNG_KEYFRAME {
+            let (_, _, bgra) = decode_to_bgra(hdr.payload)?;
+            if bgra.get(0..4) != Some(seg1_pixel.as_slice()) {
+                saw_seg2 = true;
+                break;
+            }
+        }
+    }
+
+    server.stop();
+    Ok(DriftRunTrace {
+        playlist_status,
+        playlist_len,
+        playlist_titles,
+        steps,
+        ws_gen_before: g_before,
+        ws_gen_after: g_after,
+        ws_delivered_post_switch_frame: saw_seg2,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct DriftSimChildMeta {
+    title_key: String,
+    owner: String,
+    route_active: bool,
+}
+
+#[derive(Default)]
+struct DriftSimWorld {
+    live_children: BTreeMap<SocketAddr, DriftSimChildMeta>,
+    next_port: u16,
+    now_ms: u64,
+}
+
+struct DriftSimChild {
+    addr: SocketAddr,
+    world: Rc<RefCell<DriftSimWorld>>,
+    stopped: bool,
+}
+
+impl ChildHandle for DriftSimChild {
+    fn control_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn try_exited(&mut self) -> bool {
+        self.stopped || !self.world.borrow().live_children.contains_key(&self.addr)
+    }
+
+    fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            self.world.borrow_mut().live_children.remove(&self.addr);
+        }
+    }
+}
+
+impl Drop for DriftSimChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone)]
+struct DriftSimHttp(Rc<RefCell<DriftSimWorld>>);
+
+impl ChildHttpTransport for DriftSimHttp {
+    type Stream = Cursor<Vec<u8>>;
+
+    fn exchange(
+        &self,
+        addr: SocketAddr,
+        request_wire: &[u8],
+        _timeout: Duration,
+    ) -> Result<Self::Stream, String> {
+        let mut world = self.0.borrow_mut();
+        let Some(child) = world.live_children.get_mut(&addr) else {
+            return Err(format!("connection refused: unknown child addr {addr}"));
+        };
+        let mut req_cur = Cursor::new(request_wire);
+        let req = read_http_request(&mut req_cur)
+            .map_err(|(_, msg)| format!("drift sim parse request: {msg}"))?
+            .ok_or_else(|| "empty drift sim child request".to_owned())?;
+
+        let body = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/status") => format!(
+                "{{\"ok\":true,\"title\":\"{}\",\"flip\":1,\"route_active\":{},\"declared_ms\":16,\"owner\":\"{}\",\"status\":{{\"finished\":false,\"outcome\":null}}}}",
+                child.title_key, child.route_active, child.owner
+            ),
+            ("POST", "/api/mode") => {
+                if let Ok(text) = std::str::from_utf8(&req.body) {
+                    if let Ok(val) = parse_json(text.trim()) {
+                        if let Some(obj) = val.as_object() {
+                            if obj
+                                .get("abort_route")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false)
+                            {
+                                child.route_active = false;
+                            }
+                            if let Some(owner) = obj.get("owner").and_then(JsonValue::as_str) {
+                                child.owner = owner.to_owned();
+                            }
+                        }
+                    }
+                }
+                format!(
+                    "{{\"ok\":true,\"owner\":\"{}\",\"route_active\":{}}}",
+                    child.owner, child.route_active
+                )
+            }
+            ("POST", "/api/act") => r#"{"ok":true}"#.to_owned(),
+            _ => {
+                let err_body = format!(
+                    "{{\"ok\":false,\"error\":\"unhandled {} {}\"}}",
+                    req.method, req.path
+                );
+                let wire = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{err_body}",
+                    err_body.len()
+                );
+                return Ok(Cursor::new(wire.into_bytes()));
+            }
+        };
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        Ok(Cursor::new(wire.into_bytes()))
+    }
+}
+
+struct DriftSimBackend {
+    world: Rc<RefCell<DriftSimWorld>>,
+    http: DriftSimHttp,
+}
+
+impl ChildHttpTransport for DriftSimBackend {
+    type Stream = Cursor<Vec<u8>>;
+
+    fn exchange(
+        &self,
+        addr: SocketAddr,
+        request_wire: &[u8],
+        timeout: Duration,
+    ) -> Result<Self::Stream, String> {
+        self.http.exchange(addr, request_wire, timeout)
+    }
+}
+
+impl SupervisorBackend for DriftSimBackend {
+    type Child = DriftSimChild;
+
+    fn spawn_child(
+        &mut self,
+        title_key: &str,
+        route: Option<&RouteSource>,
+        _stop: &AtomicBool,
+    ) -> Result<Self::Child, String> {
+        let mut world = self.world.borrow_mut();
+        let port = 35_000u16.saturating_add(world.next_port);
+        world.next_port = world.next_port.saturating_add(1);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        world.live_children.insert(
+            addr,
+            DriftSimChildMeta {
+                title_key: title_key.to_owned(),
+                owner: "agent".to_owned(),
+                route_active: route.is_some(),
+            },
+        );
+        drop(world);
+        Ok(DriftSimChild {
+            addr,
+            world: Rc::clone(&self.world),
+            stopped: false,
+        })
+    }
+
+    fn refresh_playlist(&mut self) -> Result<lego_tv::playlist::BuiltPlaylist, String> {
+        Err("refresh_playlist unused in drift sequence".to_owned())
+    }
+
+    fn update_session_title(&mut self, _title_key: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct DriftSimWsTransport {
+    world: Rc<RefCell<DriftSimWorld>>,
+    active_peer: Option<(SocketAddr, SimWsStream)>,
+}
+
+impl WsUpstreamTransport for DriftSimWsTransport {
+    type Stream = SimWsStream;
+
+    fn connect(&mut self, addr: SocketAddr, _raw_target: &str) -> io::Result<Self::Stream> {
+        if !self.world.borrow().live_children.contains_key(&addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("connection refused: unknown child addr {addr}"),
+            ));
+        }
+        let (client_end, mut server_end) = SimWsStream::pair();
+        let accept = websocket_accept_key(UPSTREAM_WS_KEY);
+        write!(
+            server_end,
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )?;
+        self.active_peer = Some((addr, server_end));
+        Ok(client_end)
+    }
+}
+
+fn sim_http_call(
+    method: &str,
+    target: &str,
+    body: &str,
+    state: &SharedState,
+    http: &DriftSimHttp,
+    engine: &mut SupervisorEngine<DriftSimBackend>,
+    now_ms: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let wire = format!(
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut cur = Cursor::new(wire.as_bytes());
+    let req = read_http_request(&mut cur)
+        .map_err(|(code, msg)| format!("sim read_http_request ({code}): {msg}"))?
+        .ok_or_else(|| "sim read_http_request returned None".to_owned())?;
+
+    let mut out = Vec::new();
+    if req.path.starts_with("/api/tv/") {
+        let resp = dispatch_tv_api_with(&req, state, http, now_ms, |cmd| {
+            let _ = engine.handle_cmd(cmd, now_ms);
+            Ok(())
+        });
+        resp.write_to(&mut out)
+            .map_err(|e| format!("sim write_to: {e}"))?;
+    } else {
+        handle_proxy_http_with(&req, state, http, now_ms, &mut out);
+    }
+
+    let sep = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "sim wire response missing header terminator".to_owned())?;
+    let head = std::str::from_utf8(out.get(..sep).ok_or("head slice")?)
+        .map_err(|e| format!("sim head utf8: {e}"))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("sim invalid status line: {head}"))?;
+    let resp_body = out.get(sep + 4..).unwrap_or_default().to_vec();
+    Ok((status, resp_body))
+}
+
+fn run_drift_sequence_on_in_memory_sim() -> Result<DriftRunTrace, String> {
+    let mut routes: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let root = PathBuf::from("/sim-drift/routes");
+    routes.insert(
+        root.join("lego-racers").join("drift-a.route"),
+        "#lego-legacy-route 1\nflip 1 move 10 10\nflip 5000 move 20 20\n".to_owned(),
+    );
+    routes.insert(
+        root.join("lego-island").join("drift-b.route"),
+        "#lego-legacy-route 1\nflip 1 move 10 10\nflip 4000 move 20 20\n".to_owned(),
+    );
+    let playlist_cfg = PlaylistConfig {
+        routes_dirs: vec![root],
+        include_default_disk_roots: false,
+        channel: ChannelMode::All,
+        include_short: false,
+        runnable_override: Some(two_stub_titles()),
+        bundled_routes: &[],
+        ..PlaylistConfig::default()
+    };
+    let built = build_playlist_with(
+        &playlist_cfg,
+        |dir| {
+            let found: Vec<PathBuf> = routes
+                .keys()
+                .filter(|p| p.parent() == Some(dir))
+                .cloned()
+                .collect();
+            if found.is_empty() {
+                Err(io::Error::new(io::ErrorKind::NotFound, "no dir"))
+            } else {
+                Ok(found)
+            }
+        },
+        |path| {
+            routes
+                .get(path)
+                .cloned()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no file"))
+        },
+        || 1,
+    )?;
+
+    let world = Rc::new(RefCell::new(DriftSimWorld {
+        live_children: BTreeMap::new(),
+        next_port: 0,
+        now_ms: 1_000,
+    }));
+    let http = DriftSimHttp(Rc::clone(&world));
+    let state = SharedState::new(TvState::new(
+        built.entries,
+        built.runnable_titles,
+        false,
+        300,
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let backend = DriftSimBackend {
+        world: Rc::clone(&world),
+        http: http.clone(),
+    };
+    let mut engine = SupervisorEngine::new(
+        backend,
+        state.clone(),
+        Arc::clone(&stop),
+        Duration::from_secs(5),
+        None,
+    );
+    let now_ms = world.borrow().now_ms;
+    engine.start_initial(now_ms);
+
+    // 1. Initial playlist load & status.
+    let (playlist_status, playlist_body) = sim_http_call(
+        "GET",
+        "/api/tv/playlist",
+        "",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (playlist_len, playlist_titles) = parse_playlist_summary(&playlist_body)?;
+    let (st_code, st_body) = sim_http_call(
+        "GET",
+        "/api/tv/status",
+        "",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g) = parse_status_fields(&st_body)?;
+    let mut steps = vec![DriftStepRecord {
+        label: "initial_status",
+        http_status: st_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    }];
+
+    // 2. Human `/api/act` -> stays Script, agent_claimed == false.
+    let (h_act_code, _) = sim_http_call(
+        "POST",
+        "/api/act",
+        r#"{"action":"move","x":120,"y":90,"source":"human","wait":false}"#,
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (_, st2) = sim_http_call(
+        "GET",
+        "/api/tv/status",
+        "",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g) = parse_status_fields(&st2)?;
+    steps.push(DriftStepRecord {
+        label: "human_act",
+        http_status: h_act_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 3. Agent `/api/act` -> auto-claims Agent, agent_claimed == true.
+    let (a_act_code, _) = sim_http_call(
+        "POST",
+        "/api/act",
+        r#"{"action":"move","x":140,"y":100,"wait":false}"#,
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (_, st3) = sim_http_call(
+        "GET",
+        "/api/tv/status",
+        "",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g) = parse_status_fields(&st3)?;
+    steps.push(DriftStepRecord {
+        label: "agent_act",
+        http_status: a_act_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 4. Human takeover -> Human, agent_claimed preserved true.
+    let (take_code, take_body) = sim_http_call(
+        "POST",
+        "/api/tv/takeover",
+        "{}",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g) = parse_status_fields(&take_body)?;
+    steps.push(DriftStepRecord {
+        label: "human_takeover",
+        http_status: take_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 5a. Human `/api/mode` (`source: "human"`).
+    let (h_mode_code, _) = sim_http_call(
+        "POST",
+        "/api/mode",
+        r#"{"pace":1.0,"source":"human"}"#,
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (_, st5a) = sim_http_call(
+        "GET",
+        "/api/tv/status",
+        "",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g) = parse_status_fields(&st5a)?;
+    steps.push(DriftStepRecord {
+        label: "human_mode",
+        http_status: h_mode_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 5b. `POST /api/tv/release` -> restores Agent.
+    let (rel_code, rel_body) = sim_http_call(
+        "POST",
+        "/api/tv/release",
+        "{}",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g) = parse_status_fields(&rel_body)?;
+    steps.push(DriftStepRecord {
+        label: "human_release",
+        http_status: rel_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g,
+    });
+
+    // 6. `POST /api/tv/agent/release` -> restores Script, agent_claimed == false.
+    let (arel_code, arel_body) = sim_http_call(
+        "POST",
+        "/api/tv/agent/release",
+        "{}",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g_before) = parse_status_fields(&arel_body)?;
+    steps.push(DriftStepRecord {
+        label: "agent_release",
+        http_status: arel_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g_before,
+    });
+
+    // 7. Persistent `/api/stream?fps=30` WS across `POST /api/tv/next`.
+    let (mut relay_client, mut browser_client) = SimWsStream::pair();
+    write_handshake_response(&mut relay_client, "dGhlIHNhbXBsZSBub25jZQ==")
+        .map_err(|e| format!("sim WS handshake write: {e}"))?;
+    let ds_hdr = drain_sim_http_headers(&mut browser_client)?;
+    assert!(ds_hdr.contains(" 101 "));
+
+    let mut ws_session = WsRelaySession::new(
+        DriftSimWsTransport {
+            world: Rc::clone(&world),
+            active_peer: None,
+        },
+        "/api/stream?fps=30".to_owned(),
+        now_ms,
+    );
+    let o_conn1 = ws_session
+        .step(&mut relay_client, &state, &stop, now_ms)
+        .map_err(|e| format!("sim WS gen1 connect: {e}"))?;
+    assert_eq!(o_conn1, WsStepOutcome::Continue);
+
+    let frame_gen1 = encode_binary_frame(FRAME_FLAG_PNG_KEYFRAME, 1, 16, 16, b"sim-gen-1-kf");
+    if let Some((_, peer)) = &mut ws_session.transport_mut().active_peer {
+        write_ws_frame(peer, OPCODE_BINARY, &frame_gen1)
+            .map_err(|e| format!("sim WS write gen1: {e}"))?;
+    }
+    let _ = ws_session
+        .step(&mut relay_client, &state, &stop, now_ms)
+        .map_err(|e| format!("sim WS relay gen1: {e}"))?;
+    let got1 = read_sim_ws_frame_raw(&mut browser_client)
+        .map_err(|e| format!("sim WS read gen1: {e}"))?
+        .ok_or("sim WS missing gen1 frame")?;
+    assert_eq!(got1.opcode, OPCODE_BINARY);
+    let hdr1 = decode_binary_frame(&got1.payload).ok_or("sim WS invalid gen1 binary header")?;
+    assert_eq!(hdr1.payload, b"sim-gen-1-kf");
+
+    let (next_code, next_body) = sim_http_call(
+        "POST",
+        "/api/tv/next",
+        "{}",
+        &state,
+        &http,
+        &mut engine,
+        now_ms,
+    )?;
+    let (m, ac, ci, g_after) = parse_status_fields(&next_body)?;
+    steps.push(DriftStepRecord {
+        label: "tv_next",
+        http_status: next_code,
+        mode: m,
+        agent_claimed: ac,
+        channel_index: ci,
+        generation: g_after,
+    });
+
+    // Step same WS session -> immediately closes old upstream & dials new generation child.
+    let o_switch = ws_session
+        .step(&mut relay_client, &state, &stop, now_ms)
+        .map_err(|e| format!("sim WS gen switch: {e}"))?;
+    assert_eq!(o_switch, WsStepOutcome::Continue);
+    assert_eq!(ws_session.active_generation(), Some(g_after));
+
+    let frame_gen2 = encode_binary_frame(FRAME_FLAG_PNG_KEYFRAME, 1, 16, 16, b"sim-gen-2-kf");
+    if let Some((_, peer)) = &mut ws_session.transport_mut().active_peer {
+        write_ws_frame(peer, OPCODE_BINARY, &frame_gen2)
+            .map_err(|e| format!("sim WS write gen2: {e}"))?;
+    }
+    let _ = ws_session
+        .step(&mut relay_client, &state, &stop, now_ms)
+        .map_err(|e| format!("sim WS relay gen2: {e}"))?;
+    let got2 = read_sim_ws_frame_raw(&mut browser_client)
+        .map_err(|e| format!("sim WS read gen2: {e}"))?
+        .ok_or("sim WS missing gen2 frame")?;
+    assert_ne!(
+        got2.opcode, OPCODE_CLOSE,
+        "sim WS must never send OPCODE_CLOSE across channel switch"
+    );
+    assert_eq!(got2.opcode, OPCODE_BINARY);
+    let hdr2 = decode_binary_frame(&got2.payload).ok_or("sim WS invalid gen2 binary header")?;
+    let saw_seg2 = hdr2.kind == FRAME_FLAG_PNG_KEYFRAME && hdr2.payload != hdr1.payload;
+
+    engine.shutdown();
+    Ok(DriftRunTrace {
+        playlist_status,
+        playlist_len,
+        playlist_titles,
+        steps,
+        ws_gen_before: g_before,
+        ws_gen_after: g_after,
+        ws_delivered_post_switch_frame: saw_seg2,
+    })
+}
+
+#[test]
+fn sim_world_matches_real_tv_server_without_drift() -> Result<(), String> {
+    let real_trace = run_drift_sequence_on_real_server()?;
+    let sim_trace = run_drift_sequence_on_in_memory_sim()?;
+
+    assert_eq!(
+        sim_trace, real_trace,
+        "PROG-006 drift detected between in-memory sim and real TvServer"
+    );
+    assert_eq!(real_trace.playlist_status, 200);
+    assert_eq!(real_trace.playlist_len, 2);
+    assert_eq!(
+        real_trace.playlist_titles,
+        vec!["lego-racers", "lego-island"]
+    );
+    assert_eq!(real_trace.ws_gen_after, real_trace.ws_gen_before + 1);
+    assert!(
+        real_trace.ws_delivered_post_switch_frame,
+        "persistent downstream WS must deliver post-switch frame on both sim and real TvServer"
+    );
     Ok(())
 }
