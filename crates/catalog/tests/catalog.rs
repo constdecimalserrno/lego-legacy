@@ -649,3 +649,65 @@ fn a_general_midi_scale_and_the_gs_shaker_sound_and_sound_the_same_every_time() 
         "68a20ae67b427edc74c2729a00af7ccd13c6777565a87ca2b53a18aac156f59c"
     );
 }
+
+#[test]
+fn bundled_routes_cover_every_committed_title_route_and_parse_cleanly() -> Result<(), String> {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let valid_titles: BTreeSet<&str> = TITLES.iter().map(|t| t.key).collect();
+
+    let mut bundled_pairs = BTreeSet::new();
+    for route in lego_legacy_catalog::BUNDLED_ROUTES {
+        if !valid_titles.contains(route.title) {
+            return Err(format!("bundled route has unknown title `{}`", route.title));
+        }
+        if !bundled_pairs.insert((route.title.to_owned(), route.name.to_owned())) {
+            return Err(format!(
+                "duplicate bundled route `{}/{}`",
+                route.title, route.name
+            ));
+        }
+        lego_legacy_core::route::Route::parse(route.text).map_err(|e| {
+            format!(
+                "bundled route `{}/{}` failed to parse: {e}",
+                route.title, route.name
+            )
+        })?;
+    }
+
+    let mut disk_pairs = BTreeSet::new();
+    let titles_dir = workspace_root.join("titles");
+    let title_entries = std::fs::read_dir(&titles_dir)
+        .map_err(|e| format!("read {}: {e}", titles_dir.display()))?;
+    for entry in title_entries {
+        let entry = entry.map_err(|e| format!("read titles entry: {e}"))?;
+        let title_key = entry.file_name().to_string_lossy().into_owned();
+        let routes_dir = entry.path().join("routes");
+        if !routes_dir.is_dir() {
+            continue;
+        }
+        let route_entries = std::fs::read_dir(&routes_dir)
+            .map_err(|e| format!("read {}: {e}", routes_dir.display()))?;
+        for route_entry in route_entries {
+            let route_entry = route_entry.map_err(|e| format!("read route entry: {e}"))?;
+            let path = route_entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("route") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            disk_pairs.insert((title_key.clone(), stem.to_owned()));
+        }
+    }
+
+    if bundled_pairs != disk_pairs {
+        return Err(format!(
+            "BUNDLED_ROUTES mismatch with titles/*/routes/*.route:\n  missing from BUNDLED_ROUTES: {:?}\n  extra in BUNDLED_ROUTES: {:?}",
+            disk_pairs.difference(&bundled_pairs).collect::<Vec<_>>(),
+            bundled_pairs.difference(&disk_pairs).collect::<Vec<_>>(),
+        ));
+    }
+    Ok(())
+}

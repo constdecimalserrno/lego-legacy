@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of a crate's version means
 
 ## 0.1.0 — 2026-12-01
 
+Adds `BundledRoute` and `BUNDLED_ROUTES` embedding every committed `titles/*/routes/*.route` script via `include_str!` for `lego-tv` and other catalog consumers (`crates/catalog/{src/lib.rs,tests/catalog.rs}`, #461).
+
 Adds `lego-stunt-rally` (`LEGO_STUNT_RALLY`) as the ninth title in `TITLES` (`crates/catalog/{Cargo.toml,src/lib.rs,tests/catalog.rs}`, #446).
 
 Adds `lego-island-2` (`LEGO_ISLAND_2`) as the eighth title in `TITLES` (`crates/catalog/{Cargo.toml,src/lib.rs,tests/catalog.rs}`, #427).
