@@ -66,6 +66,10 @@ pub struct Tree {
     /// Guest paths, upper-cased and with their separators normalised, to what
     /// stands behind them.
     files: BTreeMap<String, Source>,
+    /// Original filename casing for declared and written guest paths, keyed by
+    /// `Self::key(guest_path)`. Used by `FindFirstFileA` (`matching_entries`) so
+    /// titles comparing extensions case-sensitively see real Windows filenames.
+    display_names: BTreeMap<String, String>,
     iso: Option<Iso>,
     /// An archive member that would not come out, until the machine stops at
     /// it (#169).
@@ -88,10 +92,31 @@ impl Tree {
             cabinet: None,
             archive: None,
             files: BTreeMap::new(),
+            display_names: BTreeMap::new(),
             iso: None,
             wall: None,
             profile: None,
         }
+    }
+
+    /// Record the original basename of `guest_path` for `FindFirstFileA`
+    /// enumeration.
+    fn record_display_name(&mut self, guest_path: &str) {
+        let key = Self::key(guest_path);
+        let base = guest_path
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !base.is_empty() {
+            self.display_names.insert(key, base.to_owned());
+        }
+    }
+
+    fn insert_file(&mut self, guest_path: &str, source: Source) {
+        self.record_display_name(guest_path);
+        self.files.insert(Self::key(guest_path), source);
     }
 
     /// Give the tree the pressing its files come from.
@@ -249,6 +274,7 @@ impl Tree {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&path, bytes)?;
+        self.record_display_name(guest_path);
         Ok(path)
     }
 
@@ -341,11 +367,11 @@ impl Tree {
                 }
             }
             if entry.in_cabinet() {
-                self.files.insert(Self::key(&guest), Source::Packed(index));
+                self.insert_file(&guest, Source::Packed(index));
             } else {
                 let rel = crate::title::disc_join(&entry.directory, &entry.name);
                 let on_disc = crate::title::disc_join(cab_dir, &rel);
-                self.files.insert(Self::key(&guest), Source::Disc(on_disc));
+                self.insert_file(&guest, Source::Disc(on_disc));
             }
             declared += 1;
         }
@@ -383,10 +409,7 @@ impl Tree {
                     dirs.push(below);
                 } else {
                     let guest = format!("{root}\\{}", below.replace('/', "\\"));
-                    self.files.insert(
-                        Self::key(&guest),
-                        Source::Disc(format!("{here}/{}", entry.name)),
-                    );
+                    self.insert_file(&guest, Source::Disc(format!("{here}/{}", entry.name)));
                     declared += 1;
                 }
             }
@@ -415,8 +438,7 @@ impl Tree {
         let expanded = crate::is3::Archive::open(&iso.read(archive)?)?;
         for (index, member) in expanded.members().iter().enumerate() {
             let guest = format!("{root}\\{}", member.path());
-            self.files
-                .insert(Self::key(&guest), Source::Imploded(index));
+            self.insert_file(&guest, Source::Imploded(index));
         }
         let mut declared = expanded.members().len();
         self.archive = Some((expanded, archive.to_owned()));
@@ -481,8 +503,7 @@ impl Tree {
 
     /// Declare a file the installer would have written rather than copied.
     pub fn declare(&mut self, guest_path: &str, bytes: Vec<u8>) {
-        self.files
-            .insert(Self::key(guest_path), Source::Declared(bytes));
+        self.insert_file(guest_path, Source::Declared(bytes));
     }
 
     /// Whether the tree holds a path.
@@ -690,6 +711,78 @@ impl Tree {
         }
         out
     }
+
+    /// Like [`Tree::matching`], but returns original Windows filename casing
+    /// (so titles performing case-sensitive extension checks like `strcmp(".trk")`
+    /// match installed files) and includes mutable files written into the
+    /// active profile directory in deterministic sorted order.
+    #[must_use]
+    pub fn matching_entries(&self, dir: &str, pattern: &str) -> Vec<(String, u32)> {
+        let dir_key = Self::key(dir);
+        let prefix = if dir_key.ends_with('\\') {
+            dir_key.clone()
+        } else {
+            format!("{dir_key}\\")
+        };
+        let pat_key = Self::key(pattern);
+        let mut by_key: BTreeMap<String, (String, u32)> = BTreeMap::new();
+        for (path, source) in &self.files {
+            let Some(name_key) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if name_key.contains('\\') || !matches(name_key, &pat_key) {
+                continue;
+            }
+            let size = match source {
+                Source::Declared(bytes) => u32::try_from(bytes.len()).unwrap_or(0),
+                Source::Packed(index) => self
+                    .cabinet
+                    .as_ref()
+                    .and_then(|(c, _)| c.entries().get(*index))
+                    .map_or(0, |e| e.expanded),
+                Source::Imploded(index) => self
+                    .archive
+                    .as_ref()
+                    .and_then(|(a, _)| a.members().get(*index))
+                    .map_or(0, |m| m.expanded),
+                Source::Disc(_) => 0,
+            };
+            let display = self
+                .display_names
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| name_key.to_owned());
+            by_key.insert(name_key.to_owned(), (display, size));
+        }
+        if let Some(host_dir) = self.profile_path(&dir_key) {
+            if let Ok(entries) = std::fs::read_dir(&host_dir) {
+                for entry in entries.flatten() {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let Ok(raw_name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    let name_key = raw_name.to_ascii_uppercase();
+                    if !matches(&name_key, &pat_key) {
+                        continue;
+                    }
+                    let full_key = format!("{prefix}{name_key}");
+                    let display = self
+                        .display_names
+                        .get(&full_key)
+                        .cloned()
+                        .unwrap_or_else(|| raw_name.to_ascii_lowercase());
+                    let size = u32::try_from(meta.len()).unwrap_or(u32::MAX);
+                    by_key.insert(name_key, (display, size));
+                }
+            }
+        }
+        by_key.into_values().collect()
+    }
 }
 
 #[cfg(test)]
@@ -708,5 +801,40 @@ mod tests {
         );
         assert_eq!(Tree::key("C:\\..\\.."), "C:\\");
         assert_eq!(Tree::key("*.txt"), "*.TXT");
+    }
+
+    #[test]
+    fn matching_entries_preserves_case_and_enumerates_profile_files() {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .or_else(|| std::env::var_os("CARGO_TARGET_DIR"))
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join(format!("tree-matching-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let mut tree = Tree::new();
+        tree.set_profile(base.clone());
+        tree.declare("C:\\Game\\Tracks\\City1.trk", vec![1, 2, 3]);
+        tree.declare("C:\\Game\\Tracks\\camp01.trk", vec![4, 5]);
+        tree.write("C:\\Game\\Tracks\\Custom1.trk", &[9; 16])
+            .expect("write profile track");
+
+        let found = tree.matching_entries("C:\\Game\\Tracks", "*.*");
+        assert_eq!(
+            found,
+            vec![
+                ("camp01.trk".to_owned(), 2),
+                ("City1.trk".to_owned(), 3),
+                ("Custom1.trk".to_owned(), 16),
+            ]
+        );
+
+        // Cold restart: a fresh Tree with the same profile directory still
+        // enumerates persisted profile files with lowercase extension.
+        let mut reloaded = Tree::new();
+        reloaded.set_profile(base.clone());
+        let after = reloaded.matching_entries("C:\\Game\\Tracks", "*.trk");
+        assert_eq!(after, vec![("custom1.trk".to_owned(), 16)]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

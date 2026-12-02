@@ -3744,7 +3744,7 @@ fn find_first_file(ctx: &mut Ctx<'_>, args: &[u32]) -> Result<u32, Stop> {
             caller: 0,
         });
     }
-    let mut matches = ctx.tree.matching(&dir, &glob);
+    let mut matches = ctx.tree.matching_entries(&dir, &glob);
     if matches.is_empty()
         && !glob.is_empty()
         && !glob.ends_with(':')

@@ -23,15 +23,20 @@ use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::route::Route;
 use lego_legacy_core::runlog::RunLog;
 use lego_legacy_core::title::EntryImage;
+use lego_legacy_core::win32::advapi32::{load_registry_overrides, REGISTRY_FILE};
 use lego_legacy_core::{disc, hash, pe, testkit, Title};
 use lego_stunt_rally::LEGO_STUNT_RALLY;
 
 const ROOT: &str = LEGO_STUNT_RALLY.install_dir;
 const FIRST_LIGHT_BUDGET: u64 = 1_500_000_000;
+const RACE_BUDGET: u64 = 15_000_000_000;
+const RELOAD_BUDGET: u64 = 2_500_000_000;
+const CONSTRUCTION_BUDGET: u64 = 3_500_000_000;
 const SNAP_INTERVAL: u64 = 57;
 const SNAP_FLIP_LEGOSPIN: u64 = 57;
 const SNAP_FLIP_INTRO: u64 = 513;
 const SNAP_FLIP_MAIN_MENU: u64 = 570;
+const SNAP_FLIP_MID_RACE: u64 = 2_600;
 
 struct TempDir(PathBuf);
 
@@ -61,13 +66,17 @@ fn route_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn first_light_cli(data_root: &std::path::Path) -> Cli {
+fn route_cli(name: &str, data_root: &std::path::Path) -> Cli {
     Cli {
-        route: Some(route_path("first-light.route")),
+        route: Some(route_path(name)),
         data_root: Some(data_root.to_path_buf()),
         trace: Trace::Off,
         ..Cli::default()
     }
+}
+
+fn first_light_cli(data_root: &std::path::Path) -> Cli {
+    route_cli("first-light.route", data_root)
 }
 
 fn pcm_in_window(host: &Headless, start_flip: u64, end_flip: u64) -> Vec<i16> {
@@ -602,4 +611,318 @@ fn first_light_reaches_main_menu_exits_cleanly_and_matches_replay_and_cold_snaps
             );
         }
     }
+}
+
+#[test]
+fn championship_race_1_wins_persists_progress_reloads_and_matches_replay_and_midrace_snapshot() {
+    if !scratch() {
+        return;
+    }
+
+    // 1. Unflagged Championship Race 1 (`championship-race-1.route`, zero
+    //    `--guest-args`) driving all 3 laps to `#1 CHIP` finish + Victory
+    //    Parade, persisting `Campaign_Progress = "1"` into `profile/registry.llreg`,
+    //    and capturing a mid-race `LLSNAP v2` snapshot at flip 2600 in the same pass.
+    let route =
+        Route::load(&route_path("championship-race-1.route")).expect("load championship route");
+    let data_first = TempDir::new("race1-first");
+    let profile_first = data_first.path().join("profile");
+
+    let mut host_a = Headless::new().keeping(&[1_600, 2_900, 4_600, 5_020, 5_110]);
+    let mut machine_a = Machine::new(&LEGO_STUNT_RALLY, &mut host_a).expect("machine");
+    machine_a.load_title(&LEGO_STUNT_RALLY).expect("load title");
+    machine_a.route = Some(route.clone());
+    machine_a.snapshot_every = Some(SNAP_FLIP_MID_RACE);
+    assert_eq!(
+        machine_a
+            .set_profile(profile_first.clone())
+            .expect("fresh profile registry load"),
+        0
+    );
+    let mut log_a = RunLog::create("lsr-race1-a", Trace::Off).expect("log");
+    let dir_a = TempDir(log_a.dir().to_path_buf());
+    let finish_a = machine_a.run(&mut host_a, &mut log_a, RACE_BUDGET);
+    drop(log_a);
+    let digest_a = machine_a.state_digest();
+    let log_text_a = std::fs::read_to_string(dir_a.path().join("log")).expect("read race1 log");
+
+    assert_eq!(
+        finish_a.outcome,
+        lego_legacy_core::machine::Outcome::Exited { code: 0 },
+        "championship-race-1 must exit 0 natively, got {:?}",
+        finish_a.outcome
+    );
+    assert_eq!(finish_a.flips, 5_248);
+    assert!(
+        !log_text_a.contains("/NOINTROVIDEO"),
+        "championship-race-1 must run completely unflagged"
+    );
+    assert!(
+        log_text_a.contains("dmusic: PlaySegment"),
+        "expected DirectMusic segment playback during race"
+    );
+    assert!(
+        log_text_a.contains("dsound created at"),
+        "expected QMDX.dll DirectSound audio during race"
+    );
+
+    // Distinct non-black 3D racing, RACE OVER, Victory Parade, and unlocked-map frames.
+    let kept: Vec<_> = [
+        ("lap 1 racing", 1_600u64),
+        ("lap 2 racing", 2_900),
+        ("race over #1 Chip", 4_600),
+        ("victory parade", 5_020),
+        ("championship map unlocked", 5_110),
+    ]
+    .into_iter()
+    .map(|(label, flip)| {
+        let f = host_a
+            .frame(flip)
+            .unwrap_or_else(|| panic!("flip {flip} ({label}) must be kept"));
+        assert_eq!((f.width, f.height), (640, 480), "{label} size");
+        assert!(!f.is_uniform(), "{label} frame must be non-black");
+        (label, f)
+    })
+    .collect();
+    for pair in kept.windows(2) {
+        assert_ne!(
+            pair[0].1.pixels, pair[1].1.pixels,
+            "{} and {} must be visually distinct",
+            pair[0].0, pair[1].0
+        );
+    }
+
+    // Non-silent mixed racing PCM audio (DirectSound SFX + DirectMusic score).
+    let racing_pcm = pcm_in_window(&host_a, 1_500, 4_500);
+    let (racing_rms, racing_peak) = pcm_rms_and_peak(&racing_pcm);
+    assert!(
+        racing_pcm.len() >= 100_000 && racing_rms > 100.0 && racing_peak > 1_000,
+        "expected audible 3D racing PCM audio, got len={} rms={racing_rms:.1} peak={racing_peak}",
+        racing_pcm.len()
+    );
+
+    // Persisted guest registry overrides under `--data-root/profile/registry.llreg`.
+    let reg_path_a = profile_first.join(REGISTRY_FILE);
+    let reg_bytes_a = std::fs::read(&reg_path_a).expect("read persisted registry.llreg");
+    let overrides = load_registry_overrides(&profile_first)
+        .expect("decode registry.llreg")
+        .expect("registry.llreg present");
+    let lsr_vals = overrides
+        .get(r"HKLM\SOFTWARE\LEGO MEDIA\LEGO STUNT RALLY")
+        .expect("LEGO Stunt Rally registry key persisted");
+    let progress = lsr_vals
+        .get("CAMPAIGN_PROGRESS")
+        .and_then(|v| v.as_ref())
+        .expect("CAMPAIGN_PROGRESS persisted");
+    assert_eq!(progress.0, 1, "CAMPAIGN_PROGRESS is REG_SZ");
+    assert_eq!(
+        progress.1.as_slice(),
+        b"1",
+        "winning City Race 1 must advance CAMPAIGN_PROGRESS to \"1\""
+    );
+    assert!(
+        lsr_vals.contains_key("CAMPAIGN_PLAYER_AVATAR")
+            && lsr_vals.contains_key("CAMPAIGN_PLAYER_CAR"),
+        "saved campaign driver & car metadata must persist"
+    );
+
+    // 2. Cold second boot (`reload-save.route`) on the SAME `--data-root` proves
+    //    persisted campaign progress reloads and visually unlocks City Race 2 on
+    //    the Championship Map compared against a fresh profile.
+    let reloaded = testkit::run_on(
+        Headless::new().keeping(&[645]),
+        &LEGO_STUNT_RALLY,
+        &route_cli("reload-save.route", data_first.path()),
+        RELOAD_BUDGET,
+    );
+    reloaded
+        .assert_exited(0)
+        .assert_flips(763)
+        .assert_logged("registry loaded");
+    let map_unlocked = reloaded
+        .host
+        .frame(645)
+        .expect("reloaded championship map flip 645");
+    assert_eq!((map_unlocked.width, map_unlocked.height), (640, 480));
+    assert!(!map_unlocked.is_uniform());
+
+    let data_fresh = TempDir::new("race1-fresh-map");
+    let fresh_map_run = testkit::run_on(
+        Headless::new().keeping(&[645]),
+        &LEGO_STUNT_RALLY,
+        &route_cli("reload-save.route", data_fresh.path()),
+        RELOAD_BUDGET,
+    );
+    fresh_map_run.assert_exited(0).assert_flips(763);
+    let map_locked = fresh_map_run
+        .host
+        .frame(645)
+        .expect("fresh championship map flip 645");
+    assert_ne!(
+        map_unlocked.pixels, map_locked.pixels,
+        "persisted Campaign_Progress=1 must unlock City Race 2 on cold reload"
+    );
+
+    // 3. Side-by-side determinism: clean second unflagged run produces identical
+    //    machine finish, state digest, mixed PCM audio, and persisted registry bytes.
+    let data_second = TempDir::new("race1-second");
+    let second = testkit::run_headless(
+        &LEGO_STUNT_RALLY,
+        &route_cli("championship-race-1.route", data_second.path()),
+        RACE_BUDGET,
+    );
+    second.assert_exited(0);
+    assert_eq!(second.finish, finish_a, "replay finish matches");
+    assert_eq!(second.digest, digest_a, "replay state_digest matches");
+    assert_eq!(
+        second.host.audio_blocks, host_a.audio_blocks,
+        "replay racing PCM audio must be bit-exact"
+    );
+    let reg_bytes_b =
+        std::fs::read(data_second.path().join("profile").join(REGISTRY_FILE)).expect("read reg b");
+    assert_eq!(
+        reg_bytes_b, reg_bytes_a,
+        "persisted registry.llreg must be bit-exact across replays"
+    );
+
+    // 4. Mid-race LLSNAP v2 cold snapshot/restore parity (flip 2600 during Lap 2).
+    let snap = std::fs::read(
+        dir_a
+            .path()
+            .join(format!("flip-{SNAP_FLIP_MID_RACE}.snapshot")),
+    )
+    .expect("read mid-race flip-2600.snapshot");
+    let data_restore = TempDir::new("race1-restore");
+    let profile_restore = data_restore.path().join("profile");
+    let mut host_r = Headless::new();
+    let mut machine_r = Machine::new(&LEGO_STUNT_RALLY, &mut host_r).expect("machine");
+    machine_r.load_title(&LEGO_STUNT_RALLY).expect("load title");
+    machine_r.route = Some(route);
+    machine_r
+        .set_profile(profile_restore.clone())
+        .expect("restore profile");
+    machine_r
+        .restore_v2(&snap)
+        .expect("cold restore mid-race LLSNAP v2");
+    let mut log_r = RunLog::create("lsr-race1-restore", Trace::Off).expect("log");
+    let _dir_r = TempDir(log_r.dir().to_path_buf());
+    let finish_r = machine_r.run(&mut host_r, &mut log_r, RACE_BUDGET);
+    drop(log_r);
+
+    assert_eq!(finish_r, finish_a, "mid-race LLSNAP v2 finish parity");
+    assert_eq!(
+        machine_r.state_digest(),
+        digest_a,
+        "mid-race LLSNAP v2 state_digest parity"
+    );
+    let split = host_a.audio_blocks.len() - host_r.audio_blocks.len();
+    let shifted_flips: Vec<u64> = host_r
+        .audio_flips
+        .iter()
+        .map(|&f| f + SNAP_FLIP_MID_RACE)
+        .collect();
+    assert_eq!(
+        shifted_flips.as_slice(),
+        &host_a.audio_flips[split..],
+        "post-restore racing audio flips align"
+    );
+    assert_eq!(
+        host_r.audio_blocks.as_slice(),
+        &host_a.audio_blocks[split..],
+        "post-restore racing PCM audio is bit-exact"
+    );
+    let reg_bytes_r = std::fs::read(profile_restore.join(REGISTRY_FILE))
+        .expect("read post-restore registry.llreg");
+    assert_eq!(
+        reg_bytes_r, reg_bytes_a,
+        "post-restore persisted registry.llreg is bit-exact"
+    );
+}
+
+#[test]
+fn construction_mode_places_rotates_and_saves_track_deterministically() {
+    if !scratch() {
+        return;
+    }
+
+    let data_first = TempDir::new("constr-first");
+    let first = testkit::run_on(
+        Headless::new().keeping(&[625, 675, 740]),
+        &LEGO_STUNT_RALLY,
+        &route_cli("construction-mode.route", data_first.path()),
+        CONSTRUCTION_BUDGET,
+    );
+    first.assert_exited(0).assert_flips(918);
+    assert!(
+        !first.log.contains("/NOINTROVIDEO"),
+        "construction-mode must run completely unflagged"
+    );
+
+    let frame_initial = first.host.frame(625).expect("flip 625 construction grid");
+    let frame_placed = first.host.frame(675).expect("flip 675 placed piece");
+    let frame_save_ui = first.host.frame(740).expect("flip 740 save track UI");
+    for (label, frame) in [
+        ("construction initial", frame_initial),
+        ("construction piece placed", frame_placed),
+        ("construction save track UI", frame_save_ui),
+    ] {
+        assert_eq!((frame.width, frame.height), (640, 480), "{label} size");
+        assert!(!frame.is_uniform(), "{label} frame must be non-black");
+    }
+    assert_ne!(
+        frame_initial.pixels, frame_placed.pixels,
+        "rotating and placing track piece must change the 3D Construction Mode view"
+    );
+    assert_ne!(
+        frame_placed.pixels, frame_save_ui.pixels,
+        "Save Track opens the top-down thumbnail & track-list save screen"
+    );
+
+    let base_a = data_first
+        .path()
+        .join("profile/C/PROGRAM FILES/LEGO MEDIA/LEGO STUNT RALLY/SAVEDTRACKS");
+    let trk_a = std::fs::read(base_a.join("L-CITY1.TRK")).expect("read saved L-CITY1.TRK");
+    let tga_a = std::fs::read(base_a.join("IMAGES/L-CITY1.TGA")).expect("read saved L-CITY1.TGA");
+    let autosave_a = std::fs::read(base_a.join("AUTOSAVED.TRK")).expect("read saved AUTOSAVED.TRK");
+    assert_eq!(trk_a.len(), 65_576, "saved .trk must be 65,576 bytes");
+    assert!(
+        trk_a.starts_with(b"LEGO MOTO"),
+        "saved .trk must start with LEGO MOTO header"
+    );
+    assert_eq!(
+        tga_a.len(),
+        307_218,
+        "saved .tga thumbnail must be 307,218 B"
+    );
+    assert_eq!(autosave_a.len(), 65_576, "autosaved .trk must be 65,576 B");
+    assert!(autosave_a.starts_with(b"LEGO MOTO"));
+
+    // Side-by-side determinism: second clean run produces identical machine, audio,
+    // saved track, TGA thumbnail, and registry bytes.
+    let data_second = TempDir::new("constr-second");
+    let second = testkit::run_headless(
+        &LEGO_STUNT_RALLY,
+        &route_cli("construction-mode.route", data_second.path()),
+        CONSTRUCTION_BUDGET,
+    );
+    first.assert_same_machine(&second);
+    assert_eq!(
+        first.host.audio_blocks, second.host.audio_blocks,
+        "construction mode PCM audio must be bit-exact"
+    );
+    let base_b = data_second
+        .path()
+        .join("profile/C/PROGRAM FILES/LEGO MEDIA/LEGO STUNT RALLY/SAVEDTRACKS");
+    assert_eq!(
+        std::fs::read(base_b.join("L-CITY1.TRK")).expect("read trk b"),
+        trk_a
+    );
+    assert_eq!(
+        std::fs::read(base_b.join("IMAGES/L-CITY1.TGA")).expect("read tga b"),
+        tga_a
+    );
+    assert_eq!(
+        std::fs::read(data_second.path().join("profile").join(REGISTRY_FILE)).expect("read reg b"),
+        std::fs::read(data_first.path().join("profile").join(REGISTRY_FILE)).expect("read reg a")
+    );
 }

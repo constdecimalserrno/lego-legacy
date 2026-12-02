@@ -1648,3 +1648,113 @@ fn restore_v2_custom_dls_collection_rehydrates_from_tree_and_clears_placeholder_
         "failed rehydration must clear any awaiting-bank placeholder Synth"
     );
 }
+
+#[test]
+fn llsnap_v2_round_trips_persisted_registry_overrides_and_profile_file() {
+    use lego_legacy_core::win32::advapi32::{save_registry_overrides, REGISTRY_FILE, REG_SZ};
+
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("snap-reg-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let prof_a = base.join("a");
+    let prof_b = base.join("b");
+    let prof_c = base.join("c");
+    std::fs::create_dir_all(&prof_a).expect("create prof_a");
+    std::fs::create_dir_all(&prof_b).expect("create prof_b");
+
+    let mut host_a = Headless::new();
+    let mut m_a = Machine::new(&STUB, &mut host_a).expect("machine a");
+    m_a.load_stub().expect("stub");
+    m_a.state.declare_registry(
+        r"HKLM\Software\Test\Title",
+        "InstallDir",
+        REG_SZ,
+        b"C:\\Test\0".to_vec(),
+    );
+    assert_eq!(m_a.set_profile(prof_a.clone()).expect("set profile a"), 0);
+    assert!(
+        !prof_a.join(REGISTRY_FILE).exists(),
+        "no registry.llreg before guest mutation"
+    );
+
+    let snap_before = m_a.snapshot_v2().expect("snap before mutation");
+
+    // Simulate guest RegSetValueExA mutation + disk write.
+    m_a.state.set_registry_value(
+        r"HKLM\Software\Test\Title",
+        "Progress",
+        REG_SZ,
+        b"3\0".to_vec(),
+    );
+    save_registry_overrides(&prof_a, m_a.state.registry_overrides()).expect("save registry");
+    assert!(prof_a.join(REGISTRY_FILE).is_file());
+
+    let snap_after = m_a.snapshot_v2().expect("snap after mutation");
+
+    // 1. Cold restore of `snap_after` into a fresh profile reproduces both
+    //    in-memory registry state and on-disk `registry.llreg`.
+    let mut host_b = Headless::new();
+    let mut m_b = Machine::new(&STUB, &mut host_b).expect("machine b");
+    m_b.load_stub().expect("stub");
+    m_b.set_profile(prof_b.clone()).expect("set profile b");
+    m_b.restore_v2(&snap_after).expect("restore after");
+    assert_eq!(
+        m_b.state
+            .registry_value(r"HKLM\Software\Test\Title", "Progress"),
+        Some((REG_SZ, b"3\0".to_vec()))
+    );
+    assert_eq!(
+        m_b.state.registry_overrides(),
+        m_a.state.registry_overrides()
+    );
+    assert_eq!(
+        std::fs::read(prof_b.join(REGISTRY_FILE)).expect("restored registry.llreg"),
+        std::fs::read(prof_a.join(REGISTRY_FILE)).expect("original registry.llreg")
+    );
+
+    // 2. Rolling back to `snap_before` removes `registry.llreg` from disk and
+    //    clears the guest-written value in memory.
+    m_b.restore_v2(&snap_before).expect("restore before");
+    assert!(
+        !prof_b.join(REGISTRY_FILE).exists(),
+        "rolling back before mutation removes registry.llreg"
+    );
+    assert_eq!(
+        m_b.state
+            .registry_value(r"HKLM\Software\Test\Title", "Progress"),
+        None
+    );
+    assert!(m_b.state.registry_overrides().is_empty());
+
+    // 3. Cold second boot on `prof_a` reloads persisted overrides cleanly on
+    //    top of declared defaults.
+    let mut host_c = Headless::new();
+    let mut m_c = Machine::new(&STUB, &mut host_c).expect("machine c");
+    m_c.load_stub().expect("stub");
+    m_c.state.declare_registry(
+        r"HKLM\Software\Test\Title",
+        "InstallDir",
+        REG_SZ,
+        b"C:\\Test\0".to_vec(),
+    );
+    assert_eq!(
+        m_c.set_profile(prof_a.clone()).expect("cold reload prof_a"),
+        1
+    );
+    assert_eq!(
+        m_c.state
+            .registry_value(r"HKLM\Software\Test\Title", "Progress"),
+        Some((REG_SZ, b"3\0".to_vec()))
+    );
+    assert_eq!(
+        m_c.state
+            .registry_value(r"HKLM\Software\Test\Title", "InstallDir"),
+        Some((REG_SZ, b"C:\\Test\0".to_vec()))
+    );
+    // And an untouched empty profile `prof_c` loads zero overrides and creates nothing.
+    std::fs::create_dir_all(&prof_c).expect("create prof_c");
+    assert_eq!(m_c.set_profile(prof_c.clone()).expect("empty prof_c"), 0);
+    assert!(!prof_c.join(REGISTRY_FILE).exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

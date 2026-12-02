@@ -1,0 +1,27 @@
+#lego-legacy-route 1
+# LEGO Stunt Rally: unflagged cold second boot (`_msr.exe /FROMLAUNCHER`, zero
+# `--guest-args`) on a `--data-root` holding persisted `profile/registry.llreg`
+# from `championship-race-1.route`. Navigates Main Menu -> `RACING` ->
+# `CHAMPIONSHIP` to display the Championship Map with City Race 2 unlocked from
+# persisted `Campaign_Progress = "1"`, then returns to Main Menu -> Exit -> Yes
+# -> clean `ExitProcess(0)` (#450).
+flip 550 key Space down
+flip 552 key Space up
+flip 575 move 168 412
+flip 578 down left
+flip 580 up left
+flip 605 move 112 220
+flip 608 down left
+flip 610 up left
+flip 655 move 36 36
+flip 658 down left
+flip 660 up left
+flip 690 move 36 36
+flip 693 down left
+flip 695 up left
+flip 725 move 36 36
+flip 728 down left
+flip 730 up left
+flip 755 move 360 335
+flip 758 down left
+flip 760 up left

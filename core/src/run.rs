@@ -284,7 +284,10 @@ pub(crate) fn setup(
     if !machine.state.guest_args.is_empty() {
         log.line(&format!("guest-args {}", machine.state.guest_args));
     }
-    machine.tree.set_profile(profile_dir(title, cli));
+    let loaded_reg = machine.set_profile(profile_dir(title, cli))?;
+    if loaded_reg > 0 {
+        log.line(&format!("registry loaded {loaded_reg} persisted overrides"));
+    }
     Ok((machine, log))
 }
 

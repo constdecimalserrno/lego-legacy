@@ -450,15 +450,28 @@ pub fn write(mem: &mut Arena, addr: u32, format: Format, value: f64) -> Result<(
 pub fn read_extended(mem: &Arena, addr: u32) -> Result<f64, Fault> {
     let significand = mem.read_u64(addr)?;
     let tail = mem.read_u16(addr + 8)?;
-    let sign = if tail & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let negative = tail & 0x8000 != 0;
+    let sign = if negative { -1.0 } else { 1.0 };
     let exponent = i32::from(tail & 0x7fff);
+    if exponent == 0x7fff {
+        if significand & 0x7fff_ffff_ffff_ffff == 0 {
+            return Ok(sign * f64::INFINITY);
+        }
+        let bits = 0x7ff8_0000_0000_0000u64 | if negative { 1u64 << 63 } else { 0 };
+        return Ok(f64::from_bits(bits));
+    }
     if exponent == 0 && significand == 0 {
         return Ok(0.0 * sign);
     }
     // The extended format writes its leading one down; the value is the
     // significand scaled by two to the exponent, biased by 16383.
     let mantissa = significand as f64 / (1u64 << 63) as f64;
-    Ok(sign * mantissa * exp2(exponent - 16383))
+    let bias_exp = if exponent == 0 {
+        -16382
+    } else {
+        exponent - 16383
+    };
+    Ok(sign * mantissa * exp2(bias_exp))
 }
 
 /// Write the ten-byte extended format.
@@ -471,6 +484,16 @@ pub fn write_extended(mem: &mut Arena, addr: u32, value: f64) -> Result<(), Faul
     } else {
         0
     };
+    if value.is_nan() {
+        mem.write_u64(addr, 0xc000_0000_0000_0000)?;
+        mem.write_u16(addr + 8, sign | 0x7fff)?;
+        return Ok(());
+    }
+    if value.is_infinite() {
+        mem.write_u64(addr, 0x8000_0000_0000_0000)?;
+        mem.write_u16(addr + 8, sign | 0x7fff)?;
+        return Ok(());
+    }
     let magnitude = value.abs();
     if magnitude == 0.0 {
         mem.write_u64(addr, 0)?;
@@ -1787,6 +1810,51 @@ mod tests {
         // Ten-byte extended round trip at the exact end of the arena.
         super::write_extended(&mut mem, end - 10, 3.25).unwrap();
         assert_eq!(super::read_extended(&mem, end - 10).unwrap(), 3.25);
+    }
+
+    #[test]
+    fn extended_handles_nan_and_infinity_round_trips() {
+        use crate::guest::{Arena, GuestMem};
+        use crate::host::headless::Headless;
+        let mut mem = Arena::new(&mut Headless::new(), 1024).unwrap();
+        // MSVC CRT indeterminate QNaN (0xc000_0000_0000_0000, exp=0x7fff, sign=1).
+        mem.write_u64(0, 0xc000_0000_0000_0000).unwrap();
+        mem.write_u16(8, 0xffff).unwrap();
+        let ind = super::read_extended(&mem, 0).unwrap();
+        assert!(
+            ind.is_nan(),
+            "indeterminate 80-bit QNaN must decode to NaN, got {ind}"
+        );
+        assert!(ind.is_sign_negative());
+
+        // Positive SNaN (fraction non-zero, quiet bit clear).
+        mem.write_u64(16, 0x8000_0000_0000_0001).unwrap();
+        mem.write_u16(24, 0x7fff).unwrap();
+        let snan = super::read_extended(&mem, 16).unwrap();
+        assert!(snan.is_nan(), "80-bit SNaN must decode to NaN, got {snan}");
+
+        // Positive and negative infinity.
+        mem.write_u64(32, 0x8000_0000_0000_0000).unwrap();
+        mem.write_u16(40, 0x7fff).unwrap();
+        assert_eq!(super::read_extended(&mem, 32).unwrap(), f64::INFINITY);
+
+        mem.write_u64(48, 0x8000_0000_0000_0000).unwrap();
+        mem.write_u16(56, 0xffff).unwrap();
+        assert_eq!(super::read_extended(&mem, 48).unwrap(), f64::NEG_INFINITY);
+
+        // write_extended round-trips for NaN and ±Infinity.
+        super::write_extended(&mut mem, 64, f64::NAN).unwrap();
+        assert!(super::read_extended(&mem, 64).unwrap().is_nan());
+
+        super::write_extended(&mut mem, 80, -f64::NAN).unwrap();
+        let neg_nan = super::read_extended(&mem, 80).unwrap();
+        assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+
+        super::write_extended(&mut mem, 96, f64::INFINITY).unwrap();
+        assert_eq!(super::read_extended(&mem, 96).unwrap(), f64::INFINITY);
+
+        super::write_extended(&mut mem, 112, f64::NEG_INFINITY).unwrap();
+        assert_eq!(super::read_extended(&mem, 112).unwrap(), f64::NEG_INFINITY);
     }
 
     #[test]
