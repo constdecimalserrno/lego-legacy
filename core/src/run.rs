@@ -62,6 +62,7 @@ pub fn run_digested(
             start_paused: cli.paused,
             step_uncapped: true,
             pace: 1.0,
+            pace_route: cli.pace_route,
         };
         let mut control = ControlHost::new(host, config).with_deferred_pause(true);
         let bus = control.bus();
@@ -95,27 +96,29 @@ pub fn run_digested(
             return Err("--control-unix is only supported on Unix hosts".into());
         }
 
-        let _session_guard: SessionRegistryGuard = if let Some(server) = &http_server {
-            write_session_registry(
-                title.key,
-                &server.url(),
-                Some(&server.watch_url()),
-                !cli.headless,
-            )
+        let (session_url, session_watch_url) = if let Some(server) = &http_server {
+            (Some(server.url()), Some(server.watch_url()))
         } else {
             #[cfg(unix)]
             {
                 if let Some(server) = &unix_server {
-                    write_session_registry(title.key, &server.url(), None, !cli.headless)
+                    (Some(server.url()), None)
                 } else {
-                    SessionRegistryGuard::empty()
+                    (None, None)
                 }
             }
             #[cfg(not(unix))]
             {
-                SessionRegistryGuard::empty()
+                (None, None)
             }
         };
+        let _session_guard: SessionRegistryGuard = register_session(
+            cli,
+            title,
+            session_url.as_deref(),
+            session_watch_url.as_deref(),
+            None,
+        );
 
         if cli.control_stdio {
             StdioBridge::spawn(bus.clone());
@@ -433,6 +436,9 @@ pub fn main(title: &'static Title) -> ExitCode {
         return windowed(title, &cli);
     }
     let mut host = Headless::new();
+    if cli.control_enabled() {
+        host.discard_history();
+    }
     match run(title, &cli, &mut host, u64::MAX) {
         Ok((finish, log)) => {
             report(title, &cli, &finish, &log);
@@ -442,6 +448,31 @@ pub fn main(title: &'static Title) -> ExitCode {
             eprintln!("lego-legacy: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn register_session(
+    cli: &Cli,
+    title: &Title,
+    control_url: Option<&str>,
+    watch_url: Option<&str>,
+    dir_override: Option<&std::path::Path>,
+) -> SessionRegistryGuard {
+    if cli.no_session_registry {
+        return SessionRegistryGuard::empty();
+    }
+    let Some(url) = control_url else {
+        return SessionRegistryGuard::empty();
+    };
+    match dir_override {
+        Some(dir) => crate::control::http::write_session_registry_in(
+            dir,
+            title.key,
+            url,
+            watch_url,
+            !cli.headless,
+        ),
+        None => write_session_registry(title.key, url, watch_url, !cli.headless),
     }
 }
 
@@ -598,5 +629,54 @@ mod tests {
             line,
             "midi bank unavailable, so no MIDI out: no rip of the no-such-pressing pressing"
         );
+    }
+
+    #[test]
+    fn no_session_registry_flag_skips_writing_session_file() -> Result<(), String> {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("lego-no-session-reg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cli_skip = crate::cli::Cli {
+            headless: true,
+            no_session_registry: true,
+            ..crate::cli::Cli::default()
+        };
+        let guard_skip = super::register_session(
+            &cli_skip,
+            &crate::Title::STUB,
+            Some("http://127.0.0.1:7777"),
+            Some("http://127.0.0.1:7777/watch"),
+            Some(&dir),
+        );
+        assert!(guard_skip.path().is_none());
+        assert!(
+            !dir.exists(),
+            "session registry directory must not be created when --no-session-registry is set"
+        );
+
+        let cli_write = crate::cli::Cli {
+            headless: true,
+            no_session_registry: false,
+            ..crate::cli::Cli::default()
+        };
+        let guard_write = super::register_session(
+            &cli_write,
+            &crate::Title::STUB,
+            Some("http://127.0.0.1:7777"),
+            Some("http://127.0.0.1:7777/watch"),
+            Some(&dir),
+        );
+        let path = guard_write
+            .path()
+            .ok_or_else(|| "expected session file path when flag is false".to_owned())?
+            .to_path_buf();
+        assert!(path.exists());
+        drop(guard_write);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -581,6 +581,14 @@ impl<H: Host> Host for TelemetryHost<H> {
             .record_flip(meta, self.last_uniform, pace_sleep);
         self.inner.observe_flip(meta);
     }
+
+    fn observe_route_inputs(&mut self, inputs: &[Input], route_remaining: usize) {
+        self.inner.observe_route_inputs(inputs, route_remaining);
+    }
+
+    fn take_route_abort(&mut self) -> bool {
+        self.inner.take_route_abort()
+    }
 }
 
 #[cfg(test)]

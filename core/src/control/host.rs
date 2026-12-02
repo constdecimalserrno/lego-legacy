@@ -350,6 +350,15 @@ impl<H: Host> Host for ControlHost<H> {
             bus.pause_loop(self, None, meta.route_active, wait_completed);
         }
     }
+
+    fn observe_route_inputs(&mut self, inputs: &[Input], route_remaining: usize) {
+        self.inner.observe_route_inputs(inputs, route_remaining);
+        self.bus.observe_route_inputs(inputs, route_remaining);
+    }
+
+    fn take_route_abort(&mut self) -> bool {
+        self.bus.take_route_abort_pending() || self.inner.take_route_abort()
+    }
 }
 
 /// Machine-boundary flip observer invoked from `Machine::observe_flip` when
@@ -369,6 +378,7 @@ pub fn service_flip_boundary(
         .as_ref()
         .map_or(0, crate::route::Route::len);
     bus.update_machine_meta(rec_len);
+    let _ = bus.drain_route_abort(machine);
     let _ = bus.complete_rewind_if_reached(machine);
     bus.drain_inspects(machine);
     bus.drain_snapshots(machine, host);
@@ -976,6 +986,7 @@ mod tests {
             bus.dispatch(Command::SetMode {
                 mode: ExecMode::Live,
                 step_uncapped: None,
+                pace_route: None,
             })
             .ok
         );
@@ -1103,6 +1114,7 @@ mod tests {
             bus.dispatch(Command::SetMode {
                 mode: ExecMode::Step,
                 step_uncapped: Some(true),
+                pace_route: None,
             })
             .ok
         );
@@ -1120,6 +1132,7 @@ mod tests {
             bus.dispatch(Command::SetMode {
                 mode: ExecMode::Live,
                 step_uncapped: None,
+                pace_route: None,
             })
             .ok
         );
@@ -1202,6 +1215,7 @@ mod tests {
             bus.dispatch(Command::SetMode {
                 mode: ExecMode::Step,
                 step_uncapped: Some(true),
+                pace_route: None,
             })
             .ok
         );
@@ -1211,6 +1225,7 @@ mod tests {
             bus.dispatch(Command::SetMode {
                 mode: ExecMode::Live,
                 step_uncapped: None,
+                pace_route: None,
             })
             .ok
         );
@@ -1912,5 +1927,540 @@ mod tests {
         let snap3 = bus.latest_frame().unwrap();
         let png3 = render_frame_png(&snap3, opts, snap3.pointer_pos).unwrap();
         assert_eq!(png_crosshair_red_center(&png3), (32, 24));
+    }
+
+    #[test]
+    fn mid_route_abort_releases_held_inputs_mirrors_cursor_and_allows_live_act(
+    ) -> Result<(), String> {
+        use crate::control::http::{dispatch_http, HttpContext, HttpRequest};
+        use crate::control::json::parse_json;
+        use crate::title::{MouseMode, TitleGuide};
+        use std::collections::BTreeMap;
+
+        let route_text = "\
+#lego-legacy-route 1
+flip 1 move 140 90
+flip 1 key Up down
+flip 1 down left
+flip 2 move 200 120
+flip 8 key Up up
+flip 8 up left
+";
+        let route = Route::parse(route_text).map_err(|e| e.to_string())?;
+
+        // 1. Run a 12-flip stub with pace_route=true and Step mode so we can inspect
+        //    mid-route mirrored state at flip 2, abort atomically via POST /api/mode,
+        //    and drive the remaining flips via POST /api/act.
+        let mut control = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                title: &Title::STUB,
+                mode: ExecMode::Step,
+                owner: InputOwner::Agent,
+                pace_route: true,
+                ..ControlConfig::default()
+            },
+        )
+        .with_deferred_pause(true);
+        let bus = control.bus();
+        bus.set_machine_attached(true);
+
+        let driver_bus = bus.clone();
+        let driver = std::thread::spawn(move || -> Result<(), String> {
+            let ctx = HttpContext::new(driver_bus.clone(), None);
+
+            // Flip 0 pauses because pace_route=true + Step mode.
+            let st0 = driver_bus.wait_until_paused(Some(Duration::from_secs(5)));
+            if !st0.paused || st0.flip != Some(0) || !st0.route_active || !st0.pace_route {
+                return Err(format!("unexpected flip 0 status: {st0:?}"));
+            }
+
+            // Step to flip 2 so flip 1's Move(140, 90), KeyDown(Up=0xc8), Down(Left)
+            // have been delivered to the guest and mirrored into ControlBus.
+            let step2 =
+                driver_bus.dispatch_sync(Command::Step { flips: 2 }, Some(Duration::from_secs(5)));
+            if !step2.ok || step2.status.flip != Some(2) {
+                return Err(format!("step to flip 2 failed: {step2:?}"));
+            }
+            if !step2.status.route_active {
+                return Err("expected route_active=true at flip 2".to_owned());
+            }
+            if step2.status.pointer_pos != (140, 90) {
+                return Err(format!(
+                    "expected mirrored pointer (140, 90), got {:?}",
+                    step2.status.pointer_pos
+                ));
+            }
+            if !step2.status.held_keys.contains(&0xc8) {
+                return Err(format!(
+                    "expected mirrored Up (0xc8) in held_keys, got {:?}",
+                    step2.status.held_keys
+                ));
+            }
+            if !driver_bus.held_buttons().contains(&Button::Left) {
+                return Err(format!(
+                    "expected mirrored Left button, got {:?}",
+                    driver_bus.held_buttons()
+                ));
+            }
+
+            // Verify GET /api/status exposes pace_route and route_active cleanly.
+            let status_http = dispatch_http(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: "/api/status".to_owned(),
+                    query: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                },
+                &ctx,
+            );
+            let status_txt = std::str::from_utf8(&status_http.body).map_err(|e| e.to_string())?;
+            let status_json = parse_json(status_txt)?;
+            let status_obj = status_json
+                .as_object()
+                .ok_or_else(|| "status JSON not object".to_owned())?;
+            if status_obj.get("pace_route").and_then(|v| v.as_bool()) != Some(true)
+                || status_obj.get("route_active").and_then(|v| v.as_bool()) != Some(true)
+            {
+                return Err(format!("unexpected /api/status payload: {status_txt}"));
+            }
+
+            // Step 1 more flip to flip 3 so flip 2's Move(200, 120) is also mirrored.
+            let step3 =
+                driver_bus.dispatch_sync(Command::Step { flips: 1 }, Some(Duration::from_secs(5)));
+            if !step3.ok || step3.status.flip != Some(3) {
+                return Err(format!("step to flip 3 failed: {step3:?}"));
+            }
+            if step3.status.pointer_pos != (200, 120) {
+                return Err(format!(
+                    "expected mirrored pointer (200, 120), got {:?}",
+                    step3.status.pointer_pos
+                ));
+            }
+
+            // Abort mid-route while paused, staying in Step mode to verify immediate
+            // release delivery on flip 3 and clean /api/act takeover on flip 4.
+            let abort_http = dispatch_http(
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/mode".to_owned(),
+                    query: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    body: br#"{"abort_route":true,"owner":"shared"}"#.to_vec(),
+                },
+                &ctx,
+            );
+            if abort_http.status != 200 {
+                return Err(format!("abort_route failed: {}", abort_http.status));
+            }
+            let abort_txt = std::str::from_utf8(&abort_http.body).map_err(|e| e.to_string())?;
+            let abort_json = parse_json(abort_txt)?;
+            let abort_status = abort_json
+                .as_object()
+                .and_then(|o| o.get("status"))
+                .and_then(|s| s.as_object())
+                .ok_or_else(|| "missing status object in abort response".to_owned())?;
+            if abort_status.get("route_active").and_then(|v| v.as_bool()) != Some(false) {
+                return Err(format!(
+                    "expected route_active=false immediately after abort: {abort_txt}"
+                ));
+            }
+
+            // Advance 1 flip so flip 3's deliver_input delivers the synthetic releases
+            // to the guest, then verify zero stuck keys/buttons in BusState.
+            let after_abort =
+                driver_bus.dispatch_sync(Command::Step { flips: 1 }, Some(Duration::from_secs(5)));
+            if !after_abort.ok || after_abort.status.flip != Some(4) {
+                return Err(format!("step after abort failed: {after_abort:?}"));
+            }
+            if !after_abort.status.held_keys.is_empty() || !driver_bus.held_buttons().is_empty() {
+                return Err(format!(
+                    "stuck inputs in BusState after abort: keys={:?} buttons={:?}",
+                    after_abort.status.held_keys,
+                    driver_bus.held_buttons()
+                ));
+            }
+
+            // Send a live /api/act click and verify it drives the guest cleanly.
+            let act_http = dispatch_http(
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/act".to_owned(),
+                    query: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    body: br#"{"action":"click","x":333,"y":222,"button":"right","hold_flips":1,"settle_flips":1}"#
+                        .to_vec(),
+                },
+                &ctx,
+            );
+            if act_http.status != 200 {
+                return Err(format!("post-abort /api/act failed: {}", act_http.status));
+            }
+            let post_act = driver_bus.status();
+            if post_act.pointer_pos != (333, 222) {
+                return Err(format!(
+                    "expected post-act pointer (333, 222), got {:?}",
+                    post_act.pointer_pos
+                ));
+            }
+
+            // Resume to completion.
+            let _ = driver_bus.dispatch(Command::Resume);
+            Ok(())
+        });
+
+        let mut machine = Machine::new(&Title::STUB, &mut control).map_err(|e| e.to_string())?;
+        machine.load_stub().map_err(|e| e.to_string())?;
+        machine
+            .arena
+            .write(stub::ENTRY, &multi_flip_stub(12))
+            .map_err(|e| e.to_string())?;
+        machine.route = Some(route);
+        machine.recording = Some(Route::new());
+        let obs_bus = bus.clone();
+        machine.set_flip_observer(Box::new(move |m, h| {
+            service_flip_boundary(&obs_bus, m, h);
+        }));
+
+        let mut log = RunLog::create("abort-route-test", crate::cli::Trace::Off)
+            .map_err(|e| e.to_string())?;
+        let finish = machine.run(&mut control, &mut log, 100_000);
+        let digest = machine.state_digest();
+        control.mark_finished(&finish, &digest);
+        let _ = std::fs::remove_dir_all(log.dir());
+
+        let join_res = driver
+            .join()
+            .map_err(|_| "driver thread panicked".to_owned())?;
+        join_res?;
+
+        assert_eq!(finish.flips, 12);
+        assert!(!machine.route_active());
+        assert!(
+            machine.state.keys_down.is_empty(),
+            "guest must have zero stuck keys after abort"
+        );
+        assert!(
+            !machine.state.mouse_down && !machine.state.right_down,
+            "guest must have zero stuck mouse buttons after abort"
+        );
+        // Guest must have received the synthetic Up(Left) and KeyUp(0xc8) at flip 3,
+        // NOT the aborted flip 8 events, AND must have received the post-abort click at (333, 222).
+        assert!(machine.input.iter().any(|((f, _), ev)| *f == 3
+            && *ev
+                == Input::Key {
+                    code: 0xc8,
+                    down: false
+                }));
+        assert!(machine
+            .input
+            .iter()
+            .any(|((f, _), ev)| *f == 3 && *ev == Input::Up(Button::Left)));
+        assert!(!machine.input.iter().any(|((f, _), _)| *f == 8));
+        assert!(machine
+            .input
+            .iter()
+            .any(|(_, ev)| *ev == Input::Move { x: 333, y: 222 }));
+        assert!(machine
+            .input
+            .iter()
+            .any(|(_, ev)| *ev == Input::Down(Button::Right)));
+        assert!(machine
+            .input
+            .iter()
+            .any(|(_, ev)| *ev == Input::Up(Button::Right)));
+
+        // 2. Verify relative-steered CursorModel mirroring during route playback.
+        const REL_TITLE: Title = Title {
+            key: "rel-mirror",
+            name: "Relative Mirror Stub",
+            pointer_speed: (2.0, 2.0),
+            guide: TitleGuide {
+                resolution: (640, 480),
+                mouse_mode: MouseMode::RelativeSteered {
+                    virtual_span: (1280, 960),
+                    recenter: (320, 240),
+                    start_corner: (0, 480),
+                },
+                ..TitleGuide::EMPTY
+            },
+            ..Title::STUB
+        };
+        let mut rel_host = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                title: &REL_TITLE,
+                mode: ExecMode::Live,
+                ..ControlConfig::default()
+            },
+        );
+        let rel_bus = rel_host.bus();
+        assert_eq!(rel_bus.status().pointer_pos, (0, 479));
+        // Mirror a route move (+100 raw x, -40 raw y from recenter (320, 240)) -> (+50, -20) visual.
+        rel_host.observe_route_inputs(&[Input::Move { x: 420, y: 200 }], 2);
+        assert_eq!(rel_bus.status().pointer_pos, (50, 459));
+        // Guest recenters pointer to (320, 240); visual cursor stays at (50, 459).
+        rel_host.put_pointer(320, 240);
+        assert_eq!(rel_bus.status().pointer_pos, (50, 459));
+        // Next route move (+60 raw x, 0 raw y) -> (+30, 0) visual -> (80, 459), route finishes (0 left).
+        rel_host.observe_route_inputs(&[Input::Move { x: 380, y: 240 }], 0);
+        assert_eq!(rel_bus.status().pointer_pos, (80, 459));
+        assert!(!rel_bus.status().route_active);
+        Ok(())
+    }
+
+    #[test]
+    fn paced_route_honors_pause_step_and_preserves_exact_state_digest() -> Result<(), String> {
+        let route_text = "\
+#lego-legacy-route 1
+flip 1 move 100 50
+flip 2 key Space down
+flip 4 key Space up
+flip 6 down left
+flip 7 up left
+";
+        // Reference run on bare Headless.
+        let mut ref_host = Headless::new();
+        let mut ref_machine =
+            Machine::new(&Title::STUB, &mut ref_host).map_err(|e| e.to_string())?;
+        ref_machine.load_stub().map_err(|e| e.to_string())?;
+        ref_machine
+            .arena
+            .write(stub::ENTRY, &multi_flip_stub(10))
+            .map_err(|e| e.to_string())?;
+        ref_machine.route = Some(Route::parse(route_text).map_err(|e| e.to_string())?);
+        let mut ref_log =
+            RunLog::create("paced-route-ref", crate::cli::Trace::Off).map_err(|e| e.to_string())?;
+        let ref_finish = ref_machine.run(&mut ref_host, &mut ref_log, 100_000);
+        let ref_digest = ref_machine.state_digest();
+        let _ = std::fs::remove_dir_all(ref_log.dir());
+
+        // Controlled run with pace_route = true + start_paused = true: pause on flip 0,
+        // step 3 flips mid-route, then resume to finish. Must match digest bit-for-bit.
+        let mut control = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                title: &Title::STUB,
+                mode: ExecMode::Live,
+                owner: InputOwner::Agent,
+                start_paused: true,
+                pace_route: true,
+                pace: 4.0,
+                ..ControlConfig::default()
+            },
+        )
+        .with_deferred_pause(true);
+        let bus = control.bus();
+        bus.set_machine_attached(true);
+
+        let driver_bus = bus.clone();
+        let driver = std::thread::spawn(move || -> Result<(), String> {
+            let st0 = driver_bus.wait_until_paused(Some(Duration::from_secs(5)));
+            if !st0.paused || !st0.route_active || st0.flip != Some(0) {
+                return Err(format!("expected paused mid-route at flip 0, got {st0:?}"));
+            }
+            let st3 =
+                driver_bus.dispatch_sync(Command::Step { flips: 3 }, Some(Duration::from_secs(5)));
+            if !st3.ok || st3.status.flip != Some(3) || !st3.status.paused {
+                return Err(format!("expected paused mid-route at flip 3, got {st3:?}"));
+            }
+            let _ = driver_bus.dispatch(Command::Resume);
+            Ok(())
+        });
+
+        let mut machine = Machine::new(&Title::STUB, &mut control).map_err(|e| e.to_string())?;
+        machine.load_stub().map_err(|e| e.to_string())?;
+        machine
+            .arena
+            .write(stub::ENTRY, &multi_flip_stub(10))
+            .map_err(|e| e.to_string())?;
+        machine.route = Some(Route::parse(route_text).map_err(|e| e.to_string())?);
+        let obs_bus = bus.clone();
+        machine.set_flip_observer(Box::new(move |m, h| {
+            service_flip_boundary(&obs_bus, m, h);
+        }));
+
+        let mut log =
+            RunLog::create("paced-route-ctl", crate::cli::Trace::Off).map_err(|e| e.to_string())?;
+        let finish = machine.run(&mut control, &mut log, 100_000);
+        let digest = machine.state_digest();
+        control.mark_finished(&finish, &digest);
+        let _ = std::fs::remove_dir_all(log.dir());
+
+        driver
+            .join()
+            .map_err(|_| "driver thread panicked".to_owned())??;
+
+        assert_eq!(finish, ref_finish);
+        assert_eq!(digest, ref_digest);
+        assert!(!bus.status().route_active);
+        Ok(())
+    }
+
+    #[test]
+    fn abort_route_without_defer_pause_preserves_same_flip_input_and_release_order(
+    ) -> Result<(), String> {
+        let route_text = "\
+#lego-legacy-route 1
+flip 1 move 100 80
+flip 1 key Up down
+flip 1 down left
+flip 2 move 150 90
+flip 8 key Up up
+flip 8 up left
+";
+        let route = Route::parse(route_text).map_err(|e| e.to_string())?;
+
+        // Default ControlHost::new has defer_pause = false (no service_flip_boundary).
+        let mut control = ControlHost::new(
+            Headless::new(),
+            ControlConfig {
+                title: &Title::STUB,
+                mode: ExecMode::Step,
+                owner: InputOwner::Agent,
+                pace_route: true,
+                pace: 4.0,
+                ..ControlConfig::default()
+            },
+        );
+        let bus = control.bus();
+
+        let driver_bus = bus.clone();
+        let driver = std::thread::spawn(move || -> Result<(), String> {
+            // Pause on flip 0, then step to flip 2 so flip 1's held inputs are active.
+            let st0 = driver_bus.wait_until_paused(Some(Duration::from_secs(5)));
+            if !st0.paused || st0.flip != Some(0) || !st0.route_active {
+                return Err(format!("unexpected flip 0 status: {st0:?}"));
+            }
+            let st2 =
+                driver_bus.dispatch_sync(Command::Step { flips: 2 }, Some(Duration::from_secs(5)));
+            if !st2.ok
+                || st2.status.flip != Some(2)
+                || !st2.status.paused
+                || !st2.status.route_active
+            {
+                return Err(format!("unexpected flip 2 status: {st2:?}"));
+            }
+            if !st2.status.held_keys.contains(&0xc8)
+                || !driver_bus.held_buttons().contains(&Button::Left)
+            {
+                return Err(format!(
+                    "expected mirrored held key/button at flip 2: keys={:?} btns={:?}",
+                    st2.status.held_keys,
+                    driver_bus.held_buttons()
+                ));
+            }
+
+            // While paused in pause_loop (machine = None), atomically abort_route +
+            // switch to Live/Shared AND queue a same-flip re-press of Up + Move(444, 222).
+            let combo = driver_bus.dispatch_batch(vec![
+                Command::AbortRoute,
+                Command::SetOwner(InputOwner::Shared),
+                Command::Act {
+                    action: Action::Move {
+                        x: 444,
+                        y: 222,
+                        glide_flips: 1,
+                    },
+                    auto_step: false,
+                },
+                Command::Act {
+                    action: Action::KeyHold {
+                        key: "Up".to_owned(),
+                        hold_flips: 1,
+                        hold_ms: None,
+                    },
+                    auto_step: false,
+                },
+                Command::SetMode {
+                    mode: ExecMode::Live,
+                    step_uncapped: None,
+                    pace_route: Some(true),
+                },
+            ]);
+            if !combo.ok || combo.status.route_active {
+                return Err(format!("expected immediate abort in combo: {combo:?}"));
+            }
+
+            // Poll status until finished; route_active must never flicker back to true.
+            for _ in 0..500 {
+                let st = driver_bus.status();
+                if st.route_active {
+                    return Err(format!("route_active flickered true after abort: {st:?}"));
+                }
+                if st.finished {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        });
+
+        let mut machine = Machine::new(&Title::STUB, &mut control).map_err(|e| e.to_string())?;
+        machine.load_stub().map_err(|e| e.to_string())?;
+        machine
+            .arena
+            .write(stub::ENTRY, &multi_flip_stub(10))
+            .map_err(|e| e.to_string())?;
+        machine.route = Some(route);
+        machine.recording = Some(Route::new());
+
+        let mut log = RunLog::create("abort-no-defer-test", crate::cli::Trace::Off)
+            .map_err(|e| e.to_string())?;
+        let finish = machine.run(&mut control, &mut log, 100_000);
+        let digest = machine.state_digest();
+        control.mark_finished(&finish, &digest);
+        let _ = std::fs::remove_dir_all(log.dir());
+
+        driver
+            .join()
+            .map_err(|_| "driver thread panicked".to_owned())??;
+
+        assert_eq!(finish.flips, 10);
+        assert!(!machine.route_active());
+        assert!(machine.state.keys_down.is_empty());
+        assert!(!machine.state.mouse_down && !machine.state.right_down);
+        assert!(bus.status().held_keys.is_empty());
+        assert!(bus.held_buttons().is_empty());
+
+        // On flip 2: synthetic releases MUST precede the same-flip queued Move(444, 222) and KeyDown(Up),
+        // and the aborted flip 2 route Move(150, 90) and flip 8 events must never fire.
+        let flip2_events: Vec<Input> = machine
+            .input
+            .iter()
+            .filter_map(|((f, _), ev)| (*f == 2).then_some(*ev))
+            .collect();
+        let pos_key_up = flip2_events
+            .iter()
+            .position(|ev| {
+                *ev == Input::Key {
+                    code: 0xc8,
+                    down: false,
+                }
+            })
+            .ok_or_else(|| format!("missing KeyUp(Up) on flip 2: {flip2_events:?}"))?;
+        let pos_btn_up = flip2_events
+            .iter()
+            .position(|ev| *ev == Input::Up(Button::Left))
+            .ok_or_else(|| format!("missing Up(Left) on flip 2: {flip2_events:?}"))?;
+        let pos_move = flip2_events
+            .iter()
+            .position(|ev| *ev == Input::Move { x: 444, y: 222 })
+            .ok_or_else(|| format!("same-flip Move(444, 222) was dropped: {flip2_events:?}"))?;
+        let pos_key_down = flip2_events
+            .iter()
+            .position(|ev| {
+                *ev == Input::Key {
+                    code: 0xc8,
+                    down: true,
+                }
+            })
+            .ok_or_else(|| format!("same-flip KeyDown(Up) was dropped: {flip2_events:?}"))?;
+        assert!(pos_key_up < pos_move && pos_btn_up < pos_move);
+        assert!(pos_key_up < pos_key_down && pos_btn_up < pos_key_down);
+        assert!(!flip2_events.contains(&Input::Move { x: 150, y: 90 }));
+        assert!(!machine.input.iter().any(|((f, _), _)| *f == 8));
+        Ok(())
     }
 }

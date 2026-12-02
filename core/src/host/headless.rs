@@ -38,6 +38,8 @@ impl Presented {
 /// A host that records instead of showing.
 pub struct Headless {
     flips: u64,
+    audio_block_count: u64,
+    discard_history: bool,
     /// Every frame presented, in order.
     pub frames: Vec<Presented>,
     /// Every audio block mixed, in order. Mixing runs whether or not a device
@@ -60,6 +62,8 @@ impl Headless {
     pub fn new() -> Self {
         Self {
             flips: 0,
+            audio_block_count: 0,
+            discard_history: false,
             frames: Vec::new(),
             audio_blocks: Vec::new(),
             audio_flips: Vec::new(),
@@ -67,6 +71,37 @@ impl Headless {
             keep: Vec::new(),
             shapes: Vec::new(),
         }
+    }
+
+    /// Discard frame, audio, and pointer-shape history instead of accumulating
+    /// unbounded vectors across long-running headless sessions (#459).
+    ///
+    /// Counters (`flips()`, `audio_block_count()`) and input queuing stay intact.
+    pub fn discard_history(&mut self) {
+        self.discard_history = true;
+        self.frames.clear();
+        self.audio_blocks.clear();
+        self.audio_flips.clear();
+        self.shapes.clear();
+    }
+
+    /// Builder form of [`Self::discard_history`] (#459).
+    #[must_use]
+    pub fn with_discard_history(mut self) -> Self {
+        self.discard_history();
+        self
+    }
+
+    /// Total frames presented to this host.
+    #[must_use]
+    pub const fn flips(&self) -> u64 {
+        self.flips
+    }
+
+    /// Total audio blocks received by this host.
+    #[must_use]
+    pub const fn audio_block_count(&self) -> u64 {
+        self.audio_block_count
     }
 
     /// Keep these flips' pixels, wherever in the run they fall.
@@ -126,6 +161,10 @@ fn is_uniform_bgra(pixels: &[u8]) -> bool {
 
 impl Host for Headless {
     fn present(&mut self, frame: &Frame<'_>) {
+        if self.discard_history {
+            self.flips += 1;
+            return;
+        }
         let row_bytes = (frame.width * 4) as usize;
         let byte_len = row_bytes * frame.height as usize;
         // The latest frame keeps its pixels until another replaces it; recycle
@@ -175,11 +214,18 @@ impl Host for Headless {
     }
 
     fn audio(&mut self, samples: &[i16]) {
+        self.audio_block_count += 1;
+        if self.discard_history {
+            return;
+        }
         self.audio_blocks.push(samples.to_vec());
         self.audio_flips.push(self.flips);
     }
 
     fn pointer_shape(&mut self, shape: Option<&Cursor>) {
+        if self.discard_history {
+            return;
+        }
         self.shapes.push((self.flips, shape.cloned()));
     }
 
@@ -266,5 +312,59 @@ mod tests {
                 assert!(!is_uniform_bgra(&mutated), "count={count} diff={diff}");
             }
         }
+    }
+
+    #[test]
+    fn discard_history_bounds_memory_counts_accurately_and_matches_determinism(
+    ) -> Result<(), String> {
+        let mut bounded = Headless::new();
+        bounded.discard_history();
+        let buf = vec![0x33u8; 8 * 8 * 4];
+        let frame = Frame {
+            width: 8,
+            height: 8,
+            pitch: 32,
+            pixels: &buf,
+        };
+        let samples = vec![123i16; 512];
+        for _ in 0..64 {
+            bounded.present(&frame);
+            bounded.audio(&samples);
+            bounded.pointer_shape(Some(&Cursor::none()));
+        }
+        assert!(bounded.frames.is_empty());
+        assert!(bounded.audio_blocks.is_empty());
+        assert!(bounded.audio_flips.is_empty());
+        assert!(bounded.shapes.is_empty());
+        assert_eq!(bounded.flips(), 64);
+        assert_eq!(bounded.audio_block_count(), 64);
+
+        // Determinism parity on stub guest: discarding history yields bit-exact digest & counts.
+        let cli = crate::cli::Cli {
+            headless: true,
+            stub: true,
+            ..crate::cli::Cli::default()
+        };
+        let mut normal_host = Headless::new();
+        let (f_norm, log_norm, d_norm) =
+            crate::run::run_digested(&crate::Title::STUB, &cli, &mut normal_host, 100_000)
+                .map_err(|e| e.to_string())?;
+        let mut discard_host = Headless::new().with_discard_history();
+        let (f_disc, log_disc, d_disc) =
+            crate::run::run_digested(&crate::Title::STUB, &cli, &mut discard_host, 100_000)
+                .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(log_norm.dir());
+        let _ = std::fs::remove_dir_all(log_disc.dir());
+
+        assert_eq!(f_norm, f_disc);
+        assert_eq!(d_norm, d_disc);
+        assert!(discard_host.frames.is_empty());
+        assert!(discard_host.audio_blocks.is_empty());
+        assert_eq!(discard_host.flips(), normal_host.flips());
+        assert_eq!(
+            discard_host.audio_block_count(),
+            normal_host.audio_block_count()
+        );
+        Ok(())
     }
 }

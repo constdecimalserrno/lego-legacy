@@ -821,7 +821,7 @@ details.inspect summary::-webkit-details-marker{display:none}
     } else if (takeoverActive || st.owner === 'human') {
       pillText = takeoverActive ? 'HUMAN TAKEOVER' : 'HUMAN (WINDOW)';
       pillClass = 'pill-human';
-    } else if (st.route_active || (st.mode === 'step' && !st.paused && st.step_uncapped) || st.pace > 1.05) {
+    } else if ((st.route_active && !st.pace_route) || (st.mode === 'step' && !st.paused && st.step_uncapped) || st.pace > 1.05) {
       pillText = st.pace > 1.05 ? ('FAST-FWD ' + st.pace.toFixed(1) + 'x') : 'FAST-FWD';
       pillClass = 'pill-fast';
     } else if (st.mode === 'live' && !st.paused) {

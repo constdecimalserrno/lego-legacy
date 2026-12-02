@@ -410,6 +410,7 @@ struct SseFingerprint {
     mode: &'static str,
     owner: &'static str,
     pace_bits: u64,
+    pace_route: bool,
     step_uncapped: bool,
     route_active: bool,
     pointer_pos: (i32, i32),
@@ -437,6 +438,7 @@ impl SseFingerprint {
             mode: status.mode.as_str(),
             owner: status.owner.as_str(),
             pace_bits: status.pace.to_bits(),
+            pace_route: status.pace_route,
             step_uncapped: status.step_uncapped,
             route_active: status.route_active,
             pointer_pos: status.pointer_pos,
@@ -457,6 +459,8 @@ impl SseFingerprint {
             || self.mode != prev.mode
             || self.owner != prev.owner
             || self.pace_bits != prev.pace_bits
+            || self.pace_route != prev.pace_route
+            || self.route_active != prev.route_active
             || self.step_uncapped != prev.step_uncapped
             || self.uniform != prev.uniform
             || self.active_driving != prev.active_driving
@@ -882,6 +886,7 @@ mod tests {
             let _ = client_bus.dispatch(Command::SetMode {
                 mode: ExecMode::Live,
                 step_uncapped: None,
+                pace_route: None,
             });
         });
 
