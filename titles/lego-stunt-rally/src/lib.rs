@@ -16,8 +16,13 @@ pub const LEGO_STUNT_RALLY: Title = Title {
     key: "lego-stunt-rally",
     name: "LEGO Stunt Rally",
     version: env!("CARGO_PKG_VERSION"),
-    // Roster baseline 60 Hz until the title's own frame pacing is measured
-    // during bringup.
+    // `_msr.exe` runs an uncapped vsync `Flip()` loop (`DDFLIP_WAIT`) and scales
+    // 3D animation/physics dynamically by `30.0f / CTimer::GetFPS()` (`CApp+0x80`
+    // = `30.0f` reference speed base, not an FPS cap). Measured live 3D racing
+    // telemetry across City Race 1 (`championship-race-1.route`) at 60 Hz locks
+    // `guest_fps = 60.0` / `intended_fps = 60.0`, `host_fps = 111.9` (`1.87x`),
+    // `p50 = 8.57 ms`, `p95 = 11.00 ms`, `p99 = 15.69 ms`, `stalls = 0`,
+    // `underruns = none`, and completes 3 laps in ~52s declared time (#450).
     flip_cost: FlipCost::Refresh(60),
     image: EntryImage {
         disc_dir: "stunt-rally",
@@ -154,7 +159,11 @@ pub const LEGO_STUNT_RALLY: Title = Title {
                 description: "Defeat all four zone bosses (Radium, Baron Flambo, Snake, Glacia) and Mr. X at X Stadium to reach Credits.",
             },
         ],
-        save_files: &[],
+        save_files: &[
+            "registry.llreg",
+            "SavedTracks/*.trk",
+            "SavedTracks/Images/*.tga",
+        ],
     },
 };
 

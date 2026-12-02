@@ -623,7 +623,7 @@ flip 2300 key Return up
 
     assert_eq!(finish1.outcome, Outcome::Exited { code: 0 });
     assert!(
-        log_text.contains("MP3DEC.ASI"),
+        log_text.to_ascii_uppercase().contains("MP3DEC.ASI"),
         "expected Mp3dec.asi plugin load in run log"
     );
     assert!(

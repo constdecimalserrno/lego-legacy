@@ -123,6 +123,9 @@ pub struct Machine {
     pub state: State,
     /// What the declared machine has on its disc.
     pub tree: crate::install::Tree,
+    /// Whether persisted profile registry overrides have already been checked
+    /// for this run (or superseded by an `LLSNAP v2` restore, #450).
+    profile_registry_loaded: bool,
     /// The title this machine was built for.
     title: &'static Title,
     /// Everything delivered to the guest, in order, each at its flip and
@@ -239,6 +242,7 @@ impl Machine {
             bound_names: 0,
             state,
             tree: crate::install::Tree::new(),
+            profile_registry_loaded: false,
             title,
             present_buffer: Vec::new(),
             pointer_puts: 0,
@@ -283,6 +287,36 @@ impl Machine {
     #[must_use]
     pub fn title(&self) -> &'static Title {
         self.title
+    }
+
+    /// Point the install tree at a profile directory and load any persisted
+    /// guest registry overrides (`registry.llreg`) already present there (#450).
+    ///
+    /// Returns how many registry value overrides were loaded (`0` when no
+    /// persistence file exists yet, without touching disk).
+    ///
+    /// # Errors
+    /// When `registry.llreg` exists in `dir` but cannot be read or decoded.
+    pub fn set_profile(&mut self, dir: std::path::PathBuf) -> Result<usize, String> {
+        self.tree.set_profile(dir);
+        self.load_profile_registry()
+    }
+
+    /// Overlay persisted guest registry overrides from the configured profile
+    /// directory (`registry.llreg`) if present, marking them loaded for this
+    /// run (#450).
+    ///
+    /// # Errors
+    /// When `registry.llreg` exists but cannot be read or decoded.
+    pub fn load_profile_registry(&mut self) -> Result<usize, String> {
+        self.profile_registry_loaded = true;
+        let Some(profile_dir) = self.tree.profile_dir() else {
+            return Ok(0);
+        };
+        let Some(overrides) = crate::win32::advapi32::load_registry_overrides(profile_dir)? else {
+            return Ok(0);
+        };
+        Ok(self.state.apply_registry_overrides(overrides))
     }
 
     /// Place the stub guest and point the processor at it.
@@ -849,6 +883,11 @@ impl Machine {
         one: bool,
     ) -> Option<Outcome> {
         let trace = log.trace();
+        if !self.profile_registry_loaded && self.clock.cursor() == 0 {
+            if let Err(err) = self.load_profile_registry() {
+                log.line(&format!("registry load failed: {err}"));
+            }
+        }
         self.spins.allow(budget, !one && trace < Trace::Shims);
         if self.next_route_at == (0, 0) && self.flips > 0 {
             self.next_route_at = self.peek_next_route_at();
@@ -1844,6 +1883,7 @@ impl Machine {
             next_mix_cycle: _,
             spins,
             flip_observer: _,
+            profile_registry_loaded: _,
         } = self;
 
         cpu.snap(v);
@@ -2204,6 +2244,7 @@ impl Machine {
 
         // Invalidate decoded fast-block cache & boundary lookup cache and
         // re-sync scheduler/mixer horizons cleanly.
+        self.profile_registry_loaded = true;
         self.bound.clear();
         self.forget_decoded();
         self.next_mix_cycle = self

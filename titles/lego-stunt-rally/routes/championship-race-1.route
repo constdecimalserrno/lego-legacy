@@ -1,0 +1,63 @@
+#lego-legacy-route 1
+# LEGO Stunt Rally: unflagged Championship Race 1 (`_msr.exe /FROMLAUNCHER`,
+# zero `--guest-args`) from cold boot through intro FMVs, Main Menu -> RACING ->
+# CHAMPIONSHIP -> City Race 1 -> Character & Car select -> complete 3-lap 3D
+# race winning 1st place (`#1 CHIP` over `#2 MEGA HURTZ`) -> Victory Parade
+# (`WINNER CHIP`) -> Championship Map (`Campaign_Progress` advanced to `"1"`,
+# Race 2 unlocked) -> Main Menu -> interactive Exit -> Yes -> `ExitProcess(0)`
+# (#450).
+#
+# Sequence:
+# - Flips 20..550: unskippable `legospin.avi`, LEGO Media splash, `intro.avi`
+#   skipped natively via `Space` at flip 550.
+# - Flips 575..580: Main Menu -> `RACING` `(168, 412)`.
+# - Flips 605..610: Select Race -> `CHAMPIONSHIP` `(112, 220)`.
+# - Flips 645..650: Championship Map -> City Race 1 `(161, 404)`.
+# - Flips 695..700: Choose Your Character (Chip) -> Next `(566, 360)`.
+# - Flips 755..760: Choose Your Car (3D Workshop) -> Next `(566, 336)`.
+# - Flips 795..800: Ready to Race -> Start Race `(566, 412)`.
+# - Flips 1200..4700: hold `Up` (`DIK_UP`) to accelerate cleanly through all 3
+#   laps of City Race 1, winning `#1 CHIP` (`RACE OVER` ~flip 4600) and
+#   persisting `Campaign_Progress = "1"` to `profile/registry.llreg`.
+# - Flips 5050..5083: dismiss `WINNER CHIP` Victory Parade (`Space` / `Return`)
+#   back to the Championship Map with City Race 2 unlocked.
+# - Flips 5120..5245: Back `(36, 36)` x3 -> Exit dialog green checkmark
+#   `(360, 335)` -> clean `ExitProcess(0)`.
+flip 550 key Space down
+flip 552 key Space up
+flip 575 move 168 412
+flip 578 down left
+flip 580 up left
+flip 605 move 112 220
+flip 608 down left
+flip 610 up left
+flip 645 move 161 404
+flip 648 down left
+flip 650 up left
+flip 695 move 566 360
+flip 698 down left
+flip 700 up left
+flip 755 move 566 336
+flip 758 down left
+flip 760 up left
+flip 795 move 566 412
+flip 798 down left
+flip 800 up left
+flip 1200 key Up down
+flip 4700 key Up up
+flip 5050 key Space down
+flip 5053 key Space up
+flip 5080 key Return down
+flip 5083 key Return up
+flip 5120 move 36 36
+flip 5123 down left
+flip 5125 up left
+flip 5160 move 36 36
+flip 5163 down left
+flip 5165 up left
+flip 5200 move 36 36
+flip 5203 down left
+flip 5205 up left
+flip 5240 move 360 335
+flip 5243 down left
+flip 5245 up left

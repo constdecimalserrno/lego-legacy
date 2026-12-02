@@ -496,6 +496,10 @@ pub struct State {
     /// Seeded with what a title's installer would have written, and added to
     /// by whatever the guest writes back.
     registry: BTreeMap<String, BTreeMap<String, (u32, Vec<u8>)>>,
+    /// Guest-written registry overrides persisted under the profile directory
+    /// (`registry.llreg`), kept separate from installer-declared defaults so
+    /// cold restarts reload player saves without shadowing declared rows (#450).
+    registry_overrides: advapi32::RegistryOverrides,
 }
 
 impl Default for State {
@@ -625,6 +629,7 @@ impl State {
             palette_pool: SlabPool::exact(),
             vb_pool: SlabPool::best_fit(2),
             registry: BTreeMap::new(),
+            registry_overrides: BTreeMap::new(),
         }
     }
 
@@ -878,17 +883,87 @@ impl State {
             .cloned()
     }
 
-    /// Write a value the guest gave us.
+    /// Write a value the guest gave us, recording it as a profile-backed
+    /// override so cold restarts on the same profile reload it (#450).
     pub fn set_registry_value(&mut self, path: &str, name: &str, kind: u32, bytes: Vec<u8>) {
+        let key = folded(path);
+        let value_name = folded(name);
+        self.registry
+            .entry(key.clone())
+            .or_default()
+            .insert(value_name.clone(), (kind, bytes.clone()));
+        self.registry_overrides
+            .entry(key)
+            .or_default()
+            .insert(value_name, Some((kind, bytes)));
+    }
+
+    /// Remove a registry value written or declared under `path`, recording a
+    /// tombstone in `registry_overrides` so the deletion persists across cold
+    /// restarts (#450). Returns `true` when the value existed.
+    pub fn delete_registry_value(&mut self, path: &str, name: &str) -> bool {
+        let key = folded(path);
+        let value_name = folded(name);
+        let removed = self
+            .registry
+            .get_mut(&key)
+            .and_then(|values| values.remove(&value_name))
+            .is_some();
+        if removed {
+            self.registry_overrides
+                .entry(key)
+                .or_default()
+                .insert(value_name, None);
+        }
+        removed
+    }
+
+    /// Guest-mutated registry overrides accumulated in this run and any prior
+    /// runs on the same profile.
+    #[must_use]
+    pub fn registry_overrides(&self) -> &advapi32::RegistryOverrides {
+        &self.registry_overrides
+    }
+
+    /// Overlay persisted guest registry overrides loaded from a profile on top
+    /// of installer-declared defaults. Returns how many value overrides were
+    /// applied.
+    pub fn apply_registry_overrides(&mut self, overrides: advapi32::RegistryOverrides) -> usize {
+        let mut applied = 0;
+        for (raw_key, values) in overrides {
+            let key = folded(&raw_key);
+            for (raw_name, entry) in values {
+                let name = folded(&raw_name);
+                match &entry {
+                    Some((kind, bytes)) => {
+                        self.registry
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(name.clone(), (*kind, bytes.clone()));
+                    }
+                    None => {
+                        if let Some(existing) = self.registry.get_mut(&key) {
+                            existing.remove(&name);
+                        }
+                    }
+                }
+                self.registry_overrides
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(name, entry);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Seed a declared key, as a title's installer would have left it. Does
+    /// not mark the value as a guest-written override.
+    pub fn declare_registry(&mut self, path: &str, name: &str, kind: u32, bytes: Vec<u8>) {
         self.registry
             .entry(folded(path))
             .or_default()
             .insert(folded(name), (kind, bytes));
-    }
-
-    /// Seed a declared key, as a title's installer would have left it.
-    pub fn declare_registry(&mut self, path: &str, name: &str, kind: u32, bytes: Vec<u8>) {
-        self.set_registry_value(path, name, kind, bytes);
     }
 
     /// Whether one of this title's own movies is playing right now.
@@ -1914,6 +1989,7 @@ impl crate::snap::Snap for State {
             palette_pool,
             vb_pool,
             registry,
+            registry_overrides,
         } = self;
 
         v.u64(foreign_frees);
@@ -2188,6 +2264,24 @@ impl crate::snap::Snap for State {
                     |(kind, bytes), v| {
                         v.u32(kind);
                         v.byte_vec(bytes);
+                    },
+                );
+            },
+        );
+        crate::snap::snap_btree_map(
+            v,
+            registry_overrides,
+            |k, v| v.string(k),
+            |inner, v| {
+                crate::snap::snap_btree_map(
+                    v,
+                    inner,
+                    |k, v| v.string(k),
+                    |entry, v| {
+                        crate::snap::snap_option(v, entry, |(kind, bytes), v| {
+                            v.u32(kind);
+                            v.byte_vec(bytes);
+                        });
                     },
                 );
             },

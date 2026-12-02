@@ -1,0 +1,43 @@
+#lego-legacy-route 1
+# LEGO Stunt Rally: unflagged Construction Mode (`_msr.exe /FROMLAUNCHER`, zero
+# `--guest-args`) from cold boot -> Main Menu -> `CONSTRUCTION` `(390, 412)` ->
+# select straight track piece `(534, 92)` -> right-click rotate & left-click
+# place at `(340, 220)` -> Save/Load `(566, 438)` -> `SAVE TRACK` `(202, 224)` ->
+# Save to Hard Drive `(566, 336)` (writing real `SavedTracks\L-City1.trk`
+# 65,576 B `"LEGO MOTO"` + `SavedTracks\Images\L-City1.tga` 307,218 B) -> Back
+# `(36, 36)` x3 -> Exit dialog green checkmark `(360, 335)` -> clean
+# `ExitProcess(0)` (#450).
+flip 550 key Space down
+flip 552 key Space up
+flip 575 move 390 412
+flip 578 down left
+flip 580 up left
+flip 630 move 534 92
+flip 633 down left
+flip 635 up left
+flip 650 move 340 220
+flip 653 down right
+flip 655 up right
+flip 665 down left
+flip 667 up left
+flip 685 move 566 438
+flip 688 down left
+flip 690 up left
+flip 715 move 202 224
+flip 718 down left
+flip 720 up left
+flip 745 move 566 336
+flip 748 down left
+flip 750 up left
+flip 795 move 36 36
+flip 798 down left
+flip 800 up left
+flip 835 move 36 36
+flip 838 down left
+flip 840 up left
+flip 875 move 36 36
+flip 878 down left
+flip 880 up left
+flip 910 move 360 335
+flip 913 down left
+flip 915 up left
