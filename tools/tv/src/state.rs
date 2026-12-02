@@ -71,7 +71,7 @@ pub struct NowPlaying {
     pub source: String,
     pub max_flip: u64,
     pub events: usize,
-    pub started_at: Instant,
+    pub started_at_ms: u64,
     pub route_active: bool,
     pub flips: u64,
     pub declared_ms: u64,
@@ -83,8 +83,8 @@ pub struct NowPlaying {
 pub struct TvState {
     pub mode: TvMode,
     pub agent_claimed: bool,
-    pub last_agent_activity: Option<Instant>,
-    pub agent_idle_timeout: Option<Duration>,
+    pub last_agent_activity_ms: Option<u64>,
+    pub agent_idle_timeout_ms: Option<u64>,
     pub playlist: Vec<PlaylistEntry>,
     pub runnable_titles: Vec<String>,
     pub runnable_title_info: Vec<RunnableTitle>,
@@ -112,11 +112,11 @@ impl TvState {
         Self {
             mode: TvMode::Script,
             agent_claimed: false,
-            last_agent_activity: None,
-            agent_idle_timeout: if agent_idle_secs == 0 {
+            last_agent_activity_ms: None,
+            agent_idle_timeout_ms: if agent_idle_secs == 0 {
                 None
             } else {
-                Some(Duration::from_secs(agent_idle_secs))
+                Some(agent_idle_secs.saturating_mul(1000))
             },
             playlist,
             runnable_titles: keys,
@@ -142,9 +142,9 @@ impl TvState {
 
     /// Explicit or automatic agent claim (e.g. `POST /api/tv/agent/claim` or
     /// first non-human mutating `/api/*` request).
-    pub fn claim_agent(&mut self, now: Instant) -> ChildModeEffect {
+    pub fn claim_agent(&mut self, now_ms: u64) -> ChildModeEffect {
         self.agent_claimed = true;
-        self.last_agent_activity = Some(now);
+        self.last_agent_activity_ms = Some(now_ms);
         match self.mode {
             TvMode::Script => {
                 self.mode = TvMode::Agent;
@@ -161,7 +161,7 @@ impl TvState {
     /// Explicit agent release (`POST /api/tv/agent/release`).
     pub fn release_agent(&mut self) {
         self.agent_claimed = false;
-        self.last_agent_activity = None;
+        self.last_agent_activity_ms = None;
         if self.mode == TvMode::Agent {
             self.mode = TvMode::Script;
         }
@@ -177,11 +177,11 @@ impl TvState {
     }
 
     /// Human spectator release (`POST /api/tv/release`).
-    pub fn human_release(&mut self, now: Instant) {
+    pub fn human_release(&mut self, now_ms: u64) {
         if self.mode == TvMode::Human {
             if self.agent_claimed {
                 self.mode = TvMode::Agent;
-                self.last_agent_activity = Some(now);
+                self.last_agent_activity_ms = Some(now_ms);
             } else {
                 self.mode = TvMode::Script;
             }
@@ -198,31 +198,31 @@ impl TvState {
         }
         if self.mode == TvMode::Agent {
             self.agent_claimed = false;
-            self.last_agent_activity = None;
+            self.last_agent_activity_ms = None;
             self.mode = TvMode::Script;
         } else if self.mode == TvMode::Human {
             self.mode = TvMode::Script;
             self.agent_claimed = false;
-            self.last_agent_activity = None;
+            self.last_agent_activity_ms = None;
         }
         self.bump_urgent();
     }
 
     /// Check and enforce `--agent-idle-secs` timeout. Returns `true` if `Agent`
     /// timed out and transitioned back to `Script`.
-    pub fn check_agent_idle(&mut self, now: Instant) -> bool {
+    pub fn check_agent_idle(&mut self, now_ms: u64) -> bool {
         if self.mode != TvMode::Agent {
             return false;
         }
-        let Some(timeout) = self.agent_idle_timeout else {
+        let Some(timeout_ms) = self.agent_idle_timeout_ms else {
             return false;
         };
-        let Some(last) = self.last_agent_activity else {
+        let Some(last_ms) = self.last_agent_activity_ms else {
             return false;
         };
-        if now.saturating_duration_since(last) >= timeout {
+        if now_ms.saturating_sub(last_ms) >= timeout_ms {
             self.agent_claimed = false;
-            self.last_agent_activity = None;
+            self.last_agent_activity_ms = None;
             self.mode = TvMode::Script;
             self.bump_urgent();
             return true;
@@ -276,21 +276,24 @@ impl TvState {
     }
 
     /// Commit mode flags from a completed `POST /api/tv/tune` call.
-    pub fn apply_tune_mode(&mut self, agent: Option<bool>, human: Option<bool>, now: Instant) {
+    pub fn apply_tune_mode(&mut self, agent: Option<bool>, human: Option<bool>, now_ms: u64) {
         if human == Some(true) {
             if agent == Some(true) {
                 self.agent_claimed = true;
-                self.last_agent_activity = Some(now);
+                self.last_agent_activity_ms = Some(now_ms);
+            } else if agent == Some(false) {
+                self.agent_claimed = false;
+                self.last_agent_activity_ms = None;
             }
             self.mode = TvMode::Human;
         } else if agent == Some(true) {
             self.agent_claimed = true;
-            self.last_agent_activity = Some(now);
+            self.last_agent_activity_ms = Some(now_ms);
             self.mode = TvMode::Agent;
         } else {
             if agent == Some(false) {
                 self.agent_claimed = false;
-                self.last_agent_activity = None;
+                self.last_agent_activity_ms = None;
                 if self.mode == TvMode::Agent {
                     self.mode = TvMode::Script;
                 }
@@ -298,7 +301,7 @@ impl TvState {
             if human == Some(false) && self.mode == TvMode::Human {
                 if self.agent_claimed {
                     self.mode = TvMode::Agent;
-                    self.last_agent_activity = Some(now);
+                    self.last_agent_activity_ms = Some(now_ms);
                 } else {
                     self.mode = TvMode::Script;
                 }
@@ -307,15 +310,25 @@ impl TvState {
         self.bump_urgent();
     }
 
+    /// Safely update `channel_index` after a failed auto-advance, clamping to
+    /// the current playlist bounds (`0` when empty).
+    pub fn set_channel_index_clamped(&mut self, target: usize) {
+        self.channel_index = if self.playlist.is_empty() {
+            0
+        } else {
+            target % self.playlist.len()
+        };
+    }
+
     /// Begin a new playlist segment, incrementing `generation`.
     pub fn begin_segment(
         &mut self,
         index: usize,
         entry: &PlaylistEntry,
         child_addr: SocketAddr,
-        now: Instant,
+        now_ms: u64,
     ) {
-        self.channel_index = index;
+        self.set_channel_index_clamped(index);
         self.generation = self.generation.saturating_add(1);
         self.now_playing = Some(NowPlaying {
             title: entry.title_key.clone(),
@@ -324,7 +337,7 @@ impl TvState {
             source: entry.source.label().to_owned(),
             max_flip: entry.max_flip,
             events: entry.events,
-            started_at: now,
+            started_at_ms: now_ms,
             route_active: entry.events > 0,
             flips: 0,
             declared_ms: 0,
@@ -339,10 +352,12 @@ impl TvState {
         channel_index: Option<usize>,
         title: &RunnableTitle,
         child_addr: SocketAddr,
-        now: Instant,
+        now_ms: u64,
     ) {
         if let Some(idx) = channel_index {
-            self.channel_index = idx;
+            if idx < self.playlist.len() {
+                self.channel_index = idx;
+            }
         }
         self.generation = self.generation.saturating_add(1);
         self.now_playing = Some(NowPlaying {
@@ -352,7 +367,7 @@ impl TvState {
             source: "none".to_owned(),
             max_flip: 0,
             events: 0,
-            started_at: now,
+            started_at_ms: now_ms,
             route_active: false,
             flips: 0,
             declared_ms: 0,
@@ -543,7 +558,7 @@ impl TvState {
 
     /// Serialize `GET /api/tv/status` JSON payload.
     #[must_use]
-    pub fn status_json(&self, now: Instant) -> String {
+    pub fn status_json(&self, now_ms: u64) -> String {
         let mut out = String::with_capacity(512);
         out.push_str("{\"ok\":true,\"mode\":");
         write_json_str(&mut out, self.mode.as_str());
@@ -554,7 +569,7 @@ impl TvState {
         );
         match &self.now_playing {
             Some(np) => {
-                let started_secs = now.saturating_duration_since(np.started_at).as_secs();
+                let started_secs = now_ms.saturating_sub(np.started_at_ms) / 1000;
                 out.push_str("{\"title\":");
                 write_json_str(&mut out, &np.title);
                 out.push_str(",\"title_name\":");
@@ -655,6 +670,7 @@ impl TvState {
 #[derive(Clone)]
 pub struct SharedState {
     inner: Arc<(Mutex<TvState>, Condvar)>,
+    origin: Instant,
 }
 
 impl SharedState {
@@ -662,7 +678,14 @@ impl SharedState {
     pub fn new(state: TvState) -> Self {
         Self {
             inner: Arc::new((Mutex::new(state), Condvar::new())),
+            origin: Instant::now(),
         }
+    }
+
+    /// Monotonic milliseconds elapsed since this [`SharedState`] was created.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&TvState) -> R) -> R {
@@ -706,9 +729,14 @@ impl SharedState {
     }
 
     #[must_use]
+    pub fn status_json_at(&self, now_ms: u64) -> String {
+        self.read(|s| s.status_json(now_ms))
+    }
+
+    #[must_use]
     pub fn status_json(&self) -> String {
-        let now = Instant::now();
-        self.read(|s| s.status_json(now))
+        let now_ms = self.now_ms();
+        self.status_json_at(now_ms)
     }
 
     #[must_use]
@@ -776,7 +804,7 @@ mod tests {
     #[test]
     fn three_mode_transitions_preserve_agent_claim_across_human_takeover() {
         let mut st = sample_state(300);
-        let t0 = Instant::now();
+        let t0 = 10_000u64;
         assert_eq!(st.mode, TvMode::Script);
         assert!(!st.agent_claimed);
 
@@ -784,22 +812,16 @@ mod tests {
         assert_eq!(st.human_takeover(), ChildModeEffect::HumanTakeover);
         assert_eq!(st.mode, TvMode::Human);
         assert!(!st.agent_claimed);
-        st.human_release(t0 + Duration::from_secs(5));
+        st.human_release(t0 + 5_000);
         assert_eq!(st.mode, TvMode::Script);
 
         // 2. Agent claim from Script -> Agent + AbortRoute.
-        assert_eq!(
-            st.claim_agent(t0 + Duration::from_secs(10)),
-            ChildModeEffect::AbortRoute
-        );
+        assert_eq!(st.claim_agent(t0 + 10_000), ChildModeEffect::AbortRoute);
         assert_eq!(st.mode, TvMode::Agent);
         assert!(st.agent_claimed);
 
         // Repeated agent claim while already Agent refreshes activity without re-aborting.
-        assert_eq!(
-            st.claim_agent(t0 + Duration::from_secs(12)),
-            ChildModeEffect::None
-        );
+        assert_eq!(st.claim_agent(t0 + 12_000), ChildModeEffect::None);
         assert_eq!(st.mode, TvMode::Agent);
 
         // 3. Human takeover mid-Agent -> Human (preserving agent_claimed) -> release -> Agent!
@@ -807,7 +829,7 @@ mod tests {
         assert_eq!(st.mode, TvMode::Human);
         assert!(st.agent_claimed);
 
-        st.human_release(t0 + Duration::from_secs(20));
+        st.human_release(t0 + 20_000);
         assert_eq!(st.mode, TvMode::Agent);
         assert!(st.agent_claimed);
 
@@ -820,34 +842,34 @@ mod tests {
     #[test]
     fn agent_idle_timeout_returns_to_script() {
         let mut st = sample_state(60);
-        let t0 = Instant::now();
+        let t0 = 5_000u64;
         assert_eq!(st.claim_agent(t0), ChildModeEffect::AbortRoute);
-        assert!(!st.check_agent_idle(t0 + Duration::from_secs(59)));
+        assert!(!st.check_agent_idle(t0 + 59_999));
         assert_eq!(st.mode, TvMode::Agent);
 
-        assert!(st.check_agent_idle(t0 + Duration::from_secs(60)));
+        assert!(st.check_agent_idle(t0 + 60_000));
         assert_eq!(st.mode, TvMode::Script);
         assert!(!st.agent_claimed);
 
         // Disabled idle timeout (`0`) never times out.
         let mut disabled = sample_state(0);
         assert_eq!(disabled.claim_agent(t0), ChildModeEffect::AbortRoute);
-        assert!(!disabled.check_agent_idle(t0 + Duration::from_secs(100_000)));
+        assert!(!disabled.check_agent_idle(t0 + 100_000_000));
         assert_eq!(disabled.mode, TvMode::Agent);
     }
 
     #[test]
     fn status_and_playlist_json_serialize_all_required_fields() -> Result<(), String> {
         let mut st = sample_state(300);
-        let now = Instant::now();
+        let now_ms = 1_000u64;
         let first = st.playlist.first().cloned().ok_or("missing entry")?;
         let addr: SocketAddr = "127.0.0.1:41234"
             .parse()
             .map_err(|e: std::net::AddrParseError| e.to_string())?;
-        st.begin_segment(0, &first, addr, now);
+        st.begin_segment(0, &first, addr, now_ms);
         st.update_telemetry(true, Some(123), 4560);
 
-        let status_val = parse_json(&st.status_json(now + Duration::from_secs(3)))?;
+        let status_val = parse_json(&st.status_json(now_ms + 3_000))?;
         let obj = status_val
             .as_object()
             .ok_or("status JSON is not an object")?;
@@ -947,6 +969,48 @@ mod tests {
             TvMode::Human.child_switch_effect(),
             ChildModeEffect::HumanTakeover
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guards_free_play_index_clamps_failed_advance_and_clears_agent_with_human_tune(
+    ) -> Result<(), String> {
+        let mut st = sample_state(300);
+        let addr: SocketAddr = "127.0.0.1:41235"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let title = RunnableTitle {
+            key: "lego-racers".to_owned(),
+            name: "LEGO Racers".to_owned(),
+        };
+
+        // 1. Out-of-bounds `channel_index` in `begin_free_play_segment` is ignored.
+        st.channel_index = 1;
+        st.begin_free_play_segment(Some(99), &title, addr, 1000);
+        assert_eq!(st.channel_index, 1);
+        // Valid in-bounds index updates `channel_index`.
+        st.begin_free_play_segment(Some(0), &title, addr, 2000);
+        assert_eq!(st.channel_index, 0);
+
+        // 2. Clamped channel index stays in bounds on non-empty and empty playlists.
+        st.set_channel_index_clamped(5);
+        assert_eq!(st.channel_index, 1);
+        st.playlist.clear();
+        st.set_channel_index_clamped(5);
+        assert_eq!(st.channel_index, 0);
+        st.begin_free_play_segment(Some(0), &title, addr, 3000);
+        assert_eq!(st.channel_index, 0);
+
+        // 3. `apply_tune_mode` with `human=Some(true)` and `agent=Some(false)` clears agent claim.
+        let _ = st.claim_agent(4000);
+        assert!(st.agent_claimed);
+        assert_eq!(st.last_agent_activity_ms, Some(4000));
+        st.apply_tune_mode(Some(false), Some(true), 5000);
+        assert_eq!(st.mode, TvMode::Human);
+        assert!(!st.agent_claimed);
+        assert_eq!(st.last_agent_activity_ms, None);
+        st.human_release(6000);
+        assert_eq!(st.mode, TvMode::Script);
         Ok(())
     }
 }

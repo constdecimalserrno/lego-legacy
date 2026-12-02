@@ -1,13 +1,16 @@
 //! Child process supervisor, ephemeral `--data-root` lifecycle, and atomic
 //! session registry for `lego-tv` (#461, #474).
 
-use crate::playlist::{build_playlist, PlaylistConfig, RouteSource};
-use crate::proxy::{apply_child_mode_effect, child_get_json, child_post_json};
+use crate::playlist::{build_playlist, BuiltPlaylist, PlaylistConfig, RouteSource};
+use crate::proxy::{
+    apply_child_mode_effect_via, child_get_json_via, child_post_json, ChildHttpTransport,
+    RealHttpTransport,
+};
 use crate::state::{ChildModeEffect, SharedState, TuneTarget, TvMode, TvState};
 use lego_legacy_core::control::json::{write_json_str, JsonValue};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +26,8 @@ const CHILD_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
 /// HTTP timeout for routine child `GET /api/status` polls.
 const STATUS_POLL_TIMEOUT: Duration = Duration::from_millis(750);
+/// Backoff applied after a full playlist sweep of consecutive spawn failures.
+const SPAWN_FAILURE_BACKOFF_MS: u64 = 500;
 
 /// Resolve the session discovery directory following:
 /// 1. Explicit override (tests)
@@ -565,6 +570,106 @@ impl Drop for ManagedChild {
     }
 }
 
+/// Minimal lifecycle handle for one running child segment managed by [`SupervisorEngine`].
+pub trait ChildHandle {
+    fn control_addr(&self) -> SocketAddr;
+    fn try_exited(&mut self) -> bool;
+    fn stop(&mut self);
+}
+
+impl ChildHandle for ManagedChild {
+    fn control_addr(&self) -> SocketAddr {
+        Self::control_addr(self)
+    }
+
+    fn try_exited(&mut self) -> bool {
+        Self::try_exited(self)
+    }
+
+    fn stop(&mut self) {
+        Self::stop(self);
+    }
+}
+
+/// External process, playlist, session, and HTTP seam for [`SupervisorEngine`].
+pub trait SupervisorBackend: ChildHttpTransport {
+    type Child: ChildHandle;
+
+    /// Spawn one child segment for `title_key` and optional `route`.
+    ///
+    /// # Errors
+    /// Returns an error if spawning fails or startup aborts/times out.
+    fn spawn_child(
+        &mut self,
+        title_key: &str,
+        route: Option<&RouteSource>,
+        stop: &AtomicBool,
+    ) -> Result<Self::Child, String>;
+
+    /// Refresh the playlist from its backing route store.
+    ///
+    /// # Errors
+    /// Returns an error if playlist discovery fails.
+    fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String>;
+
+    /// Update the external session registry title after a segment switch.
+    ///
+    /// # Errors
+    /// Returns an error if updating the session registry fails.
+    fn update_session_title(&mut self, title_key: &str) -> Result<(), String>;
+}
+
+/// Production [`SupervisorBackend`] backed by OS child processes, disk route
+/// scanning, TCP HTTP transport, and [`SessionRegistry`].
+pub struct RealSupervisorBackend {
+    config: RunnerConfig,
+    session: Option<Arc<SessionRegistry>>,
+}
+
+impl RealSupervisorBackend {
+    #[must_use]
+    pub const fn new(config: RunnerConfig, session: Option<Arc<SessionRegistry>>) -> Self {
+        Self { config, session }
+    }
+}
+
+impl ChildHttpTransport for RealSupervisorBackend {
+    type Stream = TcpStream;
+
+    fn exchange(
+        &self,
+        addr: SocketAddr,
+        request_wire: &[u8],
+        timeout: Duration,
+    ) -> Result<Self::Stream, String> {
+        RealHttpTransport.exchange(addr, request_wire, timeout)
+    }
+}
+
+impl SupervisorBackend for RealSupervisorBackend {
+    type Child = ManagedChild;
+
+    fn spawn_child(
+        &mut self,
+        title_key: &str,
+        route: Option<&RouteSource>,
+        stop: &AtomicBool,
+    ) -> Result<Self::Child, String> {
+        ManagedChild::spawn(title_key, route, &self.config, stop)
+    }
+
+    fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
+        build_playlist(&self.config.playlist_config)
+    }
+
+    fn update_session_title(&mut self, title_key: &str) -> Result<(), String> {
+        if let Some(reg) = &self.session {
+            reg.update_title(title_key)?;
+        }
+        Ok(())
+    }
+}
+
 fn cleanup_failed_spawn(
     mut child: Child,
     stdout_drainer: Option<JoinHandle<()>>,
@@ -614,14 +719,14 @@ fn drain_pipe<R: io::Read>(
     }
 }
 
-/// Active segment tracking internal to the supervisor thread.
-struct ActiveSegment {
-    child: ManagedChild,
-    started_at: Instant,
+/// Active segment tracking internal to [`SupervisorEngine`].
+struct ActiveSegment<C: ChildHandle> {
+    child: C,
+    started_at_ms: u64,
     max_flip: u64,
     events: usize,
     saw_route_active: bool,
-    route_done_at: Option<Instant>,
+    route_done_at_ms: Option<u64>,
 }
 
 /// Running supervisor handle owned by `TvServer`.
@@ -680,8 +785,11 @@ struct ChildStatusSample {
     walled: bool,
 }
 
-fn poll_child_status(addr: SocketAddr) -> Option<ChildStatusSample> {
-    let val = child_get_json(addr, "/api/status", STATUS_POLL_TIMEOUT).ok()?;
+fn poll_child_status_via<T: ChildHttpTransport + ?Sized>(
+    transport: &T,
+    addr: SocketAddr,
+) -> Option<ChildStatusSample> {
+    let val = child_get_json_via(transport, addr, "/api/status", STATUS_POLL_TIMEOUT).ok()?;
     let obj = val.as_object()?;
     let status_obj = obj.get("status").and_then(JsonValue::as_object);
     let route_active = obj
@@ -707,9 +815,14 @@ fn poll_child_status(addr: SocketAddr) -> Option<ChildStatusSample> {
                 .and_then(JsonValue::as_u64)
         })
         .unwrap_or(0);
-    let finished = status_obj
-        .and_then(|s| s.get("finished"))
+    let finished = obj
+        .get("finished")
         .and_then(JsonValue::as_bool)
+        .or_else(|| {
+            status_obj
+                .and_then(|s| s.get("finished"))
+                .and_then(JsonValue::as_bool)
+        })
         .unwrap_or(false);
     let outcome = obj.get("outcome").and_then(JsonValue::as_str).or_else(|| {
         status_obj
@@ -726,28 +839,28 @@ fn poll_child_status(addr: SocketAddr) -> Option<ChildStatusSample> {
     })
 }
 
-/// Update `saw_route_active` and `route_done_at` from one child status poll.
+/// Update `saw_route_active` and `route_done_at_ms` from one child status poll.
 ///
 /// Real titles announce their control URL before ISO/CAB `setup()` finishes,
 /// reporting `flip: null, route_active: false` until flip 0. Never arm
-/// `route_done_at` until either `route_active` has been observed `true` or
+/// `route_done_at_ms` until either `route_active` has been observed `true` or
 /// `flips.is_some()` confirms the guest has finished `setup()`.
 pub(crate) fn update_route_done_at(
     saw_route_active: &mut bool,
-    route_done_at: &mut Option<Instant>,
+    route_done_at_ms: &mut Option<u64>,
     events: usize,
     max_flip: u64,
     route_active: bool,
     flips: Option<u64>,
-    now: Instant,
+    now_ms: u64,
 ) {
     if route_active {
         *saw_route_active = true;
-        *route_done_at = None;
-    } else if route_done_at.is_none() {
+        *route_done_at_ms = None;
+    } else if route_done_at_ms.is_none() {
         let finished_after_boot = flips.is_some_and(|f| events == 0 || f > max_flip);
         if *saw_route_active || finished_after_boot {
-            *route_done_at = Some(now);
+            *route_done_at_ms = Some(now_ms);
         }
     }
 }
@@ -769,153 +882,407 @@ pub(crate) fn select_next_retry_index(
     }
 }
 
-fn switch_to_index(
-    index: usize,
-    active: &mut Option<ActiveSegment>,
-    config: &RunnerConfig,
-    state: &SharedState,
-    session: Option<&Arc<SessionRegistry>>,
-    stop: &AtomicBool,
-    post_effect: ChildModeEffect,
-) -> Result<(), String> {
-    // Stop previous child first so its ephemeral dir and port are freed cleanly.
-    state.write(TvState::clear_active_child);
-    if let Some(mut prev) = active.take() {
-        prev.child.stop();
-    }
+/// Steppable supervisor state machine driven by monotonic millisecond timestamps
+/// and a [`SupervisorBackend`] seam.
+pub struct SupervisorEngine<B: SupervisorBackend> {
+    backend: B,
+    state: SharedState,
+    stop: Arc<AtomicBool>,
+    linger_ms: u64,
+    max_duration_ms: Option<u64>,
+    active: Option<ActiveSegment<B::Child>>,
+    consecutive_failures: usize,
+    initial_attempted: bool,
+    backoff_until_ms: Option<u64>,
+}
 
-    let maybe_entry = state.read(|s| s.playlist.get(index).cloned());
-    let Some(entry) = maybe_entry else {
-        return Err(format!("playlist index {index} unavailable"));
-    };
-
-    let child = ManagedChild::spawn(&entry.title_key, Some(&entry.source), config, stop)?;
-    let addr = child.control_addr();
-
-    if post_effect != ChildModeEffect::None {
-        if let Err(e) = apply_child_mode_effect(addr, post_effect) {
-            eprintln!("lego-tv: warning: failed to apply post-switch mode effect: {e}");
+impl<B: SupervisorBackend> SupervisorEngine<B> {
+    #[must_use]
+    pub fn new(
+        backend: B,
+        state: SharedState,
+        stop: Arc<AtomicBool>,
+        linger: Duration,
+        max_duration: Option<Duration>,
+    ) -> Self {
+        Self {
+            backend,
+            state,
+            stop,
+            linger_ms: u64::try_from(linger.as_millis()).unwrap_or(u64::MAX),
+            max_duration_ms: max_duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            active: None,
+            consecutive_failures: 0,
+            initial_attempted: false,
+            backoff_until_ms: None,
         }
     }
 
-    let now = Instant::now();
-    state.write(|s| {
-        s.begin_segment(index, &entry, addr, now);
+    #[must_use]
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Diagnostic view of the active segment: `(saw_route_active, route_done_at_ms)`.
+    #[must_use]
+    pub fn active_segment_diag(&self) -> Option<(bool, Option<u64>)> {
+        self.active
+            .as_ref()
+            .map(|seg| (seg.saw_route_active, seg.route_done_at_ms))
+    }
+
+    #[must_use]
+    pub const fn backoff_until_ms(&self) -> Option<u64> {
+        self.backoff_until_ms
+    }
+
+    fn switch_to_index(
+        &mut self,
+        index: usize,
+        post_effect: ChildModeEffect,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let maybe_entry = self.state.read(|s| s.playlist.get(index).cloned());
+        let Some(entry) = maybe_entry else {
+            return Err(format!("playlist index {index} unavailable"));
+        };
+
+        // Stop previous child first so its ephemeral dir and port are freed cleanly.
+        self.state.write(TvState::clear_active_child);
+        if let Some(mut prev) = self.active.take() {
+            prev.child.stop();
+        }
+
+        let child = self
+            .backend
+            .spawn_child(&entry.title_key, Some(&entry.source), &self.stop)?;
+        let addr = child.control_addr();
+
         if post_effect != ChildModeEffect::None {
-            if let Some(np) = &mut s.now_playing {
-                np.route_active = false;
+            if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, post_effect) {
+                eprintln!("lego-tv: warning: failed to apply post-switch mode effect: {e}");
             }
         }
-    });
-    if let Some(reg) = session {
-        if let Err(e) = reg.update_title(&entry.title_key) {
+
+        self.state.write(|s| {
+            s.begin_segment(index, &entry, addr, now_ms);
+            if post_effect != ChildModeEffect::None {
+                if let Some(np) = &mut s.now_playing {
+                    np.route_active = false;
+                }
+            }
+        });
+        if let Err(e) = self.backend.update_session_title(&entry.title_key) {
             eprintln!("lego-tv: warning: failed to update session registry: {e}");
         }
+
+        self.active = Some(ActiveSegment {
+            child,
+            started_at_ms: now_ms,
+            max_flip: entry.max_flip,
+            events: entry.events,
+            saw_route_active: false,
+            route_done_at_ms: None,
+        });
+        Ok(())
     }
 
-    *active = Some(ActiveSegment {
-        child,
-        started_at: now,
-        max_flip: entry.max_flip,
-        events: entry.events,
-        saw_route_active: false,
-        route_done_at: None,
-    });
-    Ok(())
-}
+    fn switch_to_tune_target(
+        &mut self,
+        target: &TuneTarget,
+        agent: Option<bool>,
+        human: Option<bool>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let has_route = matches!(target, TuneTarget::PlaylistIndex(_));
+        let (_, post_effect) = self
+            .state
+            .read(|s| s.planned_tune_mode(agent, human, has_route));
 
-#[allow(clippy::too_many_arguments)]
-fn switch_to_tune_target(
-    target: &TuneTarget,
-    agent: Option<bool>,
-    human: Option<bool>,
-    active: &mut Option<ActiveSegment>,
-    config: &RunnerConfig,
-    state: &SharedState,
-    session: Option<&Arc<SessionRegistry>>,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let has_route = matches!(target, TuneTarget::PlaylistIndex(_));
-    let (_, post_effect) = state.read(|s| s.planned_tune_mode(agent, human, has_route));
+        match target {
+            TuneTarget::PlaylistIndex(index) => {
+                let maybe_entry = self.state.read(|s| s.playlist.get(*index).cloned());
+                let Some(entry) = maybe_entry else {
+                    return Err(format!("playlist index {index} unavailable"));
+                };
+                // Stop previous child before spawning the new one.
+                self.state.write(TvState::clear_active_child);
+                if let Some(mut prev) = self.active.take() {
+                    prev.child.stop();
+                }
 
-    // Stop previous child before spawning the new one.
-    state.write(TvState::clear_active_child);
-    if let Some(mut prev) = active.take() {
-        prev.child.stop();
-    }
-
-    match target {
-        TuneTarget::PlaylistIndex(index) => {
-            let maybe_entry = state.read(|s| s.playlist.get(*index).cloned());
-            let Some(entry) = maybe_entry else {
-                return Err(format!("playlist index {index} unavailable"));
-            };
-            let child = ManagedChild::spawn(&entry.title_key, Some(&entry.source), config, stop)?;
-            let addr = child.control_addr();
-            if post_effect != ChildModeEffect::None {
-                apply_child_mode_effect(addr, post_effect)?;
-            }
-            let now = Instant::now();
-            state.write(|s| {
-                s.apply_tune_mode(agent, human, now);
-                s.begin_segment(*index, &entry, addr, now);
+                let mut child =
+                    self.backend
+                        .spawn_child(&entry.title_key, Some(&entry.source), &self.stop)?;
+                let addr = child.control_addr();
                 if post_effect != ChildModeEffect::None {
-                    if let Some(np) = &mut s.now_playing {
-                        np.route_active = false;
+                    if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, post_effect) {
+                        child.stop();
+                        return Err(e);
                     }
                 }
-            });
-            if let Some(reg) = session {
-                if let Err(e) = reg.update_title(&entry.title_key) {
+                self.state.write(|s| {
+                    s.apply_tune_mode(agent, human, now_ms);
+                    s.begin_segment(*index, &entry, addr, now_ms);
+                    if post_effect != ChildModeEffect::None {
+                        if let Some(np) = &mut s.now_playing {
+                            np.route_active = false;
+                        }
+                    }
+                });
+                if let Err(e) = self.backend.update_session_title(&entry.title_key) {
                     eprintln!("lego-tv: warning: failed to update session registry: {e}");
                 }
+                self.active = Some(ActiveSegment {
+                    child,
+                    started_at_ms: now_ms,
+                    max_flip: entry.max_flip,
+                    events: entry.events,
+                    saw_route_active: false,
+                    route_done_at_ms: None,
+                });
+                Ok(())
             }
-            *active = Some(ActiveSegment {
-                child,
-                started_at: now,
-                max_flip: entry.max_flip,
-                events: entry.events,
-                saw_route_active: false,
-                route_done_at: None,
-            });
-            Ok(())
-        }
-        TuneTarget::FreePlay {
-            title,
-            channel_index,
-        } => {
-            let child = ManagedChild::spawn(&title.key, None, config, stop)?;
-            let addr = child.control_addr();
-            if post_effect != ChildModeEffect::None {
-                apply_child_mode_effect(addr, post_effect)?;
-            }
-            let now = Instant::now();
-            state.write(|s| {
-                s.apply_tune_mode(agent, human, now);
-                s.begin_free_play_segment(*channel_index, title, addr, now);
-            });
-            if let Some(reg) = session {
-                if let Err(e) = reg.update_title(&title.key) {
+            TuneTarget::FreePlay {
+                title,
+                channel_index,
+            } => {
+                // Stop previous child before spawning the new one.
+                self.state.write(TvState::clear_active_child);
+                if let Some(mut prev) = self.active.take() {
+                    prev.child.stop();
+                }
+
+                let mut child = self.backend.spawn_child(&title.key, None, &self.stop)?;
+                let addr = child.control_addr();
+                if post_effect != ChildModeEffect::None {
+                    if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, post_effect) {
+                        child.stop();
+                        return Err(e);
+                    }
+                }
+                self.state.write(|s| {
+                    s.apply_tune_mode(agent, human, now_ms);
+                    s.begin_free_play_segment(*channel_index, title, addr, now_ms);
+                });
+                if let Err(e) = self.backend.update_session_title(&title.key) {
                     eprintln!("lego-tv: warning: failed to update session registry: {e}");
                 }
+                self.active = Some(ActiveSegment {
+                    child,
+                    started_at_ms: now_ms,
+                    max_flip: 0,
+                    events: 0,
+                    saw_route_active: false,
+                    route_done_at_ms: None,
+                });
+                Ok(())
             }
-            *active = Some(ActiveSegment {
-                child,
-                started_at: now,
-                max_flip: 0,
-                events: 0,
-                saw_route_active: false,
-                route_done_at: None,
-            });
-            Ok(())
         }
     }
-}
 
-fn do_refresh_playlist(config: &RunnerConfig, state: &SharedState) -> Result<(), String> {
-    let built = build_playlist(&config.playlist_config)?;
-    state.write(|s| s.apply_refreshed_playlist(built.entries, built.runnable_titles));
-    Ok(())
+    fn do_refresh_playlist(&mut self) -> Result<(), String> {
+        let built = self.backend.refresh_playlist()?;
+        self.state
+            .write(|s| s.apply_refreshed_playlist(built.entries, built.runnable_titles));
+        Ok(())
+    }
+
+    /// Launch the initial playlist segment if non-empty.
+    pub fn start_initial(&mut self, now_ms: u64) {
+        if !self.state.read(|s| s.playlist.is_empty()) && !self.stop.load(Ordering::Relaxed) {
+            self.initial_attempted = true;
+            let initial_idx = self.state.read(|s| s.channel_index);
+            if let Err(e) = self.switch_to_index(initial_idx, ChildModeEffect::None, now_ms) {
+                eprintln!("lego-tv: initial segment failed: {e}");
+                self.consecutive_failures = 1;
+            }
+        }
+    }
+
+    /// Process one [`SupervisorCmd`]. Returns `false` when [`SupervisorCmd::Shutdown`]
+    /// requests termination of the supervisor loop.
+    pub fn handle_cmd(&mut self, cmd: SupervisorCmd, now_ms: u64) -> bool {
+        match cmd {
+            SupervisorCmd::Shutdown => false,
+            SupervisorCmd::Next { reply } => {
+                self.initial_attempted = true;
+                let res = match self.state.read(|s| s.next_index()) {
+                    Some((next_idx, wrapped)) => {
+                        if wrapped {
+                            let _ = self.do_refresh_playlist();
+                        }
+                        let len = self.state.read(|s| s.playlist.len());
+                        let target = if len == 0 { 0 } else { next_idx % len };
+                        let effect = self.state.read(|s| s.mode.child_switch_effect());
+                        self.switch_to_index(target, effect, now_ms)
+                    }
+                    None => Err("playlist is empty".to_owned()),
+                };
+                if res.is_ok() {
+                    self.consecutive_failures = 0;
+                    self.backoff_until_ms = None;
+                }
+                let _ = reply.send(res);
+                true
+            }
+            SupervisorCmd::Prev { reply } => {
+                self.initial_attempted = true;
+                let res = match self.state.read(|s| s.prev_index()) {
+                    Some(prev_idx) => {
+                        let effect = self.state.read(|s| s.mode.child_switch_effect());
+                        self.switch_to_index(prev_idx, effect, now_ms)
+                    }
+                    None => Err("playlist is empty".to_owned()),
+                };
+                if res.is_ok() {
+                    self.consecutive_failures = 0;
+                    self.backoff_until_ms = None;
+                }
+                let _ = reply.send(res);
+                true
+            }
+            SupervisorCmd::Tune {
+                target,
+                agent,
+                human,
+                reply,
+            } => {
+                self.initial_attempted = true;
+                let res = self.switch_to_tune_target(&target, agent, human, now_ms);
+                if res.is_ok() {
+                    self.consecutive_failures = 0;
+                    self.backoff_until_ms = None;
+                }
+                let _ = reply.send(res);
+                true
+            }
+            SupervisorCmd::RefreshPlaylist { reply } => {
+                let res = self.do_refresh_playlist();
+                let _ = reply.send(res);
+                true
+            }
+        }
+    }
+
+    /// Run one periodic supervisor tick at `now_ms`: enforce agent idle timeout,
+    /// monitor/poll the active child, and advance or recover via virtual-time backoff.
+    pub fn tick(&mut self, now_ms: u64) {
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // Enforce `--agent-idle-secs`.
+        let _ = self.state.write(|s| s.check_agent_idle(now_ms));
+
+        // Monitor active child or launch next segment.
+        let mut should_advance = false;
+        if let Some(seg) = self.active.as_mut() {
+            if seg.child.try_exited() {
+                if let Some(mut dead) = self.active.take() {
+                    dead.child.stop();
+                }
+                self.state.write(TvState::on_child_exit);
+                should_advance = true;
+            } else if let Some(sample) =
+                poll_child_status_via(&self.backend, seg.child.control_addr())
+            {
+                self.state.write(|s| {
+                    s.update_telemetry(sample.route_active, sample.flips, sample.declared_ms);
+                });
+                update_route_done_at(
+                    &mut seg.saw_route_active,
+                    &mut seg.route_done_at_ms,
+                    seg.events,
+                    seg.max_flip,
+                    sample.route_active,
+                    sample.flips,
+                    now_ms,
+                );
+
+                let (mode, cycle_paused) = self.state.read(|s| (s.mode, s.cycle_paused));
+                if mode == TvMode::Script && !cycle_paused {
+                    if sample.finished || sample.walled {
+                        if sample.walled {
+                            eprintln!("lego-tv: child hit wall; advancing to next segment");
+                        }
+                        should_advance = true;
+                    } else if seg
+                        .route_done_at_ms
+                        .is_some_and(|done| now_ms.saturating_sub(done) >= self.linger_ms)
+                        || self
+                            .max_duration_ms
+                            .is_some_and(|cap| now_ms.saturating_sub(seg.started_at_ms) >= cap)
+                    {
+                        should_advance = true;
+                    }
+                }
+            }
+        } else {
+            let (playlist_len, mode, cycle_paused) = self
+                .state
+                .read(|s| (s.playlist.len(), s.mode, s.cycle_paused));
+            if playlist_len > 0 && mode == TvMode::Script && !cycle_paused {
+                should_advance = true;
+            }
+        }
+
+        if should_advance && !self.stop.load(Ordering::Relaxed) {
+            let playlist_len = self.state.read(|s| s.playlist.len());
+            if playlist_len == 0 {
+                return;
+            }
+            if let Some(until_ms) = self.backoff_until_ms {
+                if now_ms < until_ms {
+                    return;
+                }
+                self.backoff_until_ms = None;
+            }
+            if self.consecutive_failures >= playlist_len {
+                self.backoff_until_ms = Some(now_ms.saturating_add(SPAWN_FAILURE_BACKOFF_MS));
+                self.consecutive_failures = 0;
+                return;
+            }
+            let next_target = self.state.read(|s| {
+                select_next_retry_index(s, self.active.is_some(), self.initial_attempted)
+            });
+            self.initial_attempted = true;
+            if let Some((next_idx, wrapped)) = next_target {
+                if wrapped {
+                    let _ = self.do_refresh_playlist();
+                }
+                let len = self.state.read(|s| s.playlist.len());
+                if len > 0 {
+                    let target = next_idx % len;
+                    match self.switch_to_index(target, ChildModeEffect::None, now_ms) {
+                        Ok(()) => {
+                            self.consecutive_failures = 0;
+                            self.backoff_until_ms = None;
+                        }
+                        Err(e) => {
+                            eprintln!("lego-tv: skipping segment {target}: {e}");
+                            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                            self.state.write(|s| {
+                                s.set_channel_index_clamped(target);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop any active child and clear the active child address from shared state.
+    pub fn shutdown(&mut self) {
+        self.state.write(TvState::clear_active_child);
+        if let Some(mut seg) = self.active.take() {
+            seg.child.stop();
+        }
+    }
 }
 
 fn run_supervisor_loop(
@@ -925,108 +1292,24 @@ fn run_supervisor_loop(
     stop: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<SupervisorCmd>,
 ) {
-    let mut active: Option<ActiveSegment> = None;
-    let mut consecutive_failures: usize = 0;
-    let mut initial_attempted = false;
-
-    // Start initial segment immediately if playlist is non-empty.
-    if !state.read(|s| s.playlist.is_empty()) && !stop.load(Ordering::Relaxed) {
-        initial_attempted = true;
-        let initial_idx = state.read(|s| s.channel_index);
-        if let Err(e) = switch_to_index(
-            initial_idx,
-            &mut active,
-            &config,
-            &state,
-            session.as_ref(),
-            &stop,
-            ChildModeEffect::None,
-        ) {
-            eprintln!("lego-tv: initial segment failed: {e}");
-            consecutive_failures = 1;
-        }
-    }
+    let linger = config.linger;
+    let max_duration = config.max_duration;
+    let backend = RealSupervisorBackend::new(config, session);
+    let mut engine = SupervisorEngine::new(
+        backend,
+        state.clone(),
+        Arc::clone(&stop),
+        linger,
+        max_duration,
+    );
+    engine.start_initial(state.now_ms());
 
     while !stop.load(Ordering::Relaxed) {
         match cmd_rx.recv_timeout(SUPERVISOR_TICK) {
-            Ok(SupervisorCmd::Shutdown) => break,
-            Ok(SupervisorCmd::Next { reply }) => {
-                initial_attempted = true;
-                let res = match state.read(|s| s.next_index()) {
-                    Some((next_idx, wrapped)) => {
-                        if wrapped {
-                            let _ = do_refresh_playlist(&config, &state);
-                        }
-                        let len = state.read(|s| s.playlist.len());
-                        let target = if len == 0 { 0 } else { next_idx % len };
-                        let effect = state.read(|s| s.mode.child_switch_effect());
-                        switch_to_index(
-                            target,
-                            &mut active,
-                            &config,
-                            &state,
-                            session.as_ref(),
-                            &stop,
-                            effect,
-                        )
-                    }
-                    None => Err("playlist is empty".to_owned()),
-                };
-                if res.is_ok() {
-                    consecutive_failures = 0;
+            Ok(cmd) => {
+                if !engine.handle_cmd(cmd, state.now_ms()) {
+                    break;
                 }
-                let _ = reply.send(res);
-                continue;
-            }
-            Ok(SupervisorCmd::Prev { reply }) => {
-                initial_attempted = true;
-                let res = match state.read(|s| s.prev_index()) {
-                    Some(prev_idx) => {
-                        let effect = state.read(|s| s.mode.child_switch_effect());
-                        switch_to_index(
-                            prev_idx,
-                            &mut active,
-                            &config,
-                            &state,
-                            session.as_ref(),
-                            &stop,
-                            effect,
-                        )
-                    }
-                    None => Err("playlist is empty".to_owned()),
-                };
-                if res.is_ok() {
-                    consecutive_failures = 0;
-                }
-                let _ = reply.send(res);
-                continue;
-            }
-            Ok(SupervisorCmd::Tune {
-                target,
-                agent,
-                human,
-                reply,
-            }) => {
-                initial_attempted = true;
-                let res = switch_to_tune_target(
-                    &target,
-                    agent,
-                    human,
-                    &mut active,
-                    &config,
-                    &state,
-                    session.as_ref(),
-                    &stop,
-                );
-                if res.is_ok() {
-                    consecutive_failures = 0;
-                }
-                let _ = reply.send(res);
-                continue;
-            }
-            Ok(SupervisorCmd::RefreshPlaylist { reply }) => {
-                let res = do_refresh_playlist(&config, &state);
-                let _ = reply.send(res);
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1036,107 +1319,10 @@ fn run_supervisor_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-
-        // Enforce `--agent-idle-secs`.
-        let now = Instant::now();
-        let _ = state.write(|s| s.check_agent_idle(now));
-
-        // Monitor active child or launch next segment.
-        let mut should_advance = false;
-        if let Some(seg) = active.as_mut() {
-            if seg.child.try_exited() {
-                if let Some(mut dead) = active.take() {
-                    dead.child.stop();
-                }
-                state.write(TvState::on_child_exit);
-                should_advance = true;
-            } else if let Some(sample) = poll_child_status(seg.child.control_addr()) {
-                state.write(|s| {
-                    s.update_telemetry(sample.route_active, sample.flips, sample.declared_ms);
-                });
-                update_route_done_at(
-                    &mut seg.saw_route_active,
-                    &mut seg.route_done_at,
-                    seg.events,
-                    seg.max_flip,
-                    sample.route_active,
-                    sample.flips,
-                    now,
-                );
-
-                let (mode, cycle_paused) = state.read(|s| (s.mode, s.cycle_paused));
-                if mode == TvMode::Script && !cycle_paused {
-                    if sample.finished || sample.walled {
-                        if sample.walled {
-                            eprintln!("lego-tv: child hit wall; advancing to next segment");
-                        }
-                        should_advance = true;
-                    } else if seg
-                        .route_done_at
-                        .is_some_and(|done| now.saturating_duration_since(done) >= config.linger)
-                        || config
-                            .max_duration
-                            .is_some_and(|cap| now.saturating_duration_since(seg.started_at) >= cap)
-                    {
-                        should_advance = true;
-                    }
-                }
-            }
-        } else {
-            let (playlist_len, mode, cycle_paused) =
-                state.read(|s| (s.playlist.len(), s.mode, s.cycle_paused));
-            if playlist_len > 0 && mode == TvMode::Script && !cycle_paused {
-                should_advance = true;
-            }
-        }
-
-        if should_advance && !stop.load(Ordering::Relaxed) {
-            let playlist_len = state.read(|s| s.playlist.len());
-            if playlist_len == 0 {
-                continue;
-            }
-            if consecutive_failures >= playlist_len {
-                thread::sleep(Duration::from_millis(500));
-                consecutive_failures = 0;
-            }
-            let next_target =
-                state.read(|s| select_next_retry_index(s, active.is_some(), initial_attempted));
-            initial_attempted = true;
-            if let Some((next_idx, wrapped)) = next_target {
-                if wrapped {
-                    let _ = do_refresh_playlist(&config, &state);
-                }
-                let len = state.read(|s| s.playlist.len());
-                if len > 0 {
-                    let target = next_idx % len;
-                    match switch_to_index(
-                        target,
-                        &mut active,
-                        &config,
-                        &state,
-                        session.as_ref(),
-                        &stop,
-                        ChildModeEffect::None,
-                    ) {
-                        Ok(()) => consecutive_failures = 0,
-                        Err(e) => {
-                            eprintln!("lego-tv: skipping segment {target}: {e}");
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                            state.write(|s| {
-                                s.channel_index = target;
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        engine.tick(state.now_ms());
     }
 
-    // Final cleanup on shutdown: always stop child and remove ephemeral dir.
-    state.write(TvState::clear_active_child);
-    if let Some(mut seg) = active.take() {
-        seg.child.stop();
-    }
+    engine.shutdown();
 }
 
 #[cfg(test)]
@@ -1218,14 +1404,14 @@ mod tests {
 
     #[test]
     fn setup_with_null_flip_and_route_active_false_does_not_arm_route_done_at() {
-        let t0 = Instant::now();
+        let t0 = 1_000u64;
         let mut saw_active = false;
-        let mut route_done_at = None;
+        let mut route_done_at_ms = None;
 
         // During ISO/CAB setup(), child reports `flip: null, route_active: false`.
         update_route_done_at(
             &mut saw_active,
-            &mut route_done_at,
+            &mut route_done_at_ms,
             20,
             500,
             false,
@@ -1233,32 +1419,40 @@ mod tests {
             t0,
         );
         assert!(!saw_active);
-        assert!(route_done_at.is_none());
+        assert!(route_done_at_ms.is_none());
 
-        // Even for a 0-event route, `flip: null` during setup() must NOT arm `route_done_at`.
-        update_route_done_at(&mut saw_active, &mut route_done_at, 0, 0, false, None, t0);
-        assert!(route_done_at.is_none());
-
-        // Once flip 0 arrives on a 0-event route, `route_done_at` arms cleanly.
-        let t1 = t0 + Duration::from_secs(3);
+        // Even for a 0-event route, `flip: null` during setup() must NOT arm `route_done_at_ms`.
         update_route_done_at(
             &mut saw_active,
-            &mut route_done_at,
+            &mut route_done_at_ms,
+            0,
+            0,
+            false,
+            None,
+            t0,
+        );
+        assert!(route_done_at_ms.is_none());
+
+        // Once flip 0 arrives on a 0-event route, `route_done_at_ms` arms cleanly.
+        let t1 = t0 + 3_000;
+        update_route_done_at(
+            &mut saw_active,
+            &mut route_done_at_ms,
             0,
             0,
             false,
             Some(0),
             t1,
         );
-        assert_eq!(route_done_at, Some(t1));
+        assert_eq!(route_done_at_ms, Some(t1));
 
-        // On a normal route: active -> inactive transition arms `route_done_at`.
+        // On a normal route: active -> inactive transition arms `route_done_at_ms`.
         let mut saw2 = false;
         let mut done2 = None;
         update_route_done_at(&mut saw2, &mut done2, 10, 500, true, Some(1), t0);
         assert!(saw2);
         assert!(done2.is_none());
-        let t2 = t0 + Duration::from_secs(5);
+        let t2 = t0 + 5_000;
         update_route_done_at(&mut saw2, &mut done2, 10, 500, false, Some(501), t2);
         assert_eq!(done2, Some(t2));
     }

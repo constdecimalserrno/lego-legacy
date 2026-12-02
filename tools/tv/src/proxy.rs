@@ -155,6 +155,99 @@ fn body_is_human_mode_request(body: &[u8]) -> bool {
         .is_some_and(|o| o.eq_ignore_ascii_case("human") || o.eq_ignore_ascii_case("shared"))
 }
 
+/// Transport seam for exchanging raw HTTP/1.1 bytes with a child control server (`PROG-043`).
+pub trait ChildHttpTransport {
+    type Stream: io::Read;
+
+    /// Send `request_wire` to `addr` within `timeout` and return the raw response stream.
+    ///
+    /// # Errors
+    /// Returns a descriptive transport error if connecting, writing, or timing out fails.
+    fn exchange(
+        &self,
+        addr: SocketAddr,
+        request_wire: &[u8],
+        timeout: Duration,
+    ) -> Result<Self::Stream, String>;
+}
+
+/// Production TCP transport for child HTTP/1.1 control traffic.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealHttpTransport;
+
+impl ChildHttpTransport for RealHttpTransport {
+    type Stream = TcpStream;
+
+    fn exchange(
+        &self,
+        addr: SocketAddr,
+        request_wire: &[u8],
+        timeout: Duration,
+    ) -> Result<Self::Stream, String> {
+        let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(3)))
+            .map_err(|e| format!("connect child {addr}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        stream
+            .write_all(request_wire)
+            .map_err(|e| format!("write request to child: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("flush request to child: {e}"))?;
+        Ok(stream)
+    }
+}
+
+/// Format an HTTP/1.1 request wire buffer for forwarding to `child_addr`.
+#[must_use]
+pub fn format_http_request(
+    child_addr: SocketAddr,
+    method: &str,
+    raw_target: &str,
+    req_headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + body.len());
+    let _ = write!(
+        out,
+        "{method} {raw_target} HTTP/1.1\r\nHost: {child_addr}\r\nConnection: close\r\n"
+    );
+    if let Some(ct) = req_headers.get("content-type") {
+        let _ = write!(out, "Content-Type: {ct}\r\n");
+    } else if !body.is_empty() {
+        out.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    if let Some(auth) = req_headers.get("authorization") {
+        let _ = write!(out, "Authorization: {auth}\r\n");
+    }
+    if !body.is_empty() || method.eq_ignore_ascii_case("POST") {
+        let _ = write!(out, "Content-Length: {}\r\n", body.len());
+    }
+    out.extend_from_slice(b"\r\n");
+    if !body.is_empty() {
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// Forward an HTTP/1.1 request to `child_addr` via `transport` and return the parsed response.
+///
+/// # Errors
+/// Returns an error if the transport exchange or reading/parsing the upstream response fails.
+pub fn forward_http_via<T: ChildHttpTransport + ?Sized>(
+    transport: &T,
+    child_addr: SocketAddr,
+    method: &str,
+    raw_target: &str,
+    req_headers: &BTreeMap<String, String>,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<RawHttpResponse, String> {
+    let wire = format_http_request(child_addr, method, raw_target, req_headers, body);
+    let stream = transport.exchange(child_addr, &wire, timeout)?;
+    read_raw_http_response(stream, method.eq_ignore_ascii_case("HEAD"))
+}
+
 /// Forward an HTTP/1.1 request to `child_addr` and return the parsed upstream response.
 ///
 /// # Errors
@@ -167,46 +260,15 @@ pub fn forward_http_to_child(
     body: &[u8],
     timeout: Duration,
 ) -> Result<RawHttpResponse, String> {
-    let mut stream = TcpStream::connect_timeout(&child_addr, timeout.min(Duration::from_secs(3)))
-        .map_err(|e| format!("connect child {child_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    write!(
-        stream,
-        "{method} {raw_target} HTTP/1.1\r\nHost: {child_addr}\r\nConnection: close\r\n"
+    forward_http_via(
+        &RealHttpTransport,
+        child_addr,
+        method,
+        raw_target,
+        req_headers,
+        body,
+        timeout,
     )
-    .map_err(|e| format!("write request line to child: {e}"))?;
-
-    if let Some(ct) = req_headers.get("content-type") {
-        write!(stream, "Content-Type: {ct}\r\n")
-            .map_err(|e| format!("write Content-Type to child: {e}"))?;
-    } else if !body.is_empty() {
-        stream
-            .write_all(b"Content-Type: application/json\r\n")
-            .map_err(|e| format!("write default Content-Type to child: {e}"))?;
-    }
-    if let Some(auth) = req_headers.get("authorization") {
-        write!(stream, "Authorization: {auth}\r\n")
-            .map_err(|e| format!("write Authorization to child: {e}"))?;
-    }
-    if !body.is_empty() || method.eq_ignore_ascii_case("POST") {
-        write!(stream, "Content-Length: {}\r\n", body.len())
-            .map_err(|e| format!("write Content-Length to child: {e}"))?;
-    }
-    stream
-        .write_all(b"\r\n")
-        .map_err(|e| format!("write header end to child: {e}"))?;
-    if !body.is_empty() {
-        stream
-            .write_all(body)
-            .map_err(|e| format!("write body to child: {e}"))?;
-    }
-    stream
-        .flush()
-        .map_err(|e| format!("flush request to child: {e}"))?;
-
-    read_raw_http_response(stream, method.eq_ignore_ascii_case("HEAD"))
 }
 
 fn read_raw_http_response<R: Read>(stream: R, head_only: bool) -> Result<RawHttpResponse, String> {
@@ -362,6 +424,33 @@ fn read_raw_http_response_with_limit<R: Read>(
     })
 }
 
+/// Issue a short-timeout `GET <path>` to `child_addr` via `transport` and parse the JSON body.
+///
+/// # Errors
+/// Returns an error if the request fails, returns non-200, or returns invalid JSON.
+pub fn child_get_json_via<T: ChildHttpTransport + ?Sized>(
+    transport: &T,
+    child_addr: SocketAddr,
+    path: &str,
+    timeout: Duration,
+) -> Result<JsonValue, String> {
+    let resp = forward_http_via(
+        transport,
+        child_addr,
+        "GET",
+        path,
+        &BTreeMap::new(),
+        &[],
+        timeout,
+    )?;
+    let text =
+        String::from_utf8(resp.body).map_err(|e| format!("child GET {path} invalid UTF-8: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("child GET {path} returned {}: {text}", resp.status));
+    }
+    parse_json(&text).map_err(|e| format!("child GET {path} invalid JSON: {e}"))
+}
+
 /// Issue a short-timeout `GET <path>` to `child_addr` and parse the JSON body.
 ///
 /// # Errors
@@ -371,13 +460,40 @@ pub fn child_get_json(
     path: &str,
     timeout: Duration,
 ) -> Result<JsonValue, String> {
-    let resp = forward_http_to_child(child_addr, "GET", path, &BTreeMap::new(), &[], timeout)?;
-    let text =
-        String::from_utf8(resp.body).map_err(|e| format!("child GET {path} invalid UTF-8: {e}"))?;
+    child_get_json_via(&RealHttpTransport, child_addr, path, timeout)
+}
+
+/// Issue a short-timeout `POST <path>` with a JSON body to `child_addr` via `transport`.
+///
+/// # Errors
+/// Returns an error if the request fails or returns non-200.
+pub fn child_post_json_via<T: ChildHttpTransport + ?Sized>(
+    transport: &T,
+    child_addr: SocketAddr,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<JsonValue, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let resp = forward_http_via(
+        transport,
+        child_addr,
+        "POST",
+        path,
+        &headers,
+        body.as_bytes(),
+        timeout,
+    )?;
+    let text = String::from_utf8(resp.body)
+        .map_err(|e| format!("child POST {path} invalid UTF-8: {e}"))?;
     if resp.status != 200 {
-        return Err(format!("child GET {path} returned {}: {text}", resp.status));
+        return Err(format!(
+            "child POST {path} returned {}: {text}",
+            resp.status
+        ));
     }
-    parse_json(&text).map_err(|e| format!("child GET {path} invalid JSON: {e}"))
+    parse_json(&text).map_err(|e| format!("child POST {path} invalid JSON: {e}"))
 }
 
 /// Issue a short-timeout `POST <path>` with a JSON body to `child_addr`.
@@ -390,25 +506,15 @@ pub fn child_post_json(
     body: &str,
     timeout: Duration,
 ) -> Result<JsonValue, String> {
-    let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_owned(), "application/json".to_owned());
-    let resp = forward_http_to_child(child_addr, "POST", path, &headers, body.as_bytes(), timeout)?;
-    let text = String::from_utf8(resp.body)
-        .map_err(|e| format!("child POST {path} invalid UTF-8: {e}"))?;
-    if resp.status != 200 {
-        return Err(format!(
-            "child POST {path} returned {}: {text}",
-            resp.status
-        ));
-    }
-    parse_json(&text).map_err(|e| format!("child POST {path} invalid JSON: {e}"))
+    child_post_json_via(&RealHttpTransport, child_addr, path, body, timeout)
 }
 
-/// Apply a [`ChildModeEffect`] to the active child control endpoint.
+/// Apply a [`ChildModeEffect`] to the active child control endpoint via `transport`.
 ///
 /// # Errors
 /// Returns any transport or child error from `POST /api/mode`.
-pub fn apply_child_mode_effect(
+pub fn apply_child_mode_effect_via<T: ChildHttpTransport + ?Sized>(
+    transport: &T,
     child_addr: SocketAddr,
     effect: ChildModeEffect,
 ) -> Result<(), String> {
@@ -419,8 +525,25 @@ pub fn apply_child_mode_effect(
             "{\"abort_route\":true,\"clear_queue\":true,\"owner\":\"shared\",\"mode\":\"live\",\"pace\":1.0,\"resume\":true}"
         }
     };
-    let _ = child_post_json(child_addr, "/api/mode", body, Duration::from_secs(3))?;
+    let _ = child_post_json_via(
+        transport,
+        child_addr,
+        "/api/mode",
+        body,
+        Duration::from_secs(3),
+    )?;
     Ok(())
+}
+
+/// Apply a [`ChildModeEffect`] to the active child control endpoint.
+///
+/// # Errors
+/// Returns any transport or child error from `POST /api/mode`.
+pub fn apply_child_mode_effect(
+    child_addr: SocketAddr,
+    effect: ChildModeEffect,
+) -> Result<(), String> {
+    apply_child_mode_effect_via(&RealHttpTransport, child_addr, effect)
 }
 
 /// Write a masked client-to-server RFC 6455 control frame to an upstream child WS.

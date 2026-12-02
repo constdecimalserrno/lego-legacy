@@ -7,6 +7,7 @@ use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::route::Route;
 use lego_legacy_core::Title;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -278,18 +279,22 @@ fn user_routes_dir() -> Option<PathBuf> {
     )
 }
 
-fn scan_route_dir_for_title(
+fn scan_route_dir_for_title_with<FList, FRead>(
     dir: &Path,
     title: &RunnableTitle,
     merged: &mut BTreeMap<(String, String), PlaylistEntry>,
-) {
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
+    list_dir: &mut FList,
+    read_file: &mut FRead,
+) where
+    FList: FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+    FRead: FnMut(&Path) -> io::Result<String>,
+{
+    let Ok(raw_paths) = list_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = read_dir
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("route"))
+    let mut paths: Vec<PathBuf> = raw_paths
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("route"))
         .collect();
     paths.sort();
 
@@ -301,7 +306,7 @@ fn scan_route_dir_for_title(
         if merged.contains_key(&key) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_file(&path) else {
             eprintln!("lego-tv: warning: failed to read route {}", path.display());
             continue;
         };
@@ -327,6 +332,15 @@ fn scan_route_dir_for_title(
             }
         }
     }
+}
+
+fn real_list_dir(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let read_dir = std::fs::read_dir(dir)?;
+    Ok(read_dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect())
 }
 
 fn infer_title_from_route_path(path: &Path, titles: &[RunnableTitle]) -> Option<RunnableTitle> {
@@ -373,17 +387,28 @@ fn default_shuffle_seed() -> u64 {
     nanos ^ u64::from(std::process::id()).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
-/// Scan disk route roots + bundled routes and build the ranked playlist.
+/// Scan route roots + bundled routes using injected directory/file readers and
+/// fallback shuffle entropy (`PROG-039`), returning the ranked playlist.
 ///
 /// # Errors
 /// Returns an error if `--title` does not match any runnable title or if an
 /// explicit `--route` file cannot be read, parsed, or associated with a title.
-pub fn build_playlist(config: &PlaylistConfig) -> Result<BuiltPlaylist, String> {
+pub fn build_playlist_with<FList, FRead, FSeed>(
+    config: &PlaylistConfig,
+    mut list_dir: FList,
+    mut read_file: FRead,
+    fallback_seed: FSeed,
+) -> Result<BuiltPlaylist, String>
+where
+    FList: FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+    FRead: FnMut(&Path) -> io::Result<String>,
+    FSeed: FnOnce() -> u64,
+{
     let all_runnable = discover_runnable_titles(config);
 
     // Handle explicit single-route override (`--route <path>`).
     if let Some(route_path) = &config.explicit_route {
-        let text = std::fs::read_to_string(route_path)
+        let text = read_file(route_path)
             .map_err(|e| format!("failed to read --route {}: {e}", route_path.display()))?;
         let stats = parse_route_stats(&text)
             .map_err(|e| format!("invalid --route {}: {e}", route_path.display()))?;
@@ -432,12 +457,26 @@ pub fn build_playlist(config: &PlaylistConfig) -> Result<BuiltPlaylist, String> 
     // 1. Explicit `--routes-dir` directories in CLI order (highest priority).
     for root in &config.routes_dirs {
         for title in &selected_titles {
-            scan_route_dir_for_title(&root.join(&title.key), title, &mut merged);
-            scan_route_dir_for_title(&root.join(&title.key).join("routes"), title, &mut merged);
-            scan_route_dir_for_title(
+            scan_route_dir_for_title_with(
+                &root.join(&title.key),
+                title,
+                &mut merged,
+                &mut list_dir,
+                &mut read_file,
+            );
+            scan_route_dir_for_title_with(
+                &root.join(&title.key).join("routes"),
+                title,
+                &mut merged,
+                &mut list_dir,
+                &mut read_file,
+            );
+            scan_route_dir_for_title_with(
                 &root.join("titles").join(&title.key).join("routes"),
                 title,
                 &mut merged,
+                &mut list_dir,
+                &mut read_file,
             );
         }
     }
@@ -445,15 +484,23 @@ pub fn build_playlist(config: &PlaylistConfig) -> Result<BuiltPlaylist, String> 
     // 2. `./titles/<key>/routes/` and `~/.local/share/lego-legacy/routes/<key>/`.
     if config.include_default_disk_roots {
         for title in &selected_titles {
-            scan_route_dir_for_title(
+            scan_route_dir_for_title_with(
                 &Path::new("titles").join(&title.key).join("routes"),
                 title,
                 &mut merged,
+                &mut list_dir,
+                &mut read_file,
             );
         }
         if let Some(user_root) = user_routes_dir() {
             for title in &selected_titles {
-                scan_route_dir_for_title(&user_root.join(&title.key), title, &mut merged);
+                scan_route_dir_for_title_with(
+                    &user_root.join(&title.key),
+                    title,
+                    &mut merged,
+                    &mut list_dir,
+                    &mut read_file,
+                );
             }
         }
     }
@@ -508,7 +555,7 @@ pub fn build_playlist(config: &PlaylistConfig) -> Result<BuiltPlaylist, String> 
             entries.retain(|e| seen_titles.insert(e.title_key.clone()));
         }
         ChannelMode::Shuffle => {
-            let seed = config.shuffle_seed.unwrap_or_else(default_shuffle_seed);
+            let seed = config.shuffle_seed.unwrap_or_else(fallback_seed);
             shuffle_entries(&mut entries, seed);
         }
     }
@@ -517,6 +564,20 @@ pub fn build_playlist(config: &PlaylistConfig) -> Result<BuiltPlaylist, String> 
         runnable_titles: selected_titles,
         entries,
     })
+}
+
+/// Scan disk route roots + bundled routes and build the ranked playlist.
+///
+/// # Errors
+/// Returns an error if `--title` does not match any runnable title or if an
+/// explicit `--route` file cannot be read, parsed, or associated with a title.
+pub fn build_playlist(config: &PlaylistConfig) -> Result<BuiltPlaylist, String> {
+    build_playlist_with(
+        config,
+        real_list_dir,
+        |path| std::fs::read_to_string(path),
+        default_shuffle_seed,
+    )
 }
 
 #[cfg(test)]
