@@ -94,13 +94,24 @@ pub const LEGO_STUNT_RALLY: Title = Title {
     // `_msr.exe` handles left-click and `Space`/`Escape`/`Return` natively on
     // skippable FMVs (`intro.avi`), while `legospin.avi` is unskippable (#449).
     click_in_a_movie: None,
+    // One for one: `_msr.exe` reads absolute `WM_MOUSEMOVE` `(x, y)` directly
+    // (`0x4bec0f..0x4bec7a`, clamped to `[0..620, 0..460]` in 640x480 mode) and
+    // draws its own white LEGO hand cursor at those coordinates (#451).
     pointer_speed: (1.0, 1.0),
     guide: TitleGuide {
         summary: "Arcade-style 3D stunt racing and track-builder game across City, Desert, Jungle, Ice, and X Stadium on Stunt Island.",
         resolution: (640, 480),
         bpp: 16,
         refresh_hz: 60,
-        mouse_mode: MouseMode::AbsoluteKept,
+        // `_msr.exe` never imports `ShowCursor`/`SetCursorPos`/`ClipCursor`,
+        // acquires DirectInput mouse with `DISCL_NONEXCLUSIVE | DISCL_FOREGROUND`
+        // (`0x6`, `0x464b99`/`0x4661e9`), hides the OS cursor via `SetCursor(NULL)`
+        // on every `WM_MOUSEMOVE` (`0x4bec09`), and renders its own 44x60 white
+        // LEGO hand sprite (`0x4c1e41..0x4c1f5c`) at clamped absolute coordinates
+        // `[0..620, 0..460]`; standard clicks work without poll-release (#451).
+        mouse_mode: MouseMode::SoftwareAbsolute {
+            requires_poll_release: false,
+        },
         escape_quits: false,
         skip_keys: &["Space", "Escape", "Return"],
         cadence: AgentCadence::PauseToThink {
@@ -115,23 +126,63 @@ pub const LEGO_STUNT_RALLY: Title = Title {
             },
             ControlHint {
                 input: "Return",
-                action: "Car Horn / Activate Power-Up Pickup",
-                notes: "Triggers held pickups (Turbo Rocket Boost, Mega Handling, Bumper Car, Freeze Ray) and confirms dialogs.",
+                action: "Car Horn / Activate Power-Up Pickup / Confirm",
+                notes: "Triggers held pickups (Turbo Rocket Boost, Mega Handling, Bumper Car, Freeze Ray), dismisses Victory Parade, and confirms prompts.",
             },
             ControlHint {
-                input: "Mouse Left / Right Click",
-                action: "Menu Navigation & Construction Mode Placement / Rotation",
-                notes: "Left click selects UI buttons and places tiles in Construction Mode; right click rotates the selected track piece before placement.",
+                input: "Space",
+                action: "Skip Intro FMV / Dismiss Victory Parade",
+                notes: "Skips `intro.avi` natively (`legospin.avi` flips 20..299 is unskippable) and advances past `WINNER` Victory Parade screens.",
             },
             ControlHint {
                 input: "Escape",
-                action: "In-Game Pause Menu",
-                notes: "Opens Restart Race / Exit Race / Return to Race pause menu; does not hard-quit (`escape_quits: false`).",
+                action: "In-Race Pause Menu (`RACE OPTIONS`)",
+                notes: "Opens `RESTART RACE` `(182, 164)` / `QUIT RACE` `(182, 222)` / `RETURN TO RACE` `(182, 280)` and restores the menu cursor; does not hard-quit (`escape_quits: false`).",
+            },
+            ControlHint {
+                input: "Mouse Move & Left Click",
+                action: "Navigate Menus & Pick / Place Construction Tiles",
+                notes: "44x60 white LEGO hand sprite anchored at its index-finger tip `(x, y)` (`dx=-11..32, dy=0..59`), clamped to `[0..620, 0..460]` in 640x480 (`0x4bec5a..0x4bec7a`). Standard `click` (`hold_flips: 2`, `settle_flips: 1`) triggers every button on first click.",
+            },
+            ControlHint {
+                input: "Right Click",
+                action: "Rotate Track Piece (Construction Mode)",
+                notes: "Rotates the currently held track piece 90 degrees clockwise before left-clicking to place it on the grid.",
+            },
+            ControlHint {
+                input: "Mouse Wheel",
+                action: "Scroll Track & Menu Lists",
+                notes: "Handled via `WM_MOUSEWHEEL` (`0x4bee81`) to scroll track lists on Choose a Track and Load/Save screens.",
+            },
+            ControlHint {
+                input: "WM_CHAR Text Entry / Backspace",
+                action: "Name Custom Tracks (`SAVE TRACK`)",
+                notes: "Types custom track names in the top-right `SAVE TRACK` field `(566, 44)`; `Backspace` deletes characters.",
+            },
+            ControlHint {
+                input: "Alternate Player 2-4 Controls (`GAME OPTIONS`)",
+                action: "Keyboard 2 / Keypad 3 / Mouse Racing Schemes",
+                notes: "Keyboard 2: `Q`/`A`/`S`/`D`/`F` (accel/brake/left/right/pickup). Keypad 3: `Numpad8`/`2`/`4`/`6`/`+`. Mouse: LMB accel, MMB brake, RMB horn/pickup, horizontal motion lane change.",
+            },
+            ControlHint {
+                input: "Main Menu, Race & Dialog Hotspots (`640x480`)",
+                action: "Verified Menu & Championship Click Coordinates",
+                notes: "Main Menu: Exit `(36, 36)` -> Cancel `(280, 335)` / Confirm Yes `(360, 335)`, Options `(604, 36)`, Mr. X Help `(24, 452)`, `RACING` `(168, 412)`, `CONSTRUCTION` `(390, 412)`. Select Race: `QUICK RACE` `(82, 138)`, `CHAMPIONSHIP` `(112, 220)`, `SINGLE PLAYER` `(144, 295)`, `MULTI PLAYER` `(176, 375)`, Back `(36, 36)`. Championship Map: City Race 1 `(161, 404)`. Character Select Next `(566, 360)`; Workshop Next `(566, 336)`; Ready to Race Start `(566, 412)`. Choose a Track Next `(566, 336)`.",
+            },
+            ControlHint {
+                input: "Construction Mode & Save/Load Hotspots (`640x480`)",
+                action: "Palette, Tools, Test Drive & Hard-Drive Save",
+                notes: "Palette 3x5 grid: cols `x=534/568/602`, rows `y=92/128/164/200/236` (straight `(534, 92)`, Next Page arrow `(602, 236)`). Tabs: Track `(528, 282)`, Buildings `(568, 282)`, Scenery `(606, 282)`. Theme `(552, 38)`, Day/Night `(600, 38)`, Test Drive `(566, 336)`. Tools: Eraser `(528, 396)`, Map `(568, 396)`, Zoom `(606, 396)`, New Map `(528, 438)`, Save/Load `(566, 438)`. Save/Load dialog: `LOAD TRACK` `(202, 166)`, `SAVE TRACK` `(202, 224)`, `DELETE TRACK` `(202, 282)`, `CANCEL` `(202, 340)`. Save Track: Save button `(566, 336)`, Hard Drive `(600, 418)`.",
             },
         ],
         hazards: &[
-            "Avoid Print buttons in Construction Mode, Workshop, and Character screens (they invoke Windows printing and minimize fullscreen DirectDraw).",
-            "Avoid the Floppy Drive button on Load/Save Track screens (`floppy: false`); always use Hard Drive.",
+            "Cold boot plays unskippable `legospin.avi` (flips 20..299, 280 frames @ 15 fps) and the LEGO Media copyright splash (flips 300..507) before `intro.avi` (flips 508+, skippable via Space/Escape/Return/click) reaches the Main Menu around flip 575.",
+            "Windows Print (`LPT1`) traps: never click Print buttons in Construction Mode `(606, 438)`, Workshop `(604, 414)`, or Character Select `(566, 434)` (they invoke Windows default LPT1 printing and minimize fullscreen DirectDraw; truthfully show a red X when no printer exists).",
+            "Floppy Drive (`A:`) trap: never click the Floppy Drive button `(534, 418)` on Load/Save Track or Track Select screens (`floppy: false`); always leave Hard Drive `(600, 418)` selected.",
+            "640x480 cursor clamp & pre-move origin (`0x4bec5a..0x4bec7a`): `_msr.exe` initializes its software white LEGO hand at `(0, 0)` until the first `WM_MOUSEMOVE` and clamps coordinates to `[0..620, 0..460]` in 640x480 (`[0..770, 0..570]` in 800x600); issue a move first and keep targets inside `[0..620, 0..460]`.",
+            "`SetCursor(NULL)` without `ShowCursor(FALSE)` (`0x4bec09`): `_msr.exe` blanks the OS cursor on every `WM_MOUSEMOVE` while keeping `pointer_shown == true`, which sets `cursor_blank == true` and `cursor_visible == false` (suppressing `--cursor` crosshairs and `/watch` `#reticle` once moved while `_msr.exe`'s own 44x60 white LEGO hand is drawn).",
+            "Resolution toggle hazard: keep `640X480` selected in `GAME OPTIONS` `(360, 278)`; switching to `800X600` `(438, 278)` shifts all 640x480 hotspots and cursor clamp bounds.",
+            "Active 3D racing hides the white LEGO hand cursor; press `Escape` to open `RACE OPTIONS` and restore menu cursor interaction.",
         ],
         goals: &[
             Goal {
@@ -175,11 +226,21 @@ mod tests {
         format_controls_json, format_goals_json, format_meta_json, Action, Command, ControlBus,
         ControlConfig, ExecMode, InputOwner,
     };
+    use std::collections::BTreeSet;
 
     #[test]
-    fn title_guide_serializes_valid_json_and_declares_initial_metadata() {
+    fn title_guide_serializes_valid_json_and_declares_calibrated_metadata() {
         assert!(!LEGO_STUNT_RALLY.guide.is_empty());
         const { assert!(!LEGO_STUNT_RALLY.guide.escape_quits) };
+        assert_eq!(LEGO_STUNT_RALLY.guide.resolution, (640, 480));
+        assert_eq!(LEGO_STUNT_RALLY.guide.bpp, 16);
+        assert_eq!(LEGO_STUNT_RALLY.guide.refresh_hz, 60);
+        assert_eq!(
+            LEGO_STUNT_RALLY.guide.mouse_mode,
+            MouseMode::SoftwareAbsolute {
+                requires_poll_release: false,
+            }
+        );
 
         let meta = parse_json(&format_meta_json(&LEGO_STUNT_RALLY)).expect("valid meta JSON");
         let meta_obj = meta.as_object().expect("meta object");
@@ -188,33 +249,104 @@ mod tests {
         let declared = meta_obj["declared"].as_object().expect("declared object");
         assert_eq!(declared["megabytes"].as_u64(), Some(128));
         assert_eq!(declared["joliet"].as_bool(), Some(true));
+        assert_eq!(declared["floppy"].as_bool(), Some(false));
+        let speed = meta_obj["pointer_speed"]
+            .as_array()
+            .expect("pointer_speed array");
+        assert!((speed[0].as_f64().expect("speed x") - 1.0).abs() < 1e-9);
+        assert!((speed[1].as_f64().expect("speed y") - 1.0).abs() < 1e-9);
 
         let guide_json = meta_obj["guide"].as_object().expect("guide object");
         assert_eq!(
             guide_json["display_name"].as_str(),
             Some("LEGO Stunt Rally")
         );
+        let res = guide_json["resolution"]
+            .as_array()
+            .expect("resolution array");
+        assert_eq!(res[0].as_u64(), Some(640));
+        assert_eq!(res[1].as_u64(), Some(480));
         assert_eq!(guide_json["bpp"].as_u64(), Some(16));
         assert_eq!(guide_json["refresh_hz"].as_u64(), Some(60));
+        let mm = guide_json["mouse_mode"]
+            .as_object()
+            .expect("mouse_mode object");
+        assert_eq!(mm["kind"].as_str(), Some("software_absolute"));
+        assert_eq!(mm["requires_poll_release"].as_bool(), Some(false));
+        assert_eq!(mm["is_relative"].as_bool(), Some(false));
+        assert_eq!(mm["click_requires_poll_release"].as_bool(), Some(false));
 
         let controls =
             parse_json(&format_controls_json(&LEGO_STUNT_RALLY)).expect("valid controls JSON");
         let ctrl_obj = controls.as_object().expect("controls object");
         assert_eq!(ctrl_obj["ok"].as_bool(), Some(true));
         assert_eq!(ctrl_obj["escape_quits"].as_bool(), Some(false));
-        assert!(!ctrl_obj["controls"]
-            .as_array()
-            .expect("controls array")
-            .is_empty());
+        assert_eq!(
+            ctrl_obj["mouse_mode"].as_object().expect("ctrl mm")["kind"].as_str(),
+            Some("software_absolute")
+        );
+        assert!(
+            ctrl_obj["controls"]
+                .as_array()
+                .expect("controls array")
+                .len()
+                >= 10
+        );
+        let hazards = ctrl_obj["hazards"].as_array().expect("hazards array");
+        assert!(hazards.len() >= 6);
+        assert!(
+            hazards
+                .iter()
+                .any(|h| h.as_str().is_some_and(|s| s.contains("LPT1"))),
+            "hazards must warn about Print LPT1 trap"
+        );
+        assert!(
+            hazards
+                .iter()
+                .any(|h| h.as_str().is_some_and(|s| s.contains("Floppy Drive"))),
+            "hazards must warn about Floppy Drive button"
+        );
+        assert!(
+            hazards
+                .iter()
+                .any(|h| h.as_str().is_some_and(|s| s.contains("legospin.avi"))),
+            "hazards must document unskippable legospin.avi intro"
+        );
 
         let goals = parse_json(&format_goals_json(&LEGO_STUNT_RALLY)).expect("valid goals JSON");
         let goals_obj = goals.as_object().expect("goals object");
         assert_eq!(goals_obj["ok"].as_bool(), Some(true));
-        assert_eq!(goals_obj["goals"].as_array().expect("goals array").len(), 4);
+        let goal_list = goals_obj["goals"].as_array().expect("goals array");
+        assert_eq!(goal_list.len(), 4);
+        let mut ids = BTreeSet::new();
+        for g in goal_list {
+            let obj = g.as_object().expect("goal object");
+            let id = obj["id"].as_str().expect("goal id");
+            assert!(ids.insert(id), "duplicate goal id {id}");
+        }
+        assert!(ids.contains("boot-main-menu"));
+        assert!(ids.contains("championship-race-1"));
+        assert!(ids.contains("construction-mode"));
+        assert!(ids.contains("defeat-mr-x"));
+
+        let saves: Vec<&str> = goals_obj["save_files"]
+            .as_array()
+            .expect("save_files array")
+            .iter()
+            .map(|v| v.as_str().expect("save file path"))
+            .collect();
+        assert_eq!(
+            saves,
+            [
+                "registry.llreg",
+                "SavedTracks/*.trk",
+                "SavedTracks/Images/*.tga",
+            ]
+        );
     }
 
     #[test]
-    fn control_bus_initializes_and_allows_escape_without_force() {
+    fn control_bus_initializes_software_absolute_and_allows_escape_and_moves() {
         let bus = ControlBus::new(ControlConfig {
             title: &LEGO_STUNT_RALLY,
             mode: ExecMode::Step,
@@ -222,6 +354,27 @@ mod tests {
             ..ControlConfig::default()
         });
         assert_eq!(bus.title().key, "lego-stunt-rally");
+
+        let st = bus.status();
+        assert_eq!(st.pointer_pos, (320, 240));
+        assert_eq!(st.hw_pointer_pos, (320, 240));
+        assert!(!st.pointer_shown);
+        assert!(!st.cursor_blank);
+        assert!(st.cursor_visible);
+
+        let mv = bus.dispatch(Command::Act {
+            action: Action::Move {
+                x: 168,
+                y: 412,
+                glide_flips: 1,
+            },
+            auto_step: false,
+        });
+        assert!(
+            mv.ok,
+            "SoftwareAbsolute Move should schedule cleanly: {:?}",
+            mv.error
+        );
 
         let esc = bus.dispatch(Command::Act {
             action: Action::KeyHold {
