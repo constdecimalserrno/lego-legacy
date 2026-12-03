@@ -612,3 +612,811 @@ log('WASM_VM_OK');
     );
     Ok(())
 }
+
+struct Frame640x480Fixture {
+    kf_png: Vec<u8>,
+    kf_wire: Vec<u8>,
+    delta_wire: Vec<u8>,
+    rgba1: Vec<u8>,
+    rgba2: Vec<u8>,
+}
+
+fn build_640x480_fixture() -> Result<Frame640x480Fixture, String> {
+    let (w, h) = (640u32, 480u32);
+    let pixels = (w * h) as usize;
+    let mut bgra1 = Vec::with_capacity(pixels * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let b = ((x.wrapping_mul(3) ^ y.wrapping_mul(5)).wrapping_add(17)) as u8;
+            let g = ((x.wrapping_mul(7).wrapping_add(y.wrapping_mul(11))) ^ 0x5a) as u8;
+            let r = ((x.wrapping_mul(13) ^ y.wrapping_mul(2)).wrapping_add(91)) as u8;
+            bgra1.extend_from_slice(&[b, g, r, 0xff]);
+        }
+    }
+    let mut bgra2 = bgra1.clone();
+    // Mutate representative pixels across the entire 640x480 frame, including
+    // both inside and outside the legacy 300x150 default canvas box.
+    for &(x, y) in &[
+        (0u32, 0u32),
+        (299, 149),
+        (300, 150),
+        (450, 320),
+        (600, 440),
+        (639, 479),
+    ] {
+        let base = ((y * w + x) as usize) * 4;
+        if let Some(chunk) = bgra2.get_mut(base..base + 4) {
+            chunk[0] = chunk[0].wrapping_add(41);
+            chunk[1] = chunk[1].wrapping_add(73);
+            chunk[2] = chunk[2].wrapping_add(109);
+            chunk[3] = 0xff;
+        }
+    }
+    let rgba1 = bgra_to_rgba(&bgra1);
+    let rgba2 = bgra_to_rgba(&bgra2);
+    let kf_png = lego_legacy_core::png::encode(w, h, &bgra1);
+    let kf_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_PNG_KEYFRAME,
+        100,
+        w,
+        h,
+        (320, 240),
+        true,
+        false,
+        &kf_png,
+    );
+    let delta_payload = encode_xor_rle(&bgra1, &bgra2)?;
+    let delta_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_XOR_RLE_DELTA,
+        101,
+        w,
+        h,
+        (600, 440),
+        true,
+        false,
+        &delta_payload,
+    );
+    Ok(Frame640x480Fixture {
+        kf_png,
+        kf_wire,
+        delta_wire,
+        rgba1,
+        rgba2,
+    })
+}
+
+fn run_js_harness(label: &str, js: &str, sentinel: &str) -> Result<(), String> {
+    let Some(vm_bin) = find_js_vm() else {
+        if require_wasm_vm() {
+            return Err(
+                "LEGO_LEGACY_REQUIRE_WASM_VM=1 is set, but neither jsc nor node with WebAssembly was found"
+                    .to_owned(),
+            );
+        }
+        eprintln!("skipping {label}: no jsc/node found");
+        return Ok(());
+    };
+    let scratch = ScratchDir::new(label)?;
+    let harness_path = scratch.path().join(format!("{label}.js"));
+    std::fs::write(&harness_path, js.as_bytes())
+        .map_err(|e| format!("write {}: {e}", harness_path.display()))?;
+
+    let out = Command::new(&vm_bin)
+        .arg(&harness_path)
+        .output()
+        .map_err(|e| format!("run JS/WASM VM `{vm_bin}`: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "JS/WASM VM `{vm_bin}` failed for {label} (status {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains(sentinel),
+        "expected {sentinel} sentinel from `{vm_bin}` for {label}, got:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tv_html_removes_decode_canvas_and_uses_webgpu_sync_wasm_path() {
+    for forbidden in [
+        "decodeCanvas",
+        "decodeCtx",
+        "decodePngBlob",
+        "createImageBitmap",
+        "frameQueue",
+        "drainVideoQueue",
+        "MAX_QUEUED_DELTAS",
+    ] {
+        assert!(
+            !TV_HTML.contains(forbidden),
+            "tv.html must not contain legacy async JS decode symbol `{forbidden}`"
+        );
+    }
+    for required in [
+        "navigator.gpu",
+        "writeTexture",
+        "video_decode_png_raw",
+        "getContext('webgpu')",
+    ] {
+        assert!(
+            TV_HTML.contains(required),
+            "tv.html must contain WebGPU / synchronous WASM symbol `{required}`"
+        );
+    }
+}
+
+#[test]
+fn compiled_tv_wasm_decodes_full_640x480_keyframe_and_delta_bit_exact() -> Result<(), String> {
+    let Frame640x480Fixture {
+        kf_wire,
+        delta_wire,
+        rgba1,
+        rgba2,
+        ..
+    } = build_640x480_fixture()?;
+
+    let mut js = String::with_capacity(TV_WASM.len() * 2 + rgba1.len() * 3 + 8192);
+    js.push_str("'use strict';\n");
+    js.push_str("function assertEq(a, b, lbl) { if (a !== b) throw new Error(lbl + ': expected ' + b + ', got ' + a); }\n");
+    js.push_str("function decodeBase64(str) {\n");
+    js.push_str(
+        "  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n",
+    );
+    js.push_str("  const lut = new Int16Array(128).fill(-1);\n");
+    js.push_str("  for (let i = 0; i < alpha.length; i++) lut[alpha.charCodeAt(i)] = i;\n");
+    js.push_str("  const clean = str.replace(/=+$/, '');\n");
+    js.push_str("  const out = new Uint8Array(Math.floor(clean.length * 3 / 4));\n");
+    js.push_str("  let o = 0, buf = 0, bits = 0;\n");
+    js.push_str("  for (let i = 0; i < clean.length; i++) {\n");
+    js.push_str("    const v = lut[clean.charCodeAt(i)];\n");
+    js.push_str("    if (v < 0) throw new Error('invalid base64');\n");
+    js.push_str("    buf = (buf << 6) | v; bits += 6;\n");
+    js.push_str("    if (bits >= 8) { bits -= 8; out[o++] = (buf >> bits) & 0xff; }\n");
+    js.push_str("  }\n");
+    js.push_str("  return out;\n");
+    js.push_str("}\n");
+
+    let _ = writeln!(
+        js,
+        "const WASM_BYTES = decodeBase64('{}');",
+        encode_base64(TV_WASM)
+    );
+    let _ = writeln!(
+        js,
+        "const KF_WIRE = decodeBase64('{}');",
+        encode_base64(&kf_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const DELTA_WIRE = decodeBase64('{}');",
+        encode_base64(&delta_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA1 = decodeBase64('{}');",
+        encode_base64(&rgba1)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA2 = decodeBase64('{}');",
+        encode_base64(&rgba2)
+    );
+
+    js.push_str(
+        r#"
+const inst = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {});
+const wasm = inst.exports;
+
+function checkFullFrame(actual, expected, tag) {
+  assertEq(actual.length, 640 * 480 * 4, tag + ' len');
+  const spots = [[0, 0], [299, 149], [300, 150], [600, 440], [639, 479]];
+  for (const [x, y] of spots) {
+    const off = (y * 640 + x) * 4;
+    for (let c = 0; c < 4; c++) {
+      assertEq(actual[off + c], expected[off + c], tag + ' px(' + x + ',' + y + ')[' + c + ']');
+    }
+  }
+  for (let i = 0; i < expected.length; i++) {
+    if (actual[i] !== expected[i]) {
+      throw new Error(tag + ' mismatch at byte ' + i + ': expected ' + expected[i] + ', got ' + actual[i]);
+    }
+  }
+}
+
+const kfPtr = wasm.video_input_reserve(KF_WIRE.length) >>> 0;
+new Uint8Array(wasm.memory.buffer, kfPtr, KF_WIRE.length).set(KF_WIRE);
+assertEq(wasm.video_process_frame(KF_WIRE.length, 1000.0), 0, '640x480 keyframe rc');
+assertEq(wasm.video_frame_width(), 640, '640x480 kf width');
+assertEq(wasm.video_frame_height(), 480, '640x480 kf height');
+checkFullFrame(
+  new Uint8Array(wasm.memory.buffer, wasm.video_framebuffer_ptr() >>> 0, wasm.video_framebuffer_len()),
+  RGBA1,
+  '640x480 keyframe'
+);
+
+const dPtr = wasm.video_input_reserve(DELTA_WIRE.length) >>> 0;
+new Uint8Array(wasm.memory.buffer, dPtr, DELTA_WIRE.length).set(DELTA_WIRE);
+assertEq(wasm.video_process_frame(DELTA_WIRE.length, 1016.0), 1, '640x480 delta rc');
+checkFullFrame(
+  new Uint8Array(wasm.memory.buffer, wasm.video_framebuffer_ptr() >>> 0, wasm.video_framebuffer_len()),
+  RGBA2,
+  '640x480 delta'
+);
+
+const log = typeof print === 'function' ? print : console.log;
+log('WASM_640X480_OK');
+"#,
+    );
+
+    run_js_harness("wasm-640x480", &js, "WASM_640X480_OK")
+}
+
+#[test]
+fn tv_html_script_webgpu_2d_fallback_and_tuning_races_in_js_vm() -> Result<(), String> {
+    let tv_script = extract_tv_html_script(TV_HTML)?;
+    let Frame640x480Fixture {
+        kf_png,
+        kf_wire,
+        delta_wire,
+        rgba1,
+        rgba2,
+    } = build_640x480_fixture()?;
+    // Smaller 320x240 keyframe to prove WebGPU recreates texture & bindGroup cleanly on resize.
+    let small_bgra = vec![0x44u8; 320 * 240 * 4];
+    let small_png = lego_legacy_core::png::encode(320, 240, &small_bgra);
+    let small_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_PNG_KEYFRAME,
+        99,
+        320,
+        240,
+        (160, 120),
+        true,
+        false,
+        &small_png,
+    );
+
+    let mut js =
+        String::with_capacity(TV_WASM.len() * 2 + tv_script.len() + rgba1.len() * 3 + 16384);
+    js.push_str("'use strict';\n");
+    js.push_str("function assertEq(a, b, lbl) { if (a !== b) throw new Error(lbl + ': expected ' + b + ', got ' + a); }\n");
+    js.push_str("function assertTrue(cond, lbl) { if (!cond) throw new Error('assertion failed: ' + lbl); }\n");
+    js.push_str("function decodeBase64(str) {\n");
+    js.push_str(
+        "  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n",
+    );
+    js.push_str("  const lut = new Int16Array(128).fill(-1);\n");
+    js.push_str("  for (let i = 0; i < alpha.length; i++) lut[alpha.charCodeAt(i)] = i;\n");
+    js.push_str("  const clean = str.replace(/=+$/, '');\n");
+    js.push_str("  const out = new Uint8Array(Math.floor(clean.length * 3 / 4));\n");
+    js.push_str("  let o = 0, buf = 0, bits = 0;\n");
+    js.push_str("  for (let i = 0; i < clean.length; i++) {\n");
+    js.push_str("    const v = lut[clean.charCodeAt(i)];\n");
+    js.push_str("    if (v < 0) throw new Error('invalid base64');\n");
+    js.push_str("    buf = (buf << 6) | v; bits += 6;\n");
+    js.push_str("    if (bits >= 8) { bits -= 8; out[o++] = (buf >> bits) & 0xff; }\n");
+    js.push_str("  }\n");
+    js.push_str("  return out;\n");
+    js.push_str("}\n");
+
+    js.push_str("const TV_SCRIPT = ");
+    write_json_str(&mut js, tv_script);
+    js.push_str(";\n");
+    let _ = writeln!(
+        js,
+        "const WASM_BYTES = decodeBase64('{}');",
+        encode_base64(TV_WASM)
+    );
+    let _ = writeln!(
+        js,
+        "const KF_PNG = decodeBase64('{}');",
+        encode_base64(&kf_png)
+    );
+    let _ = writeln!(
+        js,
+        "const SMALL_WIRE = decodeBase64('{}');",
+        encode_base64(&small_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const KF_WIRE = decodeBase64('{}');",
+        encode_base64(&kf_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const DELTA_WIRE = decodeBase64('{}');",
+        encode_base64(&delta_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA1 = decodeBase64('{}');",
+        encode_base64(&rgba1)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA2 = decodeBase64('{}');",
+        encode_base64(&rgba2)
+    );
+
+    js.push_str(
+        r#"
+function assertFull640x480(actual, expected, tag) {
+  assertEq(actual.length, 640 * 480 * 4, tag + ' byte length');
+  const spots = [[0, 0], [299, 149], [300, 150], [600, 440], [639, 479]];
+  for (const [x, y] of spots) {
+    const off = (y * 640 + x) * 4;
+    for (let c = 0; c < 4; c++) {
+      assertEq(actual[off + c], expected[off + c], tag + ' px(' + x + ',' + y + ')[' + c + ']');
+    }
+  }
+  for (let i = 0; i < expected.length; i++) {
+    if (actual[i] !== expected[i]) {
+      throw new Error(tag + ' byte mismatch at ' + i + ': expected ' + expected[i] + ', got ' + actual[i]);
+    }
+  }
+}
+
+function makeClassList(initial) {
+  const set = new Set(initial || []);
+  return {
+    add(...cls) { for (const c of cls) set.add(c); },
+    remove(...cls) { for (const c of cls) set.delete(c); },
+    contains(c) { return set.has(c); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return Boolean(force);
+    }
+  };
+}
+
+function makeMockElement(id, tag, initialClasses) {
+  const listeners = new Map();
+  const children = [];
+  let lockedContextKind = null;
+  let lastPutImageData = null;
+  const el = {
+    id: id || '',
+    tagName: (tag || 'DIV').toUpperCase(),
+    width: 640,
+    height: 480,
+    clientWidth: 800,
+    clientHeight: 600,
+    value: '80',
+    textContent: '',
+    innerHTML: '',
+    title: '',
+    tabIndex: 0,
+    dataset: {},
+    style: {},
+    parentNode: null,
+    className: (initialClasses || []).join(' '),
+    classList: makeClassList(initialClasses),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, width: el.width, height: el.height }; },
+    focus() {},
+    click() { if (typeof el.onclick === 'function') el.onclick(); },
+    append(...nodes) { for (const n of nodes) { children.push(n); n.parentNode = el; } },
+    appendChild(n) { children.push(n); n.parentNode = el; return n; },
+    replaceWith(replacement) {
+      if (el._onReplace) el._onReplace(replacement);
+    },
+    getLastPutImageData() { return lastPutImageData; },
+    getLockedContextKind() { return lockedContextKind; },
+    getContext(kind) {
+      // Enforce the real HTML5 Canvas rule: once a context kind is locked, a different kind returns null.
+      if (lockedContextKind && lockedContextKind !== kind) return null;
+      lockedContextKind = kind;
+      if (kind === '2d') {
+        return {
+          clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {},
+          stroke() {}, fillRect() {}, arc() {},
+          putImageData(imgData, dx, dy) {
+            assertEq(dx, 0, '2d putImageData dx');
+            assertEq(dy, 0, '2d putImageData dy');
+            lastPutImageData = {
+              width: imgData.width,
+              height: imgData.height,
+              data: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength).slice()
+            };
+          }
+        };
+      }
+      if (kind === 'webgpu') {
+        return {
+          configured: null,
+          configure(cfg) { this.configured = cfg; },
+          getCurrentTexture() { return { createView() { return { _kind: 'swapView' }; } }; }
+        };
+      }
+      return null;
+    }
+  };
+  return el;
+}
+
+function createBrowserEnv(opts) {
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const elements = new Map();
+  const wsSockets = [];
+  const sseSources = [];
+  const fetchCalls = [];
+  let createdWebGpu = null;
+  let resolveDeviceLost = null;
+  let adapterAvailable = Boolean(opts.webgpu);
+
+  const ids = [
+    ['tvRoot', 'DIV', []], ['stageArea', 'MAIN', []], ['viewport', 'DIV', ['viewport']],
+    ['stage', 'CANVAS', []], ['overlay', 'CANVAS', []], ['inputStrip', 'DIV', []],
+    ['tuningOverlay', 'DIV', ['tuning-overlay', 'visible']], ['tuningTitle', 'DIV', []],
+    ['tuningSub', 'DIV', []], ['modePill', 'SPAN', []], ['modeLabel', 'SPAN', []],
+    ['wasmChip', 'SPAN', ['chip', 'wasm-ok']], ['streamChip', 'SPAN', []], ['streamLabel', 'SPAN', []],
+    ['npTitle', 'SPAN', []], ['npRoute', 'SPAN', []], ['npFlip', 'SPAN', []],
+    ['npClock', 'SPAN', []], ['npPace', 'SPAN', []], ['npSource', 'SPAN', []],
+    ['progressFill', 'DIV', []], ['upNextBox', 'DIV', []], ['upNextVal', 'SPAN', []],
+    ['btnPrev', 'BUTTON', []], ['btnNext', 'BUTTON', []], ['btnShuffle', 'BUTTON', []],
+    ['btnPinShow', 'BUTTON', []], ['btnSound', 'BUTTON', []], ['volSlider', 'INPUT', []],
+    ['btnTakeover', 'BUTTON', []], ['btnGuide', 'BUTTON', []], ['btnAgentPanel', 'BUTTON', []],
+    ['btnReticle', 'BUTTON', []], ['btnPinHud', 'BUTTON', []], ['btnFullscreen', 'BUTTON', []],
+    ['guideDrawer', 'ASIDE', []], ['agentDrawer', 'ASIDE', []], ['humanStrip', 'DIV', []],
+    ['btnPauseResume', 'BUTTON', []], ['btnSendEsc', 'BUTTON', []], ['coordReadout', 'SPAN', []],
+    ['btnReleaseAgent', 'BUTTON', []], ['toast', 'DIV', []], ['btnCloseGuide', 'BUTTON', []],
+    ['btnRefreshPlaylist', 'BUTTON', []], ['btnCloseAgent', 'BUTTON', []],
+    ['hintForm', 'FORM', []], ['hintInput', 'INPUT', []], ['btnClearHint', 'BUTTON', []],
+    ['runnableCount', 'SPAN', []], ['routeCount', 'SPAN', []], ['titleLaunchList', 'DIV', []],
+    ['routeList', 'UL', []], ['agentOwnerBadge', 'SPAN', []], ['agentQueued', 'SPAN', []],
+    ['goalText', 'DIV', []], ['subgoalList', 'UL', []], ['thoughtBox', 'DIV', []],
+    ['commentaryBox', 'DIV', []], ['activeHint', 'DIV', []], ['actionFeed', 'UL', []]
+  ];
+  for (const [id, tag, cls] of ids) {
+    const el = makeMockElement(id, tag, cls);
+    elements.set(id, el);
+  }
+  const registerStageReplace = el => {
+    el._onReplace = replacement => {
+      replacement.id = 'stage';
+      elements.set('stage', replacement);
+      registerStageReplace(replacement);
+    };
+  };
+  registerStageReplace(elements.get('stage'));
+
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.binaryType = 'blob';
+      this.closed = false;
+      wsSockets.push(this);
+    }
+    close() { this.closed = true; }
+  }
+
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      sseSources.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      const fns = this.listeners.get(type) || [];
+      for (const fn of fns) fn({ data: JSON.stringify(payload) });
+    }
+    close() {}
+  }
+
+  class MockImageData {
+    constructor(data, w, h) {
+      this.data = data;
+      this.width = w;
+      this.height = h;
+    }
+  }
+
+  const gpuMock = opts.webgpu ? {
+    getPreferredCanvasFormat() { return 'bgra8unorm'; },
+    async requestAdapter() {
+      if (!adapterAvailable) return null;
+      return {
+        async requestDevice() {
+          const writes = [];
+          const textures = [];
+          const samplers = [];
+          const pipelines = [];
+          let submits = 0;
+          const lost = new Promise(resolve => { resolveDeviceLost = resolve; });
+          const device = {
+            lost,
+            createShaderModule(desc) { return { _kind: 'shader', code: desc.code }; },
+            createSampler(desc) { samplers.push(desc); return { _kind: 'sampler', desc }; },
+            createRenderPipeline(desc) {
+              pipelines.push(desc);
+              return { _kind: 'pipeline', getBindGroupLayout(i) { return { _kind: 'bgl', index: i }; } };
+            },
+            createTexture(desc) {
+              const t = { _kind: 'texture', desc, destroyed: false, createView() { return { _kind: 'texView', desc }; }, destroy() { this.destroyed = true; } };
+              textures.push(t);
+              return t;
+            },
+            createBindGroup(desc) { return { _kind: 'bg', desc }; },
+            createCommandEncoder() {
+              return {
+                beginRenderPass() {
+                  return { setPipeline() {}, setBindGroup() {}, draw(v) { assertEq(v, 3, 'fullscreen tri draw(3)'); }, end() {} };
+                },
+                finish() { return { _kind: 'cmdbuf' }; }
+              };
+            },
+            queue: {
+              writeTexture(dst, data, layout, size) {
+                const copy = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+                writes.push({ dst, layout, size, bytes: copy });
+              },
+              submit(cmds) { submits += cmds.length; }
+            }
+          };
+          createdWebGpu = { device, writes, textures, samplers, pipelines, getSubmits: () => submits };
+          return device;
+        }
+      };
+    }
+  } : undefined;
+
+  const mockFetch = async url => {
+    fetchCalls.push(url);
+    if (url === '/tv.wasm') {
+      const ab = WASM_BYTES.buffer.slice(WASM_BYTES.byteOffset, WASM_BYTES.byteOffset + WASM_BYTES.byteLength);
+      return { ok: true, arrayBuffer: async () => ab };
+    }
+    if (url === '/api/tv/status') {
+      if (opts.failInitialStatus) return { ok: false, json: async () => ({}) };
+      return { ok: true, json: async () => ({ ok: true, generation: 1, mode: 'script', now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: 'intro', flips: 1, max_flip: 100, declared_ms: 100 } }) };
+    }
+    if (url === '/api/frame.png') {
+      const ab = KF_PNG.buffer.slice(KF_PNG.byteOffset, KF_PNG.byteOffset + KF_PNG.byteLength);
+      return { ok: true, arrayBuffer: async () => ab };
+    }
+    if (url === '/api/tv/playlist') {
+      return { ok: true, json: async () => ({ runnable_titles: [], entries: [] }) };
+    }
+    if (url === '/api/meta') {
+      return { ok: true, json: async () => ({ guide: {} }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  const env = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      fullscreenElement: null,
+      documentElement: { requestFullscreen: async () => {} },
+      exitFullscreen: async () => {},
+      getElementById(id) { return elements.get(id) || null; },
+      createElement(tag) { return makeMockElement('', tag, []); },
+      querySelectorAll() { return []; },
+      addEventListener() {}
+    },
+    window: { addEventListener() {} },
+    location: { protocol: 'http:', host: '127.0.0.1:8080' },
+    navigator: { gpu: gpuMock },
+    GPUTextureUsage: { COPY_DST: 0x02, TEXTURE_BINDING: 0x04 },
+    getComputedStyle() { return { paddingLeft: '0', paddingRight: '0', paddingTop: '0', paddingBottom: '0', borderLeftWidth: '0', borderRightWidth: '0', borderTopWidth: '0', borderBottomWidth: '0' }; },
+    localStorage: { getItem() { return null; }, setItem() {} },
+    performance: { now() { return nowMs; } },
+    requestAnimationFrame() { return 1; },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, due: nowMs + Math.max(0, delay || 0), interval: null });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, due: nowMs + Math.max(1, delay || 1), interval: Math.max(1, delay || 1) });
+      return id;
+    },
+    clearInterval(id) { timers.delete(id); },
+    fetch: mockFetch,
+    WebSocket: MockWebSocket,
+    EventSource: MockEventSource,
+    ImageData: MockImageData,
+    WebAssembly: {
+      instantiate(bytes, imports) {
+        const mod = new WebAssembly.Module(new Uint8Array(bytes));
+        const instance = new WebAssembly.Instance(mod, imports || {});
+        return Promise.resolve({ module: mod, instance });
+      }
+    },
+    // Test helpers
+    getElement(id) { return elements.get(id); },
+    getVideoWs() { return wsSockets.find(s => s.url.includes('/api/stream')); },
+    getSse() { return sseSources[0]; },
+    getGpu() { return createdWebGpu; },
+    getFetchCalls() { return fetchCalls; },
+    disableAdapterForRetry() { adapterAvailable = false; },
+    triggerDeviceLost(reason) { if (resolveDeviceLost) resolveDeviceLost({ reason: reason || 'unknown' }); },
+    advanceTime(ms) {
+      const target = nowMs + ms;
+      while (true) {
+        let nextId = null;
+        let nextDue = Infinity;
+        for (const [id, t] of timers.entries()) {
+          if (t.due <= target && t.due < nextDue) {
+            nextDue = t.due;
+            nextId = id;
+          }
+        }
+        if (nextId === null) break;
+        const t = timers.get(nextId);
+        nowMs = t.due;
+        if (t.interval !== null) {
+          t.due = nowMs + t.interval;
+        } else {
+          timers.delete(nextId);
+        }
+        t.fn();
+      }
+      nowMs = target;
+    }
+  };
+  return env;
+}
+
+function runTvScriptInEnv(env) {
+  const argNames = [
+    'document', 'window', 'location', 'navigator', 'GPUTextureUsage', 'getComputedStyle',
+    'localStorage', 'performance', 'requestAnimationFrame', 'setTimeout', 'clearTimeout',
+    'setInterval', 'clearInterval', 'fetch', 'WebSocket', 'EventSource', 'ImageData',
+    'WebAssembly'
+  ];
+  const fn = new Function(...argNames, TV_SCRIPT);
+  fn(...argNames.map(k => env[k]));
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+}
+
+async function runTests() {
+  // === Scenario 1: WebGPU renderer + WS-before-SSE initial load + channel switch fallback ===
+  const envGpu = createBrowserEnv({ webgpu: true, failInitialStatus: true });
+  runTvScriptInEnv(envGpu);
+  await flushMicrotasks();
+
+  const gpu = envGpu.getGpu();
+  assertTrue(gpu !== null, 'WebGPU device initialized');
+  assertEq(gpu.samplers.length, 1, 'one nearest-neighbor sampler created');
+  assertEq(gpu.samplers[0].magFilter, 'nearest', 'sampler magFilter nearest');
+  assertEq(gpu.samplers[0].minFilter, 'nearest', 'sampler minFilter nearest');
+  assertEq(gpu.pipelines.length, 1, 'render pipeline created');
+  assertEq(envGpu.getElement('stage').getLockedContextKind(), 'webgpu', 'stage locked to webgpu');
+  assertTrue(envGpu.getElement('wasmChip').textContent.includes('WebGPU'), 'wasmChip reports WebGPU on boot');
+
+  // 1a. Deliver a 320x240 keyframe then resize to 640x480 over WS BEFORE SSE arrives (currentGeneration === -1).
+  const wsGpu = envGpu.getVideoWs();
+  assertTrue(wsGpu !== undefined, 'video WebSocket connected');
+  wsGpu.onmessage({ data: SMALL_WIRE.buffer.slice(SMALL_WIRE.byteOffset, SMALL_WIRE.byteOffset + SMALL_WIRE.byteLength) });
+  assertEq(gpu.textures.length, 1, 'WebGPU texture created on first 320x240 frame');
+  assertEq(gpu.textures[0].desc.size.width, 320, 'initial texture width 320');
+  assertEq(gpu.textures[0].desc.size.height, 240, 'initial texture height 240');
+
+  const kfAb = KF_WIRE.buffer.slice(KF_WIRE.byteOffset, KF_WIRE.byteOffset + KF_WIRE.byteLength);
+  wsGpu.onmessage({ data: kfAb });
+
+  assertEq(gpu.textures.length, 2, 'WebGPU texture recreated on 320x240 -> 640x480 resize');
+  assertTrue(gpu.textures[0].destroyed, 'previous 320x240 WebGPU texture destroyed on resize');
+  assertEq(gpu.textures[1].desc.format, 'rgba8unorm', 'WebGPU texture format rgba8unorm');
+  assertEq(gpu.textures[1].desc.size.width, 640, 'WebGPU texture width 640');
+  assertEq(gpu.textures[1].desc.size.height, 480, 'WebGPU texture height 480');
+  assertEq(gpu.writes.length, 2, 'writeTexture called for 320x240 and 640x480 keyframes');
+  assertEq(gpu.writes[1].layout.bytesPerRow, 640 * 4, 'writeTexture bytesPerRow');
+  assertEq(gpu.writes[1].layout.rowsPerImage, 480, 'writeTexture rowsPerImage');
+  assertFull640x480(gpu.writes[1].bytes, RGBA1, 'WebGPU keyframe upload');
+  assertTrue(!envGpu.getElement('tuningOverlay').classList.contains('visible'), 'tuningOverlay hidden after WS keyframe');
+  assertTrue(envGpu.getElement('wasmChip').textContent.includes('WASM • WebGPU •'), 'wasmChip shows WASM • WebGPU •');
+
+  // 1b. Now SSE delivers initial generation (1): must NOT wipe rendered frame or re-show tuningOverlay!
+  const sseGpu = envGpu.getSse();
+  assertTrue(sseGpu !== undefined, 'SSE connected');
+  sseGpu.emit('tv', {
+    ok: true,
+    generation: 1,
+    mode: 'script',
+    now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: 'intro', flips: 100, max_flip: 3273, declared_ms: 5000 }
+  });
+  assertTrue(!envGpu.getElement('tuningOverlay').classList.contains('visible'), 'WS-before-SSE must not re-show tuningOverlay');
+
+  // 1c. Deliver 640x480 XOR-RLE delta immediately after initial SSE: must apply cleanly (proves video_reset was NOT called!).
+  const deltaAb = DELTA_WIRE.buffer.slice(DELTA_WIRE.byteOffset, DELTA_WIRE.byteOffset + DELTA_WIRE.byteLength);
+  wsGpu.onmessage({ data: deltaAb });
+  assertEq(gpu.writes.length, 3, 'writeTexture called for XOR-RLE delta');
+  assertFull640x480(gpu.writes[2].bytes, RGBA2, 'WebGPU delta upload');
+
+  // 1d. Simulate real channel switch (generation 1 -> 2) with NO WS frames (e.g. paused Agent Stage).
+  sseGpu.emit('tv', {
+    ok: true,
+    generation: 2,
+    mode: 'agent',
+    now_playing: { title: 'lego-island', title_name: 'LEGO Island', route: '', flips: 1, max_flip: 0, declared_ms: 100 }
+  });
+  assertTrue(envGpu.getElement('tuningOverlay').classList.contains('visible'), 'real channel switch shows tuningOverlay');
+
+  // Advance timer past fallback timeout so /api/frame.png -> wasm.video_decode_png_raw recovers cleanly.
+  envGpu.advanceTime(600);
+  await flushMicrotasks();
+  assertTrue(envGpu.getFetchCalls().includes('/api/frame.png'), 'fallback fetched /api/frame.png');
+  assertEq(gpu.writes.length, 4, 'writeTexture called after /api/frame.png fallback decode');
+  assertFull640x480(gpu.writes[3].bytes, RGBA1, 'WebGPU fallback PNG upload');
+  assertTrue(!envGpu.getElement('tuningOverlay').classList.contains('visible'), 'tuningOverlay cleared after /api/frame.png fallback');
+
+  // 1e. Device loss when WebGPU re-init fails must safely replace <canvas id="stage"> and fall back to 2D.
+  envGpu.disableAdapterForRetry();
+  envGpu.triggerDeviceLost('unknown');
+  await flushMicrotasks();
+  assertEq(envGpu.getElement('stage').getLockedContextKind(), '2d', 'device.lost fallback replaces canvas with 2d context');
+  assertTrue(envGpu.getElement('wasmChip').textContent.includes('2D'), 'wasmChip reports 2D after device.lost fallback');
+  assertTrue(envGpu.getElement('stage').getLastPutImageData() !== null, 'device.lost fallback re-presents current frame via 2D');
+
+  // === Scenario 2: Automatic 2D Canvas fallback when navigator.gpu is undefined ===
+  const env2d = createBrowserEnv({ webgpu: false, failInitialStatus: false });
+  runTvScriptInEnv(env2d);
+  await flushMicrotasks();
+
+  assertEq(env2d.getElement('stage').getLockedContextKind(), '2d', '2D fallback locks stage to 2d');
+  assertTrue(env2d.getElement('wasmChip').textContent.includes('2D'), '2D fallback wasmChip reports 2D');
+
+  const ws2d = env2d.getVideoWs();
+  ws2d.onmessage({ data: KF_WIRE.buffer.slice(KF_WIRE.byteOffset, KF_WIRE.byteOffset + KF_WIRE.byteLength) });
+  const img1 = env2d.getElement('stage').getLastPutImageData();
+  assertTrue(img1 !== null, '2D fallback putImageData called on keyframe');
+  assertEq(img1.width, 640, '2D fallback keyframe width 640');
+  assertEq(img1.height, 480, '2D fallback keyframe height 480');
+  assertFull640x480(img1.data, RGBA1, '2D fallback keyframe');
+  assertTrue(!env2d.getElement('tuningOverlay').classList.contains('visible'), '2D fallback hides tuningOverlay');
+  assertTrue(env2d.getElement('wasmChip').textContent.includes('WASM • 2D •'), '2D fallback wasmChip shows WASM • 2D •');
+
+  ws2d.onmessage({ data: DELTA_WIRE.buffer.slice(DELTA_WIRE.byteOffset, DELTA_WIRE.byteOffset + DELTA_WIRE.byteLength) });
+  const img2 = env2d.getElement('stage').getLastPutImageData();
+  assertFull640x480(img2.data, RGBA2, '2D fallback delta');
+}
+
+let testErr = null;
+let testDone = false;
+runTests()
+  .then(() => {
+    testDone = true;
+    const log = typeof print === 'function' ? print : console.log;
+    log('TV_HTML_WEBGPU_VM_OK');
+  })
+  .catch(e => {
+    testErr = e;
+    if (typeof drainMicrotasks !== 'function') {
+      console.error(e);
+      if (typeof process !== 'undefined' && process.exit) process.exit(1);
+    }
+  });
+if (typeof drainMicrotasks === 'function') {
+  drainMicrotasks();
+  if (testErr) throw testErr;
+  if (!testDone) throw new Error('async test did not complete');
+}
+"#,
+    );
+
+    run_js_harness("tv-html-webgpu-vm", &js, "TV_HTML_WEBGPU_VM_OK")
+}
