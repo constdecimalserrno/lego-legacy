@@ -22,8 +22,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Embedded zero-dependency single-file HTML/CSS/JS Twitch-Plays spectator UI.
+/// Embedded single-file HTML/CSS/JS Twitch-Plays spectator UI paired with `/watch.wasm` (#310, #489).
 pub const WATCH_HTML: &str = include_str!("watch.html");
+
+/// Embedded zero-crate Rust-to-WASM media & coordinate engine served at
+/// `GET /watch.wasm` (#489), compiled from `tools/tv-wasm` by `core/build.rs`.
+pub const WATCH_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/watch.wasm"));
 
 /// Force a fresh PNG keyframe after this many consecutive XOR+RLE deltas.
 const KEYFRAME_INTERVAL: u32 = 60;
@@ -56,11 +60,19 @@ impl ExtraRoutes for SpectatorRoutes {
         _ctx: &HttpContext,
         stream: &mut dyn io::Write,
     ) -> io::Result<bool> {
-        if matches!(req.method.as_str(), "GET" | "HEAD")
-            && matches!(req.path.as_str(), "/" | "/watch" | "/watch/")
-        {
-            serve_watch_html(stream, req.method == "HEAD")?;
-            return Ok(true);
+        if matches!(req.method.as_str(), "GET" | "HEAD") {
+            let head_only = req.method == "HEAD";
+            match req.path.as_str() {
+                "/" | "/watch" | "/watch/" => {
+                    serve_watch_html(stream, head_only)?;
+                    return Ok(true);
+                }
+                "/watch.wasm" => {
+                    serve_watch_wasm(stream, head_only)?;
+                    return Ok(true);
+                }
+                _ => {}
+            }
         }
         Ok(false)
     }
@@ -71,9 +83,18 @@ impl ExtraRoutes for SpectatorRoutes {
         ctx: &HttpContext,
         stream: &mut dyn StreamIo,
     ) -> io::Result<bool> {
-        if req.method == "HEAD" && matches!(req.path.as_str(), "/" | "/watch" | "/watch/") {
-            serve_watch_html(stream, true)?;
-            return Ok(true);
+        if req.method == "HEAD" {
+            match req.path.as_str() {
+                "/" | "/watch" | "/watch/" => {
+                    serve_watch_html(stream, true)?;
+                    return Ok(true);
+                }
+                "/watch.wasm" => {
+                    serve_watch_wasm(stream, true)?;
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            }
         }
         if req.method != "GET" {
             return Ok(false);
@@ -81,6 +102,10 @@ impl ExtraRoutes for SpectatorRoutes {
         match req.path.as_str() {
             "/" | "/watch" | "/watch/" => {
                 serve_watch_html(stream, false)?;
+                Ok(true)
+            }
+            "/watch.wasm" => {
+                serve_watch_wasm(stream, false)?;
                 Ok(true)
             }
             "/api/stream" => {
@@ -108,26 +133,46 @@ impl ExtraRoutes for SpectatorRoutes {
     }
 }
 
-fn serve_watch_html(stream: &mut dyn io::Write, head_only: bool) -> io::Result<()> {
-    if head_only {
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: text/html; charset=utf-8\r\n\
-             Content-Length: {}\r\n\
-             Cache-Control: no-store\r\n\
-             Connection: close\r\n\r\n",
-            WATCH_HTML.len()
-        )?;
-        stream.flush()
-    } else {
-        HttpResponse::raw(
-            200,
-            "text/html; charset=utf-8",
-            WATCH_HTML.as_bytes().to_vec(),
-        )
-        .write_to(stream)
+fn serve_static_asset(
+    stream: &mut dyn io::Write,
+    content_type: &str,
+    cache_control: &str,
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: {cache_control}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    if !head_only && !body.is_empty() {
+        stream.write_all(body)?;
     }
+    stream.flush()
+}
+
+fn serve_watch_html(stream: &mut dyn io::Write, head_only: bool) -> io::Result<()> {
+    serve_static_asset(
+        stream,
+        "text/html; charset=utf-8",
+        "no-store",
+        WATCH_HTML.as_bytes(),
+        head_only,
+    )
+}
+
+fn serve_watch_wasm(stream: &mut dyn io::Write, head_only: bool) -> io::Result<()> {
+    serve_static_asset(
+        stream,
+        "application/wasm",
+        "no-cache",
+        WATCH_WASM,
+        head_only,
+    )
 }
 
 fn parse_fps_param(req: &HttpRequest, default_fps: u32) -> Duration {
@@ -805,6 +850,66 @@ mod tests {
                 ));
             }
         }
+
+        // Verify GET and HEAD /watch.wasm in memory as well.
+        let expected_wasm_cl = format!("Content-Length: {}\r\n", WATCH_WASM.len());
+        for method in ["HEAD", "GET"] {
+            let req = format!(
+                "{method} /watch.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            let mut mem = MemStream {
+                input: io::Cursor::new(req.into_bytes()),
+                output: Vec::new(),
+            };
+            handle_connection(&mut mem, &ctx);
+            let sep = mem
+                .output
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| format!("{method} /watch.wasm: missing header terminator"))?;
+            let head = std::str::from_utf8(
+                mem.output
+                    .get(..sep)
+                    .ok_or_else(|| format!("{method} /watch.wasm: header slice OOB"))?,
+            )
+            .map_err(|e| format!("{method} /watch.wasm non-UTF-8 headers: {e}"))?;
+            let body = mem
+                .output
+                .get(sep + 4..)
+                .ok_or_else(|| format!("{method} /watch.wasm: body slice OOB"))?;
+            if !head.starts_with("HTTP/1.1 200 OK\r\n") {
+                return Err(format!("{method} /watch.wasm: expected 200 OK, got {head}"));
+            }
+            if !head.contains("Content-Type: application/wasm\r\n") {
+                return Err(format!(
+                    "{method} /watch.wasm: missing application/wasm in {head}"
+                ));
+            }
+            if !head.contains("Cache-Control: no-cache\r\n") {
+                return Err(format!(
+                    "{method} /watch.wasm: missing Cache-Control: no-cache in {head}"
+                ));
+            }
+            if !format!("{head}\r\n").contains(&expected_wasm_cl) {
+                return Err(format!(
+                    "{method} /watch.wasm: expected `{expected_wasm_cl}` in {head}"
+                ));
+            }
+            if method == "HEAD" {
+                if !body.is_empty() {
+                    return Err(format!(
+                        "HEAD /watch.wasm: expected empty body, got {} bytes",
+                        body.len()
+                    ));
+                }
+            } else if body != WATCH_WASM {
+                return Err(format!(
+                    "GET /watch.wasm: body mismatch ({} vs {} bytes)",
+                    body.len(),
+                    WATCH_WASM.len()
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1129,10 +1234,20 @@ mod tests {
         assert!(WATCH_HTML.contains("function enqueueAct(body)"));
         assert!(!WATCH_HTML.contains("relCursor"));
 
-        // Capability-driven /watch & single-source cursor_visible (#409).
+        // Capability-driven /watch & single-source cursor_visible (#409) + WASM/WebGPU (#489).
         assert!(WATCH_HTML.contains("mouseMode.click_requires_poll_release"));
         assert!(WATCH_HTML.contains("mouseMode.is_relative"));
         assert!(WATCH_HTML.contains("st.cursor_visible"));
+        assert!(WATCH_HTML.contains("/watch.wasm"));
+        assert!(WATCH_HTML.contains("wasm.video_process_frame"));
+        assert!(WATCH_HTML.contains("wasm.video_decode_png_raw"));
+        assert!(WATCH_HTML.contains("wasm.stage_map_point"));
+        assert!(WATCH_HTML.contains("wasm.cursor_should_hide_native"));
+        assert!(!WATCH_HTML.contains("decodeCanvas"));
+        assert!(!WATCH_HTML.contains("decodePackBits"));
+        assert!(!WATCH_HTML.contains("decodePngBlob"));
+        assert!(!WATCH_HTML.contains("createImageBitmap"));
+        assert!(!WATCH_HTML.contains("frameQueue"));
         assert!(!WATCH_HTML.contains("absolute_kept"));
         assert!(!WATCH_HTML.contains("software_absolute"));
         assert!(!WATCH_HTML.contains("relative_steered"));
