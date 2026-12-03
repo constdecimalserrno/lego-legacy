@@ -5,6 +5,8 @@ One heading per version, newest first. What each part of the launcher's version 
 
 ## 1.3.0 — 2026-12-01
 
+Makes LEGO TV (`t. LEGO TV`) a first-class interactive menu item in `lego-legacy` (#493): displays live readiness (`[ready]` with runnable title count and browser broadcast summary, or `[missing]` when no discs are ripped or `lego-tv` is absent), navigates cleanly with Up/Down/`j`/`k`, launches instantly via `t`/`T` in raw mode or `t`/`tv`/`lego-tv`/`10` in line mode with `--open` auto-added and `--audio` translated to `--local-audio`, accepts `lego-legacy lego-tv [flags...]` as a direct alias alongside `lego-legacy tv [flags...]`, and updates the interactive footer hint and `--help` output.
+
 Adds the `lego-legacy tv [flags...]` subcommand (#462), spawning the sibling `lego-tv` binary beside `lego-legacy` (or on `PATH`) and forwarding all trailing flags unchanged (such as `--open`, `--bind`, `--channel`, `--title`, or `--help`).
 
 ## 1.2.0 — 2026-10-21

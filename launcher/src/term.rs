@@ -28,6 +28,8 @@ pub enum Key {
     Enter,
     /// Zero-based index for keys `'1'..='9'`.
     Digit(usize),
+    /// Hotkey `'t'`/`'T'` for LEGO TV.
+    Tv,
     Quit,
     Interrupt,
     Other,
@@ -72,6 +74,7 @@ pub fn decode_key(first: u8, rest: &[u8]) -> Key {
         b'q' | b'Q' | 0x04 => Key::Quit,
         0x03 => Key::Interrupt,
         b'1'..=b'9' => Key::Digit((first - b'1') as usize),
+        b't' | b'T' => Key::Tv,
         0x1b => match rest {
             [] | [0x1b] => Key::Quit,
             [b'[', b'A'] | [b'O', b'A'] => Key::Up,
@@ -372,6 +375,8 @@ mod tests {
         assert_eq!(decode_key(b'1', b""), Key::Digit(0));
         assert_eq!(decode_key(b'6', b""), Key::Digit(5));
         assert_eq!(decode_key(b'9', b""), Key::Digit(8));
+        assert_eq!(decode_key(b't', b""), Key::Tv);
+        assert_eq!(decode_key(b'T', b""), Key::Tv);
         assert_eq!(decode_key(b'q', b""), Key::Quit);
         assert_eq!(decode_key(b'Q', b""), Key::Quit);
         assert_eq!(decode_key(0x04, b""), Key::Quit);

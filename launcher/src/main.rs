@@ -1,17 +1,24 @@
 //! `lego-legacy`: the one front door.
 //!
-//! Lists the playable titles in `lego_legacy_catalog::TITLES`, shows which
-//! discs and audio pressings are ready, resolves full or unique short title
-//! names, and forwards flags unchanged to the chosen title's binary.
+//! Lists the playable titles in `lego_legacy_catalog::TITLES` alongside LEGO TV
+//! (`lego-tv`), shows which discs and audio pressings are ready, resolves full
+//! or unique short title names, and forwards flags to the chosen binary.
 
 mod term;
 
 use lego_legacy_catalog::TITLES;
 use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::Title;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+/// Sibling binary name for the LEGO TV broadcast daemon.
+const TV_BINARY: &str = "lego-tv";
+/// Display label for LEGO TV in the interactive launcher menu.
+const TV_NAME: &str = "LEGO TV";
 
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
@@ -66,6 +73,42 @@ struct TitleStatus {
     notes: Vec<AudioNote>,
 }
 
+/// Availability state of LEGO TV in the launcher menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TvStatus {
+    /// At least one title is runnable and the `lego-tv` binary was found.
+    Ready {
+        /// Number of catalog titles with a verified runnable disc rip.
+        ready_titles: usize,
+        /// Total number of titles in the catalog.
+        total_titles: usize,
+    },
+    /// No catalog title has a runnable disc rip yet.
+    NoTitles,
+    /// At least one title is runnable, but the `lego-tv` binary was not found.
+    MissingBinary,
+}
+
+impl TvStatus {
+    /// Return the human-readable reason LEGO TV cannot be started, or `None` when ready.
+    fn missing_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::NoTitles => Some("no discs ripped yet"),
+            Self::MissingBinary => Some("lego-tv binary not found"),
+        }
+    }
+}
+
+/// Selection parsed from line-mode picker input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuChoice {
+    /// Zero-based index into the probed title roster.
+    Title(usize),
+    /// Launch LEGO TV.
+    Tv,
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let color = term::color_enabled();
@@ -75,7 +118,7 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
-        Action::Tv { flags } => start("lego-tv", &flags),
+        Action::Tv { flags } => start(TV_BINARY, &flags),
         Action::Launch { key, flags } => start(key, &flags),
         Action::Error(err) => {
             match err {
@@ -90,8 +133,9 @@ fn main() -> ExitCode {
                 }
             }
             let statuses = probe_roster();
+            let tv = probe_tv_status(&statuses, tv_binary_available());
             print!("{}", render_banner(color));
-            print!("{}", render_menu(&statuses, None, color));
+            print!("{}", render_menu(&statuses, &tv, None, color));
             ExitCode::FAILURE
         }
         Action::Pick { flags } => pick_and_start(&flags, color),
@@ -103,12 +147,13 @@ fn print_help() {
     println!("       lego-legacy [flags...] [<title>] [flags...]");
     println!("       lego-legacy tv [flags...]");
     println!();
-    println!("with no title, opens the interactive title picker and forwards any flags");
-    println!("to the chosen title's own binary, unchanged.");
+    println!("with no title, opens the interactive picker (all titles plus LEGO TV via `t`),");
+    println!("forwarding flags to the chosen title unchanged, or to `lego-tv` with `--open`");
+    println!("(and `--audio` translated to `--local-audio`).");
     println!();
     println!("subcommands:");
     println!(
-        "  tv [flags...]                    start LEGO TV (`lego-tv`) with all flags forwarded"
+        "  tv, lego-tv [flags...]           start LEGO TV (`lego-tv`) with all flags forwarded"
     );
     println!();
     println!("titles (full key or unique short name, e.g. `racers`, `chess`, `hotwheels`):");
@@ -142,7 +187,7 @@ fn flag_takes_value(flag: &str) -> bool {
 /// forwarded verbatim to the title's binary (including `--help`).
 fn parse_args(args: &[String]) -> Action {
     if let Some(first) = args.first() {
-        if first.eq_ignore_ascii_case("tv") {
+        if first.eq_ignore_ascii_case("tv") || first.eq_ignore_ascii_case("lego-tv") {
             return Action::Tv {
                 flags: args.get(1..).unwrap_or_default().to_vec(),
             };
@@ -353,10 +398,123 @@ fn format_found(found: &Found, color: bool) -> String {
     }
 }
 
-fn render_menu(statuses: &[TitleStatus], selected: Option<usize>, color: bool) -> String {
+/// Check whether `key` (with platform executable suffix) exists beside `exe_dir`
+/// or in any directory listed in `path_var`.
+fn binary_available_in(key: &str, exe_dir: Option<&Path>, path_var: Option<&OsStr>) -> bool {
+    let file_name = format!("{key}{}", std::env::consts::EXE_SUFFIX);
+    if exe_dir.is_some_and(|dir| dir.join(&file_name).is_file()) {
+        return true;
+    }
+    path_var.is_some_and(|paths| {
+        std::env::split_paths(paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| dir.join(&file_name).is_file())
+    })
+}
+
+/// Return true if the `lego-tv` binary sits beside this executable or on `PATH`.
+fn tv_binary_available() -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_var = std::env::var_os("PATH");
+    binary_available_in(TV_BINARY, exe_dir.as_deref(), path_var.as_deref())
+}
+
+/// Derive LEGO TV menu readiness from probed title statuses and binary availability.
+fn probe_tv_status(statuses: &[TitleStatus], binary_available: bool) -> TvStatus {
+    let ready_titles = statuses
+        .iter()
+        .filter(|s| matches!(s.found, Found::Runnable { .. }))
+        .count();
+    if ready_titles == 0 {
+        TvStatus::NoTitles
+    } else if !binary_available {
+        TvStatus::MissingBinary
+    } else {
+        TvStatus::Ready {
+            ready_titles,
+            total_titles: statuses.len(),
+        }
+    }
+}
+
+/// Adapt launcher flags for an interactive LEGO TV launch: ensure `--open` is
+/// present and translate `--audio` to `--local-audio` without duplicating either.
+fn tv_interactive_flags(flags: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(flags.len().checked_add(1).unwrap_or(flags.len()));
+    let mut has_open = false;
+    let mut has_local_audio = false;
+    for flag in flags {
+        if flag == "--open" {
+            if !has_open {
+                has_open = true;
+                out.push(flag.clone());
+            }
+        } else if flag == "--audio" || flag == "--local-audio" {
+            if !has_local_audio {
+                has_local_audio = true;
+                out.push("--local-audio".to_owned());
+            }
+        } else {
+            out.push(flag.clone());
+        }
+    }
+    if !has_open {
+        out.push("--open".to_owned());
+    }
+    out
+}
+
+/// Parse one line of picker input into a title index (`1..=title_count`) or
+/// LEGO TV (`t`, `tv`, `lego-tv`, or `title_count + 1`).
+fn parse_line_choice(input: &str, title_count: usize) -> Option<MenuChoice> {
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("t")
+        || trimmed.eq_ignore_ascii_case("tv")
+        || trimmed.eq_ignore_ascii_case("lego-tv")
+    {
+        return Some(MenuChoice::Tv);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) if n >= 1 && n <= title_count => n.checked_sub(1).map(MenuChoice::Title),
+        Ok(n) if title_count.checked_add(1) == Some(n) => Some(MenuChoice::Tv),
+        _ => None,
+    }
+}
+
+/// Format the aligned status badge and detail text for the LEGO TV menu row.
+fn format_tv_status(tv: &TvStatus, color: bool) -> String {
+    let (green, yellow, dim, rst) = (
+        sgr(color, GREEN_BOLD),
+        sgr(color, YELLOW),
+        sgr(color, DIM),
+        sgr(color, RESET),
+    );
+    match tv {
+        TvStatus::Ready {
+            ready_titles,
+            total_titles,
+        } => format!(
+            "{green}[ready]{rst}    {dim}browser broadcast ({ready_titles}/{total_titles} titles · opens browser){rst}"
+        ),
+        other => {
+            let reason = other.missing_reason().unwrap_or("unavailable");
+            format!("{yellow}[missing]{rst}  {dim}{reason}{rst}")
+        }
+    }
+}
+
+fn render_menu(
+    statuses: &[TitleStatus],
+    tv: &TvStatus,
+    selected: Option<usize>,
+    color: bool,
+) -> String {
     let column = statuses
         .iter()
         .map(|s| s.title.name.len())
+        .chain(std::iter::once(TV_NAME.len()))
         .max()
         .unwrap_or(0);
     let (yellow_b, white_b, yellow, dim, rst) = (
@@ -395,7 +553,42 @@ fn render_menu(statuses: &[TitleStatus], selected: Option<usize>, color: bool) -
             let _ = writeln!(out, "{note_indent}{style}{}{rst}", note.text);
         }
     }
+    if !statuses.is_empty() {
+        out.push('\n');
+    }
+    let tv_badge = format_tv_status(tv, color);
+    if selected == Some(statuses.len()) {
+        let _ = writeln!(
+            out,
+            "  {yellow_b}>{rst} {white_b}t. {TV_NAME:<column$}{rst}  {tv_badge}"
+        );
+    } else {
+        let prefix = if selected.is_some() { "    " } else { "  " };
+        let _ = writeln!(out, "{prefix}t. {TV_NAME:<column$}  {tv_badge}");
+    }
     out
+}
+
+/// Format the interactive picker footer hint with dynamic title range and `t: tv`.
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ),
+    test
+))]
+fn interactive_footer(title_count: usize, color: bool) -> String {
+    let (dim, rst) = (sgr(color, DIM), sgr(color, RESET));
+    format!(
+        "\n  {dim}up/down or j/k: move   1-{title_count}: pick   t: tv   enter: play   q/esc: quit{rst}\n"
+    )
 }
 
 /// Count visual terminal rows occupied by `content` on a `cols`-wide terminal,
@@ -440,6 +633,7 @@ fn visual_rows(content: &str, cols: usize) -> usize {
 
 fn pick_and_start(flags: &[String], color: bool) -> ExitCode {
     let statuses = probe_roster();
+    let tv = probe_tv_status(&statuses, tv_binary_available());
     print!("{}", render_banner(color));
     if !flags.is_empty() {
         let (dim, blue, rst) = (sgr(color, DIM), sgr(color, BLUE_BOLD), sgr(color, RESET));
@@ -450,7 +644,7 @@ fn pick_and_start(flags: &[String], color: bool) -> ExitCode {
         .iter()
         .position(|s| matches!(s.found, Found::Runnable { .. }));
     let Some(initial) = first_ready else {
-        print!("{}", render_menu(&statuses, None, color));
+        print!("{}", render_menu(&statuses, &tv, None, color));
         println!("\nNothing can be started yet. Rip your own discs into game-data/ first.");
         return ExitCode::FAILURE;
     };
@@ -468,11 +662,11 @@ fn pick_and_start(flags: &[String], color: bool) -> ExitCode {
             )
         )
     ))]
-    if let Some(code) = run_interactive(&statuses, initial, flags, color) {
+    if let Some(code) = run_interactive(&statuses, &tv, initial, flags, color) {
         return code;
     }
     let _ = initial;
-    run_line_mode(&statuses, flags, color)
+    run_line_mode(&statuses, &tv, flags, color)
 }
 
 #[cfg(any(
@@ -490,13 +684,15 @@ fn pick_and_start(flags: &[String], color: bool) -> ExitCode {
 ))]
 fn run_interactive(
     statuses: &[TitleStatus],
+    tv: &TvStatus,
     initial: usize,
     flags: &[String],
     color: bool,
 ) -> Option<ExitCode> {
     let guard = term::unix::RawModeGuard::enter()?;
 
-    let count = statuses.len();
+    let title_count = statuses.len();
+    let tv_index = title_count;
     let mut cursor = initial;
     let mut notice: Option<String> = None;
     let mut rendered_rows: usize = 0;
@@ -508,17 +704,15 @@ fn run_interactive(
     );
 
     enum Outcome {
-        Launch(&'static Title),
+        LaunchTitle(&'static Title),
+        LaunchTv,
         Quit,
         Interrupt,
     }
 
     let outcome = loop {
-        let mut content = render_menu(statuses, Some(cursor), color);
-        let _ = writeln!(
-            content,
-            "\n  {dim}up/down or j/k: move   1-{count}: pick   enter: play   q/esc: quit{rst}"
-        );
+        let mut content = render_menu(statuses, tv, Some(cursor), color);
+        content.push_str(&interactive_footer(title_count, color));
         if let Some(msg) = &notice {
             let _ = writeln!(content, "  {red}{msg}{rst}");
         }
@@ -540,25 +734,43 @@ fn run_interactive(
         notice = None;
         match key {
             term::Key::Up => {
-                cursor = if cursor == 0 { count - 1 } else { cursor - 1 };
+                cursor = cursor.checked_sub(1).unwrap_or(tv_index);
             }
             term::Key::Down => {
-                cursor = (cursor + 1) % count;
+                cursor = cursor
+                    .checked_add(1)
+                    .filter(|&next| next <= tv_index)
+                    .unwrap_or(0);
             }
-            term::Key::Enter | term::Key::Digit(_) => {
-                if let term::Key::Digit(idx) = key {
-                    if idx >= count {
-                        continue;
+            term::Key::Enter | term::Key::Digit(_) | term::Key::Tv => {
+                match key {
+                    term::Key::Digit(idx) => {
+                        if idx >= title_count {
+                            continue;
+                        }
+                        cursor = idx;
                     }
-                    cursor = idx;
+                    term::Key::Tv => {
+                        cursor = tv_index;
+                    }
+                    _ => {}
                 }
-                match &statuses[cursor].found {
-                    Found::Runnable { .. } => break Outcome::Launch(statuses[cursor].title),
-                    other => {
-                        notice = Some(format!(
-                            "{} cannot be started: {other}",
-                            statuses[cursor].title.name
-                        ));
+                if cursor == tv_index {
+                    match tv.missing_reason() {
+                        None => break Outcome::LaunchTv,
+                        Some(reason) => {
+                            notice = Some(format!("{TV_NAME} cannot be started: {reason}"));
+                        }
+                    }
+                } else if let Some(chosen) = statuses.get(cursor) {
+                    match &chosen.found {
+                        Found::Runnable { .. } => {
+                            break Outcome::LaunchTitle(chosen.title);
+                        }
+                        other => {
+                            notice =
+                                Some(format!("{} cannot be started: {other}", chosen.title.name));
+                        }
                     }
                 }
             }
@@ -569,11 +781,11 @@ fn run_interactive(
     };
 
     // Restore terminal mode and cursor visibility before printing launch output
-    // or spawning the title binary.
+    // or spawning the chosen binary.
     drop(guard);
 
     match outcome {
-        Outcome::Launch(entry) => {
+        Outcome::LaunchTitle(entry) => {
             if flags.is_empty() {
                 println!("\n  {bold}Launching {}...{rst}", entry.name);
             } else {
@@ -585,40 +797,67 @@ fn run_interactive(
             }
             Some(start(entry.key, flags))
         }
+        Outcome::LaunchTv => {
+            let tv_flags = tv_interactive_flags(flags);
+            println!(
+                "\n  {bold}Launching {TV_NAME}{rst} {dim}({}){rst}...",
+                tv_flags.join(" ")
+            );
+            Some(start(TV_BINARY, &tv_flags))
+        }
         Outcome::Quit => Some(ExitCode::SUCCESS),
         Outcome::Interrupt => Some(ExitCode::from(130)),
     }
 }
 
-fn run_line_mode(statuses: &[TitleStatus], flags: &[String], color: bool) -> ExitCode {
-    print!("{}", render_menu(statuses, None, color));
-    print!("\nWhich one? ");
+fn run_line_mode(
+    statuses: &[TitleStatus],
+    tv: &TvStatus,
+    flags: &[String],
+    color: bool,
+) -> ExitCode {
+    print!("{}", render_menu(statuses, tv, None, color));
+    print!("\nWhich one (1-{} or t)? ", statuses.len());
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     if std::io::stdin().lock().read_line(&mut line).is_err() {
         return ExitCode::FAILURE;
     }
-    let choice: usize = match line.trim().parse::<usize>() {
-        Ok(n) if n >= 1 && n <= statuses.len() => n - 1,
-        _ => {
-            eprintln!("lego-legacy: not one of the numbers above");
-            return ExitCode::FAILURE;
+    match parse_line_choice(&line, statuses.len()) {
+        Some(MenuChoice::Title(choice)) => {
+            let Some(chosen) = statuses.get(choice) else {
+                eprintln!("lego-legacy: not one of the choices above");
+                return ExitCode::FAILURE;
+            };
+            match &chosen.found {
+                Found::Runnable { .. } => start(chosen.title.key, flags),
+                other => {
+                    eprintln!(
+                        "lego-legacy: {} cannot be started: {other}",
+                        chosen.title.name
+                    );
+                    ExitCode::FAILURE
+                }
+            }
         }
-    };
-    let chosen = &statuses[choice];
-    match &chosen.found {
-        Found::Runnable { .. } => start(chosen.title.key, flags),
-        other => {
-            eprintln!(
-                "lego-legacy: {} cannot be started: {other}",
-                chosen.title.name
-            );
+        Some(MenuChoice::Tv) => match tv.missing_reason() {
+            None => {
+                let tv_flags = tv_interactive_flags(flags);
+                start(TV_BINARY, &tv_flags)
+            }
+            Some(reason) => {
+                eprintln!("lego-legacy: {TV_NAME} cannot be started: {reason}");
+                ExitCode::FAILURE
+            }
+        },
+        None => {
+            eprintln!("lego-legacy: not one of the choices above");
             ExitCode::FAILURE
         }
     }
 }
 
-/// Start a title's own binary, passing on whatever we were given.
+/// Start a sibling binary (a title executable or `lego-tv`), passing on the given flags.
 fn start(key: &str, flags: &[String]) -> ExitCode {
     // The title's binary sits beside this one, which is where cargo puts it
     // and where an install would too; on Windows it is `<title>.exe` (#107).
@@ -628,7 +867,7 @@ fn start(key: &str, flags: &[String]) -> ExitCode {
     });
     let program = match beside {
         Some(path) if path.is_file() => path,
-        _ => std::path::PathBuf::from(key),
+        _ => PathBuf::from(key),
     };
     match Command::new(&program).args(flags).status() {
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
@@ -842,10 +1081,164 @@ mod tests {
                 ]),
             }
         );
+        assert_eq!(parse_args(&s(&["lego-tv"])), Action::Tv { flags: vec![] });
+        assert_eq!(
+            parse_args(&s(&["LEGO-TV", "--open", "--channel", "shuffle"])),
+            Action::Tv {
+                flags: s(&["--open", "--channel", "shuffle"]),
+            }
+        );
         assert_eq!(
             resolve_title("tv").map(|e| e.key),
             Err(TitleError::Unknown("tv".to_owned()))
         );
+        assert_eq!(
+            resolve_title("lego-tv").map(|e| e.key),
+            Err(TitleError::Unknown("lego-tv".to_owned()))
+        );
+    }
+
+    #[test]
+    fn tv_interactive_flags_adds_open_and_translates_audio() {
+        assert_eq!(tv_interactive_flags(&s(&[])), s(&["--open"]));
+        assert_eq!(tv_interactive_flags(&s(&["--open"])), s(&["--open"]));
+        assert_eq!(
+            tv_interactive_flags(&s(&["--audio"])),
+            s(&["--local-audio", "--open"])
+        );
+        assert_eq!(
+            tv_interactive_flags(&s(&["--audio", "--open"])),
+            s(&["--local-audio", "--open"])
+        );
+        assert_eq!(
+            tv_interactive_flags(&s(&["--local-audio", "--audio"])),
+            s(&["--local-audio", "--open"])
+        );
+        assert_eq!(
+            tv_interactive_flags(&s(&["--audio", "--local-audio"])),
+            s(&["--local-audio", "--open"])
+        );
+        assert_eq!(
+            tv_interactive_flags(&s(&["--channel", "shuffle", "--audio"])),
+            s(&["--channel", "shuffle", "--local-audio", "--open"])
+        );
+    }
+
+    #[test]
+    fn parse_line_choice_handles_titles_tv_aliases_and_boundaries() {
+        assert_eq!(parse_line_choice("0", 9), None);
+        assert_eq!(parse_line_choice("1", 9), Some(MenuChoice::Title(0)));
+        assert_eq!(parse_line_choice("9", 9), Some(MenuChoice::Title(8)));
+        assert_eq!(parse_line_choice("10", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("11", 9), None);
+        assert_eq!(parse_line_choice("t", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("T", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("tv", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("TV", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("  lego-tv\n", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("LEGO-TV", 9), Some(MenuChoice::Tv));
+        assert_eq!(parse_line_choice("", 9), None);
+        assert_eq!(parse_line_choice("nope", 9), None);
+        assert_eq!(parse_line_choice("1", 0), Some(MenuChoice::Tv));
+        assert_eq!(
+            parse_line_choice("1", usize::MAX),
+            Some(MenuChoice::Title(0))
+        );
+    }
+
+    #[test]
+    fn probe_tv_status_and_binary_lookup_report_exact_readiness() {
+        let ready_statuses = vec![
+            TitleStatus {
+                title: &lego_legacy_catalog::ROCK_RAIDERS,
+                found: Found::Runnable {
+                    pressing: "masterpiece-rock-raiders".to_owned(),
+                },
+                notes: vec![],
+            },
+            TitleStatus {
+                title: &lego_legacy_catalog::LEGO_CHESS,
+                found: Found::Absent {
+                    looked_at: "game-data/chess/masterpiece-chess/masterpiece-chess.iso".to_owned(),
+                },
+                notes: vec![],
+            },
+        ];
+        assert_eq!(
+            probe_tv_status(&ready_statuses, true),
+            TvStatus::Ready {
+                ready_titles: 1,
+                total_titles: 2,
+            }
+        );
+        assert_eq!(
+            probe_tv_status(&ready_statuses, false),
+            TvStatus::MissingBinary
+        );
+        assert_eq!(
+            probe_tv_status(&ready_statuses[1..], true),
+            TvStatus::NoTitles
+        );
+        assert_eq!(
+            probe_tv_status(&ready_statuses[1..], false),
+            TvStatus::NoTitles
+        );
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let parent = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let Some(parent) = parent else {
+            panic!("current_exe has no parent directory");
+        };
+        let base =
+            TempDirGuard(parent.join(format!("launcher-tv-bin-test-{}", std::process::id())));
+        let exe_dir = base.0.join("exe");
+        let path_dir = base.0.join("path");
+        let _ = std::fs::remove_dir_all(&base.0);
+        let created_exe = std::fs::create_dir_all(&exe_dir);
+        let created_path = std::fs::create_dir_all(&path_dir);
+        assert!(created_exe.is_ok() && created_path.is_ok());
+
+        let bin_name = format!("{TV_BINARY}{}", std::env::consts::EXE_SUFFIX);
+        let path_var = std::env::join_paths([&path_dir]).ok();
+        assert!(!binary_available_in(
+            TV_BINARY,
+            Some(&exe_dir),
+            path_var.as_deref()
+        ));
+        assert!(!binary_available_in(TV_BINARY, None, Some(OsStr::new(""))));
+
+        let wrote_path_bin = std::fs::write(path_dir.join(&bin_name), b"stub");
+        assert!(wrote_path_bin.is_ok());
+        assert!(binary_available_in(
+            TV_BINARY,
+            Some(&exe_dir),
+            path_var.as_deref()
+        ));
+
+        let wrote_exe_bin = std::fs::write(exe_dir.join(&bin_name), b"stub");
+        assert!(wrote_exe_bin.is_ok());
+        assert!(binary_available_in(TV_BINARY, Some(&exe_dir), None));
+    }
+
+    #[test]
+    fn interactive_footer_lists_title_range_and_tv_hotkey() {
+        let plain = interactive_footer(9, false);
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("1-9: pick"));
+        assert!(plain.contains("t: tv"));
+        assert!(plain.contains("enter: play"));
+        assert!(plain.contains("q/esc: quit"));
+
+        let colored = interactive_footer(9, true);
+        assert_eq!(strip_ansi(&colored), plain);
     }
 
     #[test]
@@ -898,16 +1291,52 @@ mod tests {
             },
         ];
 
-        let plain = render_menu(&statuses, Some(0), false);
+        let tv_ready = TvStatus::Ready {
+            ready_titles: 1,
+            total_titles: 2,
+        };
+        let plain = render_menu(&statuses, &tv_ready, Some(0), false);
         assert!(!plain.contains('\x1b'));
         assert!(plain.contains("> 1. LEGO Rock Raiders"));
+        assert!(plain.contains("    t. LEGO TV"));
+        assert!(plain.contains("[ready]    browser broadcast (1/2 titles · opens browser)"));
         assert!(plain.contains("[ready]"));
         assert!(plain.contains("[missing]"));
         assert!(plain.contains("music: rock-raiders (Red Book)"));
         assert!(plain.contains("music: needs GM16.DLS (no rip)"));
 
-        let colored = render_menu(&statuses, Some(0), true);
+        let title_badge_col = plain
+            .lines()
+            .find(|l| l.contains("1. LEGO Rock Raiders"))
+            .and_then(|l| l.find("[ready]"));
+        let tv_badge_col = plain
+            .lines()
+            .find(|l| l.contains("t. LEGO TV"))
+            .and_then(|l| l.find("[ready]"));
+        assert_eq!(title_badge_col, tv_badge_col);
+        assert!(title_badge_col.is_some());
+
+        let colored = render_menu(&statuses, &tv_ready, Some(0), true);
         assert_eq!(strip_ansi(&colored), plain);
+
+        let tv_selected_plain = render_menu(&statuses, &tv_ready, Some(2), false);
+        assert!(tv_selected_plain.contains("  > t. LEGO TV"));
+        assert!(tv_selected_plain.contains("    1. LEGO Rock Raiders"));
+        let tv_selected_colored = render_menu(&statuses, &tv_ready, Some(2), true);
+        assert_eq!(strip_ansi(&tv_selected_colored), tv_selected_plain);
+
+        let tv_no_titles_plain = render_menu(&statuses, &TvStatus::NoTitles, None, false);
+        assert!(tv_no_titles_plain.contains("  t. LEGO TV"));
+        assert!(tv_no_titles_plain.contains("[missing]  no discs ripped yet"));
+        let tv_no_titles_colored = render_menu(&statuses, &TvStatus::NoTitles, None, true);
+        assert_eq!(strip_ansi(&tv_no_titles_colored), tv_no_titles_plain);
+
+        let tv_missing_bin_plain = render_menu(&statuses, &TvStatus::MissingBinary, Some(2), false);
+        assert!(tv_missing_bin_plain.contains("  > t. LEGO TV"));
+        assert!(tv_missing_bin_plain.contains("[missing]  lego-tv binary not found"));
+        let tv_missing_bin_colored =
+            render_menu(&statuses, &TvStatus::MissingBinary, Some(2), true);
+        assert_eq!(strip_ansi(&tv_missing_bin_colored), tv_missing_bin_plain);
     }
 
     #[test]
