@@ -633,9 +633,9 @@ html, body {
   const tvRoot = document.getElementById('tvRoot');
   const stageArea = document.getElementById('stageArea');
   const viewport = document.getElementById('viewport');
-  const stage = document.getElementById('stage');
+  let stage = document.getElementById('stage');
   const overlay = document.getElementById('overlay');
-  const stageCtx = stage.getContext('2d');
+  let stageCtx = null;
   const ovCtx = overlay.getContext('2d');
   const inputStrip = document.getElementById('inputStrip');
   const tuningOverlay = document.getElementById('tuningOverlay');
@@ -676,17 +676,52 @@ html, body {
   const btnReleaseAgent = document.getElementById('btnReleaseAgent');
   const toastEl = document.getElementById('toast');
 
-  // Offscreen canvas strictly for extracting RGBA pixels from PNG keyframes
-  const decodeCanvas = document.createElement('canvas');
-  const decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
-
-  // WASM exports & zero-copy ImageData view cache
+  // WASM exports, WebGPU primary renderer, and 2D Canvas zero-copy ImageData fallback
   let wasm = null;
+  let renderBackend = '2d'; // 'webgpu' | '2d'
+  let gpuDevice = null;
+  let gpuCtx = null;
+  let gpuPipeline = null;
+  let gpuSampler = null;
+  let gpuTexture = null;
+  let gpuBindGroup = null;
+  let gpuTexW = 0;
+  let gpuTexH = 0;
+  let gpuRecovering = false;
   let fbImageData = null;
   let fbViewMemBuf = null;
   let fbViewPtr = 0;
   let fbViewW = 0;
   let fbViewH = 0;
+  let videoEpoch = 0;
+  let hasRenderedFrame = false;
+  let fallbackFrameTimer = null;
+
+  const WEBGPU_WGSL = [
+    'struct VsOut {',
+    '  @builtin(position) pos: vec4<f32>,',
+    '  @location(0) uv: vec2<f32>,',
+    '};',
+    '@vertex',
+    'fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {',
+    '  var positions = array<vec2<f32>, 3>(',
+    '    vec2<f32>(-1.0, -1.0),',
+    '    vec2<f32>(3.0, -1.0),',
+    '    vec2<f32>(-1.0, 3.0),',
+    '  );',
+    '  let p = positions[idx];',
+    '  var out: VsOut;',
+    '  out.pos = vec4<f32>(p, 0.0, 1.0);',
+    '  out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);',
+    '  return out;',
+    '}',
+    '@group(0) @binding(0) var frame_sampler: sampler;',
+    '@group(0) @binding(1) var frame_tex: texture_2d<f32>;',
+    '@fragment',
+    'fn fs_main(in: VsOut) -> @location(0) vec4<f32> {',
+    '  return textureSample(frame_tex, frame_sampler, in.uv);',
+    '}'
+  ].join('\n');
 
   // TV & child state
   let tvStatus = null;
@@ -815,17 +850,214 @@ html, body {
 
   function ensureCanvasSize(w, h) {
     if (w <= 0 || h <= 0) return;
-    if (stage.width !== w || stage.height !== h) {
+    if (
+      frameW !== w ||
+      frameH !== h ||
+      stage.width !== w ||
+      stage.height !== h ||
+      overlay.width !== w ||
+      overlay.height !== h
+    ) {
       frameW = w;
       frameH = h;
       stage.width = w;
       stage.height = h;
       overlay.width = w;
       overlay.height = h;
-      decodeCanvas.width = w;
-      decodeCanvas.height = h;
       fitViewport();
     }
+  }
+
+  function backendLabel() {
+    return renderBackend === 'webgpu' ? 'WebGPU' : '2D';
+  }
+
+  function destroyGpuResources() {
+    if (gpuTexture) {
+      try { gpuTexture.destroy(); } catch (_) {}
+    }
+    gpuTexture = null;
+    gpuBindGroup = null;
+    gpuTexW = 0;
+    gpuTexH = 0;
+    gpuPipeline = null;
+    gpuSampler = null;
+    gpuCtx = null;
+    gpuDevice = null;
+  }
+
+  async function initWebGpu() {
+    if (typeof navigator === 'undefined' || !navigator.gpu || typeof navigator.gpu.requestAdapter !== 'function') {
+      return false;
+    }
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) return false;
+      const device = await adapter.requestDevice();
+      if (!device) return false;
+      // Only lock <canvas id="stage"> to WebGPU after adapter & device succeed so 2D fallback remains usable.
+      const ctx = stage.getContext('webgpu');
+      if (!ctx) return false;
+      const format = typeof navigator.gpu.getPreferredCanvasFormat === 'function'
+        ? navigator.gpu.getPreferredCanvasFormat()
+        : 'bgra8unorm';
+      ctx.configure({ device, format, alphaMode: 'opaque' });
+      const shaderModule = device.createShaderModule({ code: WEBGPU_WGSL });
+      const sampler = device.createSampler({
+        magFilter: 'nearest',
+        minFilter: 'nearest',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge'
+      });
+      const pipeline = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: shaderModule, entryPoint: 'vs_main' },
+        fragment: { module: shaderModule, entryPoint: 'fs_main', targets: [{ format }] },
+        primitive: { topology: 'triangle-list' }
+      });
+      gpuDevice = device;
+      gpuCtx = ctx;
+      gpuSampler = sampler;
+      gpuPipeline = pipeline;
+      gpuTexture = null;
+      gpuBindGroup = null;
+      gpuTexW = 0;
+      gpuTexH = 0;
+      stageCtx = null;
+      renderBackend = 'webgpu';
+
+      if (device.lost && typeof device.lost.then === 'function') {
+        device.lost.then(info => {
+          if (gpuDevice !== device) return;
+          destroyGpuResources();
+          if (info && info.reason === 'destroyed') return;
+          recoverRendererAfterDeviceLoss();
+        });
+      }
+      return true;
+    } catch (_) {
+      destroyGpuResources();
+      return false;
+    }
+  }
+
+  function enable2dFallback() {
+    destroyGpuResources();
+    let ctx2d = stage.getContext('2d');
+    if (!ctx2d) {
+      // Canvas was previously locked to WebGPU: replace element so 2D context acquisition succeeds.
+      const fresh = document.createElement('canvas');
+      fresh.id = 'stage';
+      fresh.width = frameW;
+      fresh.height = frameH;
+      fresh.tabIndex = 0;
+      stage.replaceWith(fresh);
+      stage = fresh;
+      bindStageListeners(stage);
+      if (tvMode === 'human') stage.focus();
+      ctx2d = stage.getContext('2d');
+    }
+    stageCtx = ctx2d;
+    renderBackend = '2d';
+  }
+
+  async function initRenderer() {
+    if (await initWebGpu()) return;
+    enable2dFallback();
+  }
+
+  async function recoverRendererAfterDeviceLoss() {
+    if (gpuRecovering) return;
+    gpuRecovering = true;
+    try {
+      if (!(await initWebGpu())) {
+        enable2dFallback();
+      }
+      updateWasmChipTelemetry();
+      if (wasm && hasRenderedFrame) {
+        const w = wasm.video_frame_width();
+        const h = wasm.video_frame_height();
+        if (w > 0 && h > 0) presentWasmFrame(w, h);
+      }
+    } finally {
+      gpuRecovering = false;
+    }
+  }
+
+  function ensureGpuTexture(w, h) {
+    if (gpuTexture && gpuTexW === w && gpuTexH === h) return;
+    if (gpuTexture) {
+      try { gpuTexture.destroy(); } catch (_) {}
+    }
+    const usage = typeof GPUTextureUsage !== 'undefined'
+      ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST)
+      : 0x06;
+    gpuTexture = gpuDevice.createTexture({
+      size: { width: w, height: h, depthOrArrayLayers: 1 },
+      format: 'rgba8unorm',
+      usage
+    });
+    gpuBindGroup = gpuDevice.createBindGroup({
+      layout: gpuPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: gpuSampler },
+        { binding: 1, resource: gpuTexture.createView() }
+      ]
+    });
+    gpuTexW = w;
+    gpuTexH = h;
+  }
+
+  function renderFrameWebGpu(w, h) {
+    if (!gpuDevice || !gpuCtx || !gpuPipeline || !gpuSampler) return false;
+    try {
+      ensureGpuTexture(w, h);
+      const ptr = wasm.video_framebuffer_ptr() >>> 0;
+      const pixels = new Uint8Array(wasm.memory.buffer, ptr, w * h * 4);
+      gpuDevice.queue.writeTexture(
+        { texture: gpuTexture },
+        pixels,
+        { bytesPerRow: w * 4, rowsPerImage: h },
+        { width: w, height: h, depthOrArrayLayers: 1 }
+      );
+      const encoder = gpuDevice.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: gpuCtx.getCurrentTexture().createView(),
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store'
+        }]
+      });
+      pass.setPipeline(gpuPipeline);
+      pass.setBindGroup(0, gpuBindGroup);
+      pass.draw(3, 1, 0, 0);
+      pass.end();
+      gpuDevice.queue.submit([encoder.finish()]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearFallbackFrameTimer() {
+    clearTimeout(fallbackFrameTimer);
+    fallbackFrameTimer = null;
+  }
+
+  function presentWasmFrame(w, h) {
+    ensureCanvasSize(w, h);
+    if (renderBackend === 'webgpu') {
+      if (!renderFrameWebGpu(w, h)) return false;
+    } else if (stageCtx) {
+      stageCtx.putImageData(getWasmImageData(w, h), 0, 0);
+    } else {
+      return false;
+    }
+    hasRenderedFrame = true;
+    clearFallbackFrameTimer();
+    tuningOverlay.classList.remove('visible');
+    return true;
   }
 
   function syncCursorVisibility() {
@@ -838,6 +1070,17 @@ html, body {
     viewport.classList.toggle('hide-cursor', hide);
   }
 
+  function updateWasmChipTelemetry() {
+    if (!wasm) return;
+    if (hasRenderedFrame) {
+      const fps = (wasm.video_fps_x10() / 10).toFixed(1);
+      const kbps = wasm.video_kbps();
+      wasmChip.textContent = 'WASM • ' + backendLabel() + ' • ' + fps + ' fps • Δ ' + kbps + ' KB/s';
+    } else {
+      wasmChip.textContent = 'WASM • ' + backendLabel() + ' • ready';
+    }
+  }
+
   function syncWasmPointerAndTelemetry() {
     if (!wasm) return;
     if (wasm.video_has_pointer() !== 0) {
@@ -847,109 +1090,63 @@ html, body {
       wsPointerLocked = true;
       syncCursorVisibility();
     }
-    const fps = (wasm.video_fps_x10() / 10).toFixed(1);
-    const kbps = wasm.video_kbps();
-    wasmChip.textContent = 'WASM • ' + fps + ' fps • Δ ' + kbps + ' KB/s';
+    updateWasmChipTelemetry();
   }
 
-  function decodePngBlob(bytes) {
-    const blob = new Blob([bytes], { type: 'image/png' });
-    if (typeof createImageBitmap === 'function') {
-      return createImageBitmap(blob).then(bmp => ({ bmp, close: () => bmp.close() }));
-    }
-    return new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => resolve({ bmp: img, close: () => URL.revokeObjectURL(url) });
-      img.onerror = err => { URL.revokeObjectURL(url); reject(err); };
-      img.src = url;
-    });
-  }
-
-  // Serialized WS video frame queue (deltas run synchronously in WASM with 0 await)
-  const MAX_QUEUED_DELTAS = 12;
-  const frameQueue = [];
-  let drainingFrames = false;
-  let videoEpoch = 0;
-  let awaitingKeyframe = true;
-
-  function enqueueVideoFrame(arrayBuf) {
+  // Synchronous WS video frame decode (PNG keyframes & XOR-RLE deltas run 100% inside WASM)
+  function handleVideoFrame(arrayBuf) {
     if (!wasm || arrayBuf.byteLength < 9) return;
-    const flags = new DataView(arrayBuf).getUint8(0);
-    const kind = flags & 0x0f;
-    if (kind === 0) {
-      frameQueue.length = 0;
-      awaitingKeyframe = false;
-    } else {
-      if (awaitingKeyframe) return;
-      if (frameQueue.length >= MAX_QUEUED_DELTAS) {
-        // Backpressure dropped a delta: invalidate chain until the next keyframe so
-        // post-gap deltas can never corrupt the XOR framebuffer.
-        awaitingKeyframe = true;
-        frameQueue.length = 0;
-        wasm.video_reset();
-        return;
+    const len = arrayBuf.byteLength;
+    const inPtr = wasm.video_input_reserve(len) >>> 0;
+    new Uint8Array(wasm.memory.buffer, inPtr, len).set(new Uint8Array(arrayBuf));
+    const rc = wasm.video_process_frame(len, performance.now());
+    if (rc === 0 || rc === 1) {
+      const w = wasm.video_frame_width();
+      const h = wasm.video_frame_height();
+      if (w > 0 && h > 0) {
+        presentWasmFrame(w, h);
+        syncWasmPointerAndTelemetry();
       }
     }
-    frameQueue.push(arrayBuf);
-    if (!drainingFrames) drainVideoQueue();
   }
 
-  async function drainVideoQueue() {
-    drainingFrames = true;
-    while (frameQueue.length > 0) {
-      const epoch = videoEpoch;
-      const buf = frameQueue.shift();
-      const len = buf.byteLength;
-      const inPtr = wasm.video_input_reserve(len) >>> 0;
-      new Uint8Array(wasm.memory.buffer, inPtr, len).set(new Uint8Array(buf));
-      const rc = wasm.video_process_frame(len, performance.now());
+  // Snapshot fallback for paused Agent Stage / static title screens when no WS frame arrives
+  function scheduleFallbackFrameFetch(epoch) {
+    clearFallbackFrameTimer();
+    fallbackFrameTimer = setTimeout(() => {
+      fallbackFrameTimer = null;
+      fetchFallbackFrame(epoch);
+    }, 450);
+  }
 
-      if (rc === 1) {
-        // Fast path: XOR-RLE delta applied in-place inside WASM linear memory!
-        const w = wasm.video_frame_width();
-        const h = wasm.video_frame_height();
-        if (w > 0 && h > 0) {
-          ensureCanvasSize(w, h);
-          stageCtx.putImageData(getWasmImageData(w, h), 0, 0);
-          tuningOverlay.classList.remove('visible');
-          syncWasmPointerAndTelemetry();
-        }
-      } else if (rc === 0) {
-        // PNG keyframe: extract payload bytes and decode bitmap
-        const w = wasm.video_pending_width();
-        const h = wasm.video_pending_height();
-        const pPtr = wasm.video_payload_ptr() >>> 0;
-        const pLen = wasm.video_payload_len();
-        const pngCopy = new Uint8Array(wasm.memory.buffer, pPtr, pLen).slice();
-        try {
-          const decoded = await decodePngBlob(pngCopy);
-          if (epoch !== videoEpoch) {
-            decoded.close();
-            continue;
-          }
-          ensureCanvasSize(w, h);
-          decodeCtx.drawImage(decoded.bmp, 0, 0, w, h);
-          decoded.close();
-          const rgba = decodeCtx.getImageData(0, 0, w, h).data;
-          const fbPtr = wasm.video_framebuffer_reserve(w, h) >>> 0;
-          if (fbPtr !== 0) {
-            new Uint8Array(wasm.memory.buffer, fbPtr, rgba.byteLength).set(rgba);
-            if (wasm.video_commit_keyframe(w, h) === 0) {
-              stageCtx.putImageData(getWasmImageData(w, h), 0, 0);
-              tuningOverlay.classList.remove('visible');
+  async function fetchFallbackFrame(epoch) {
+    if (epoch !== videoEpoch || !wasm || !tuningOverlay.classList.contains('visible')) return;
+    try {
+      const res = await fetch('/api/frame.png', { cache: 'no-store' });
+      if (epoch !== videoEpoch || !tuningOverlay.classList.contains('visible')) return;
+      if (res.ok) {
+        const raw = await res.arrayBuffer();
+        if (epoch !== videoEpoch || !wasm || !tuningOverlay.classList.contains('visible')) return;
+        const len = raw.byteLength;
+        if (len > 0) {
+          const inPtr = wasm.video_input_reserve(len) >>> 0;
+          new Uint8Array(wasm.memory.buffer, inPtr, len).set(new Uint8Array(raw));
+          if (wasm.video_decode_png_raw(len) === 0) {
+            const w = wasm.video_frame_width();
+            const h = wasm.video_frame_height();
+            if (w > 0 && h > 0 && presentWasmFrame(w, h)) {
               syncWasmPointerAndTelemetry();
+              return;
             }
           }
-        } catch (_) {
-          // Failed/interrupted PNG decode: WASM already cleared has_keyframe; latch
-          // awaitingKeyframe so subsequent deltas wait for the next clean keyframe.
-          awaitingKeyframe = true;
-          frameQueue.length = 0;
         }
       }
+    } catch (_) {
+      // Child may still be starting; retry below while overlay remains visible.
     }
-    drainingFrames = false;
+    if (epoch === videoEpoch && tuningOverlay.classList.contains('visible')) {
+      scheduleFallbackFrameFetch(epoch);
+    }
   }
 
   // Persistent Video WebSocket (/api/stream?fps=60)
@@ -972,17 +1169,18 @@ html, body {
     videoWs = ws;
     ws.onopen = () => setStreamChip('ok', 'LIVE 60Hz');
     ws.onmessage = ev => {
-      if (ev.data instanceof ArrayBuffer) enqueueVideoFrame(ev.data);
+      if (ev.data instanceof ArrayBuffer) handleVideoFrame(ev.data);
     };
     ws.onerror = () => setStreamChip('err', 'WS ERR');
     ws.onclose = () => {
       if (videoWs !== ws) return;
       videoWs = null;
       videoEpoch++;
-      frameQueue.length = 0;
       wsPointerLocked = false;
-      awaitingKeyframe = true;
       if (wasm) wasm.video_reset();
+      if (tuningOverlay.classList.contains('visible')) {
+        scheduleFallbackFrameFetch(videoEpoch);
+      }
       setStreamChip('err', 'RETRY…');
       videoRetryTimer = setTimeout(connectVideoWs, 1000);
     };
@@ -1192,6 +1390,14 @@ html, body {
     } catch (_) {}
   }
 
+  function updateTuningOverlayText(st) {
+    const np = st.now_playing;
+    tuningTitle.textContent = np ? (np.title_name || np.title) : 'LEGO TV';
+    tuningSub.textContent = np
+      ? (np.route ? ('Route: ' + np.route) : (tvMode === 'agent' ? 'Agent Live Stage' : 'Free Play'))
+      : 'Tuning next channel…';
+  }
+
   function applyTvStatus(st) {
     if (!st || !st.ok) return;
     tvStatus = st;
@@ -1199,28 +1405,34 @@ html, body {
     tvMode = st.mode || 'script';
     agentClaimed = Boolean(st.agent_claimed);
 
-    // Handle channel / generation switch without reloading the page
+    // Handle initial generation sync and channel switches without reloading the page
     if (typeof st.generation === 'number' && st.generation !== currentGeneration) {
+      const isInitialGeneration = currentGeneration === -1;
       currentGeneration = st.generation;
-      videoEpoch++;
-      frameQueue.length = 0;
-      awaitingKeyframe = true;
-      wsPointerLocked = false;
       lastFeedSeq = 0;
       clearDragState();
       cancelPendingMove();
       resetChildMetaDefaults();
-      if (wasm) wasm.video_reset();
-      resetAudioPlayback();
-
-      const np = st.now_playing;
-      tuningTitle.textContent = np ? (np.title_name || np.title) : 'LEGO TV';
-      tuningSub.textContent = np
-        ? (np.route ? ('Route: ' + np.route) : (tvMode === 'agent' ? 'Agent Live Stage' : 'Free Play'))
-        : 'Tuning next channel…';
-      tuningOverlay.classList.add('visible');
       fetchChildMeta();
       if (tvPlaylist) renderChannelGuide();
+
+      if (isInitialGeneration) {
+        // WS keyframe may already have rendered before SSE/status caught up: preserve it!
+        if (!hasRenderedFrame) {
+          updateTuningOverlayText(st);
+          tuningOverlay.classList.add('visible');
+          scheduleFallbackFrameFetch(videoEpoch);
+        }
+      } else {
+        videoEpoch++;
+        wsPointerLocked = false;
+        hasRenderedFrame = false;
+        if (wasm) wasm.video_reset();
+        resetAudioPlayback();
+        updateTuningOverlayText(st);
+        tuningOverlay.classList.add('visible');
+        scheduleFallbackFrameFetch(videoEpoch);
+      }
     }
 
     // Mode pill & stage border
@@ -1617,44 +1829,47 @@ html, body {
     enqueueAct({ action: 'move', x, y, glide_flips: 1, source: 'human', wait: false, auto_step: false });
   }
 
-  stage.addEventListener('contextmenu', ev => { if (tvMode === 'human') ev.preventDefault(); });
-  stage.addEventListener('pointerleave', () => {
-    cancelPendingMove();
-    coordReadout.textContent = frameW + '×' + frameH;
-  });
-  stage.addEventListener('pointerdown', ev => {
-    if (tvMode !== 'human') return;
-    ev.preventDefault();
-    cancelPendingMove();
-    stage.focus();
-    const [x, y] = mapStageCoords(ev);
-    const button = ev.button === 2 ? 'right' : 'left';
-    dragStart = { x, y, button };
-    localMouseBtn = button === 'right' ? 'RMB' : 'LMB';
-    renderInputStrip();
-    spawnRipple(x, y, '#f5c518');
-  });
-  stage.addEventListener('pointermove', ev => {
-    const [x, y] = mapStageCoords(ev);
-    coordReadout.textContent = frameW + '×' + frameH + ' · (' + x + ',' + y + ')';
-    if (tvMode !== 'human' || dragStart) return;
-    const elapsed = performance.now() - lastMoveSent;
-    if (elapsed >= 65) {
+  function bindStageListeners(el) {
+    el.addEventListener('contextmenu', ev => { if (tvMode === 'human') ev.preventDefault(); });
+    el.addEventListener('pointerleave', () => {
       cancelPendingMove();
-      sendHumanMove(x, y);
-    } else {
-      pendingMove = [x, y];
-      if (!moveTimer) {
-        moveTimer = setTimeout(() => {
-          moveTimer = null;
-          if (tvMode !== 'human' || dragStart || !pendingMove) return;
-          const [px, py] = pendingMove;
-          pendingMove = null;
-          sendHumanMove(px, py);
-        }, 65 - elapsed);
+      coordReadout.textContent = frameW + '×' + frameH;
+    });
+    el.addEventListener('pointerdown', ev => {
+      if (tvMode !== 'human') return;
+      ev.preventDefault();
+      cancelPendingMove();
+      stage.focus();
+      const [x, y] = mapStageCoords(ev);
+      const button = ev.button === 2 ? 'right' : 'left';
+      dragStart = { x, y, button };
+      localMouseBtn = button === 'right' ? 'RMB' : 'LMB';
+      renderInputStrip();
+      spawnRipple(x, y, '#f5c518');
+    });
+    el.addEventListener('pointermove', ev => {
+      const [x, y] = mapStageCoords(ev);
+      coordReadout.textContent = frameW + '×' + frameH + ' · (' + x + ',' + y + ')';
+      if (tvMode !== 'human' || dragStart) return;
+      const elapsed = performance.now() - lastMoveSent;
+      if (elapsed >= 65) {
+        cancelPendingMove();
+        sendHumanMove(x, y);
+      } else {
+        pendingMove = [x, y];
+        if (!moveTimer) {
+          moveTimer = setTimeout(() => {
+            moveTimer = null;
+            if (tvMode !== 'human' || dragStart || !pendingMove) return;
+            const [px, py] = pendingMove;
+            pendingMove = null;
+            sendHumanMove(px, py);
+          }, 65 - elapsed);
+        }
       }
-    }
-  });
+    });
+  }
+  bindStageListeners(stage);
   window.addEventListener('pointerup', ev => {
     if (!dragStart) return;
     const start = dragStart;
@@ -1832,14 +2047,16 @@ html, body {
 
   // Boot WASM module first, then open persistent SSE + WebSocket streams
   async function loadWasm() {
-    const resp = fetch('/tv.wasm', { cache: 'no-cache' });
-    try {
-      if (typeof WebAssembly.instantiateStreaming === 'function') {
-        const res = await WebAssembly.instantiateStreaming(resp, {});
+    if (typeof WebAssembly.instantiateStreaming === 'function') {
+      try {
+        const res = await WebAssembly.instantiateStreaming(
+          fetch('/tv.wasm', { cache: 'no-cache' }),
+          {}
+        );
         return res.instance.exports;
+      } catch (_) {
+        // Fallback to ArrayBuffer instantiation
       }
-    } catch (_) {
-      // Fallback to ArrayBuffer instantiation
     }
     const raw = await (await fetch('/tv.wasm', { cache: 'no-cache' })).arrayBuffer();
     const res = await WebAssembly.instantiate(raw, {});
@@ -1851,7 +2068,6 @@ html, body {
     wakeHud();
     try {
       wasm = await loadWasm();
-      wasmChip.textContent = 'WASM • ready';
     } catch (err) {
       wasmChip.textContent = 'WASM ERR';
       wasmChip.classList.remove('wasm-ok');
@@ -1860,6 +2076,9 @@ html, body {
       tuningSub.textContent = String(err);
       return;
     }
+
+    await initRenderer();
+    updateWasmChipTelemetry();
 
     try {
       const initRes = await fetch('/api/tv/status', { cache: 'no-store' });
