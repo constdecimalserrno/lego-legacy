@@ -90,10 +90,7 @@ enum TvStatus {
 }
 
 impl TvStatus {
-    fn is_ready(self) -> bool {
-        matches!(self, Self::Ready { .. })
-    }
-
+    /// Return the human-readable reason LEGO TV cannot be started, or `None` when ready.
     fn missing_reason(self) -> Option<&'static str> {
         match self {
             Self::Ready { .. } => None,
@@ -408,8 +405,11 @@ fn binary_available_in(key: &str, exe_dir: Option<&Path>, path_var: Option<&OsSt
     if exe_dir.is_some_and(|dir| dir.join(&file_name).is_file()) {
         return true;
     }
-    path_var
-        .is_some_and(|paths| std::env::split_paths(paths).any(|dir| dir.join(&file_name).is_file()))
+    path_var.is_some_and(|paths| {
+        std::env::split_paths(paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| dir.join(&file_name).is_file())
+    })
 }
 
 /// Return true if the `lego-tv` binary sits beside this executable or on `PATH`.
@@ -442,7 +442,7 @@ fn probe_tv_status(statuses: &[TitleStatus], binary_available: bool) -> TvStatus
 /// Adapt launcher flags for an interactive LEGO TV launch: ensure `--open` is
 /// present and translate `--audio` to `--local-audio` without duplicating either.
 fn tv_interactive_flags(flags: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(flags.len() + 1);
+    let mut out = Vec::with_capacity(flags.len().checked_add(1).unwrap_or(flags.len()));
     let mut has_open = false;
     let mut has_local_audio = false;
     for flag in flags {
@@ -477,12 +477,13 @@ fn parse_line_choice(input: &str, title_count: usize) -> Option<MenuChoice> {
         return Some(MenuChoice::Tv);
     }
     match trimmed.parse::<usize>() {
-        Ok(n) if n >= 1 && n <= title_count => Some(MenuChoice::Title(n - 1)),
+        Ok(n) if n >= 1 && n <= title_count => n.checked_sub(1).map(MenuChoice::Title),
         Ok(n) if title_count.checked_add(1) == Some(n) => Some(MenuChoice::Tv),
         _ => None,
     }
 }
 
+/// Format the aligned status badge and detail text for the LEGO TV menu row.
 fn format_tv_status(tv: &TvStatus, color: bool) -> String {
     let (green, yellow, dim, rst) = (
         sgr(color, GREEN_BOLD),
@@ -497,9 +498,9 @@ fn format_tv_status(tv: &TvStatus, color: bool) -> String {
         } => format!(
             "{green}[ready]{rst}    {dim}browser broadcast ({ready_titles}/{total_titles} titles · opens browser){rst}"
         ),
-        TvStatus::NoTitles => format!("{yellow}[missing]{rst}  {dim}no discs ripped yet{rst}"),
-        TvStatus::MissingBinary => {
-            format!("{yellow}[missing]{rst}  {dim}lego-tv binary not found{rst}")
+        other => {
+            let reason = other.missing_reason().unwrap_or("unavailable");
+            format!("{yellow}[missing]{rst}  {dim}{reason}{rst}")
         }
     }
 }
@@ -692,7 +693,6 @@ fn run_interactive(
 
     let title_count = statuses.len();
     let tv_index = title_count;
-    let total_items = title_count + 1;
     let mut cursor = initial;
     let mut notice: Option<String> = None;
     let mut rendered_rows: usize = 0;
@@ -734,48 +734,42 @@ fn run_interactive(
         notice = None;
         match key {
             term::Key::Up => {
-                cursor = if cursor == 0 {
-                    total_items - 1
-                } else {
-                    cursor - 1
-                };
+                cursor = cursor.checked_sub(1).unwrap_or(tv_index);
             }
             term::Key::Down => {
-                cursor = (cursor + 1) % total_items;
+                cursor = cursor
+                    .checked_add(1)
+                    .filter(|&next| next <= tv_index)
+                    .unwrap_or(0);
             }
-            term::Key::Tv => {
-                cursor = tv_index;
-                if tv.is_ready() {
-                    break Outcome::LaunchTv;
-                }
-                if let Some(reason) = tv.missing_reason() {
-                    notice = Some(format!("{TV_NAME} cannot be started: {reason}"));
-                }
-            }
-            term::Key::Enter | term::Key::Digit(_) => {
-                if let term::Key::Digit(idx) = key {
-                    if idx >= title_count {
-                        continue;
+            term::Key::Enter | term::Key::Digit(_) | term::Key::Tv => {
+                match key {
+                    term::Key::Digit(idx) => {
+                        if idx >= title_count {
+                            continue;
+                        }
+                        cursor = idx;
                     }
-                    cursor = idx;
+                    term::Key::Tv => {
+                        cursor = tv_index;
+                    }
+                    _ => {}
                 }
                 if cursor == tv_index {
-                    if tv.is_ready() {
-                        break Outcome::LaunchTv;
+                    match tv.missing_reason() {
+                        None => break Outcome::LaunchTv,
+                        Some(reason) => {
+                            notice = Some(format!("{TV_NAME} cannot be started: {reason}"));
+                        }
                     }
-                    if let Some(reason) = tv.missing_reason() {
-                        notice = Some(format!("{TV_NAME} cannot be started: {reason}"));
-                    }
-                } else {
-                    match &statuses[cursor].found {
+                } else if let Some(chosen) = statuses.get(cursor) {
+                    match &chosen.found {
                         Found::Runnable { .. } => {
-                            break Outcome::LaunchTitle(statuses[cursor].title);
+                            break Outcome::LaunchTitle(chosen.title);
                         }
                         other => {
-                            notice = Some(format!(
-                                "{} cannot be started: {other}",
-                                statuses[cursor].title.name
-                            ));
+                            notice =
+                                Some(format!("{} cannot be started: {other}", chosen.title.name));
                         }
                     }
                 }
@@ -831,7 +825,10 @@ fn run_line_mode(
     }
     match parse_line_choice(&line, statuses.len()) {
         Some(MenuChoice::Title(choice)) => {
-            let chosen = &statuses[choice];
+            let Some(chosen) = statuses.get(choice) else {
+                eprintln!("lego-legacy: not one of the choices above");
+                return ExitCode::FAILURE;
+            };
             match &chosen.found {
                 Found::Runnable { .. } => start(chosen.title.key, flags),
                 other => {
@@ -843,16 +840,16 @@ fn run_line_mode(
                 }
             }
         }
-        Some(MenuChoice::Tv) => {
-            if tv.is_ready() {
+        Some(MenuChoice::Tv) => match tv.missing_reason() {
+            None => {
                 let tv_flags = tv_interactive_flags(flags);
                 start(TV_BINARY, &tv_flags)
-            } else {
-                let reason = tv.missing_reason().unwrap_or("unavailable");
+            }
+            Some(reason) => {
                 eprintln!("lego-legacy: {TV_NAME} cannot be started: {reason}");
                 ExitCode::FAILURE
             }
-        }
+        },
         None => {
             eprintln!("lego-legacy: not one of the choices above");
             ExitCode::FAILURE
@@ -860,7 +857,7 @@ fn run_line_mode(
     }
 }
 
-/// Start a title's own binary, passing on whatever we were given.
+/// Start a sibling binary (a title executable or `lego-tv`), passing on the given flags.
 fn start(key: &str, flags: &[String]) -> ExitCode {
     // The title's binary sits beside this one, which is where cargo puts it
     // and where an install would too; on Windows it is `<title>.exe` (#107).
@@ -1187,16 +1184,24 @@ mod tests {
             TvStatus::NoTitles
         );
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let parent = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let Some(parent) = parent else {
             panic!("current_exe has no parent directory");
         };
-        let base = parent.join(format!("launcher-tv-bin-test-{}", std::process::id()));
-        let exe_dir = base.join("exe");
-        let path_dir = base.join("path");
-        let _ = std::fs::remove_dir_all(&base);
+        let base =
+            TempDirGuard(parent.join(format!("launcher-tv-bin-test-{}", std::process::id())));
+        let exe_dir = base.0.join("exe");
+        let path_dir = base.0.join("path");
+        let _ = std::fs::remove_dir_all(&base.0);
         let created_exe = std::fs::create_dir_all(&exe_dir);
         let created_path = std::fs::create_dir_all(&path_dir);
         assert!(created_exe.is_ok() && created_path.is_ok());
@@ -1208,6 +1213,7 @@ mod tests {
             Some(&exe_dir),
             path_var.as_deref()
         ));
+        assert!(!binary_available_in(TV_BINARY, None, Some(OsStr::new(""))));
 
         let wrote_path_bin = std::fs::write(path_dir.join(&bin_name), b"stub");
         assert!(wrote_path_bin.is_ok());
@@ -1220,8 +1226,6 @@ mod tests {
         let wrote_exe_bin = std::fs::write(exe_dir.join(&bin_name), b"stub");
         assert!(wrote_exe_bin.is_ok());
         assert!(binary_available_in(TV_BINARY, Some(&exe_dir), None));
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

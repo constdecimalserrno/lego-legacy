@@ -47,6 +47,10 @@ fn help_exits_zero_and_documents_usage() {
             stdout.contains("short") || stdout.contains("racers"),
             "help should mention short title names:\n{stdout}"
         );
+        assert!(
+            stdout.contains("LEGO TV") && stdout.contains("tv, lego-tv"),
+            "help should mention LEGO TV in the interactive picker and subcommands:\n{stdout}"
+        );
     }
 }
 
@@ -429,4 +433,72 @@ fn piped_picker_launches_lego_tv_with_open_and_translated_audio() {
         stdout_10.contains("BIN=lego-tv ARGS=--open"),
         "expected piped picker `10` to launch lego-tv with `--open`:\n{stdout_10}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_picker_reports_missing_lego_tv_binary_when_chosen() -> Result<(), String> {
+    use std::io::Write;
+    use std::path::Path;
+
+    let repo_game_data = std::env::var_os("LEGO_LEGACY_GAME_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("game-data")
+        });
+    let iso =
+        repo_game_data.join("rock-raiders/masterpiece-rock-raiders/masterpiece-rock-raiders.iso");
+    if !iso.is_file() {
+        let required = std::env::var("LEGO_LEGACY_REQUIRE_DISC").is_ok_and(|v| v != "0");
+        assert!(
+            !required,
+            "LEGO_LEGACY_REQUIRE_DISC is set but {} is absent",
+            iso.display()
+        );
+        eprintln!("skipping: no {} (rip your own discs there)", iso.display());
+        return Ok(());
+    }
+
+    let (_dir, launcher) = install_stub_dir("piped-picker-missing-lego-tv", &[]);
+    let mut child = Command::new(&launcher)
+        .env("LEGO_LEGACY_GAME_DATA", &repo_game_data)
+        .env("PATH", "")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn launcher: {e}"))?;
+    {
+        let Some(stdin) = child.stdin.as_mut() else {
+            return Err("missing piped stdin".to_owned());
+        };
+        stdin
+            .write_all(b"t\n")
+            .map_err(|e| format!("write choice: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait launcher: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "missing lego-tv binary should fail; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.lines().any(|l| {
+            l.contains("t. LEGO TV")
+                && l.contains("[missing]")
+                && l.contains("lego-tv binary not found")
+        }),
+        "expected missing lego-tv badge on stdout:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("LEGO TV cannot be started: lego-tv binary not found"),
+        "expected missing lego-tv error on stderr:\n{stderr}"
+    );
+    Ok(())
 }
