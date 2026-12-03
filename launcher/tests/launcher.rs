@@ -81,6 +81,8 @@ fn no_args_renders_plain_ascii_banner_and_roster_only_when_piped() {
         "LEGOLAND",
         "LEGO Island 2",
         "LEGO Stunt Rally",
+        "t. LEGO TV",
+        "no discs ripped yet",
     ] {
         assert!(
             stdout.contains(expected),
@@ -170,6 +172,7 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
             "legoland",
             "lego-island-2",
             "lego-stunt-rally",
+            "lego-tv",
         ],
     );
 
@@ -217,6 +220,16 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
             &["--audio", "--route", "foo.route", "racers"],
             "lego-racers",
             "--audio --route foo.route",
+        ),
+        (
+            &["tv", "--open", "--channel", "shuffle"],
+            "lego-tv",
+            "--open --channel shuffle",
+        ),
+        (
+            &["lego-tv", "--bind", "127.0.0.1:7777"],
+            "lego-tv",
+            "--bind 127.0.0.1:7777",
         ),
     ];
 
@@ -374,5 +387,46 @@ fn piped_picker_lists_lego_stunt_rally_ninth_and_ready_when_disc_is_present() {
     assert!(
         stdout.contains("BIN=lego-stunt-rally ARGS=--headless"),
         "expected piped picker choice 9 to launch lego-stunt-rally:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_picker_launches_lego_tv_with_open_and_translated_audio() {
+    let Some(stdout_t) = run_piped_picker(
+        "piped-picker-lego-tv-hotkey",
+        "lego-tv",
+        "rock-raiders/masterpiece-rock-raiders/masterpiece-rock-raiders.iso",
+        &["--audio"],
+        "t\n",
+    ) else {
+        return;
+    };
+    assert!(
+        stdout_t.lines().any(|l| {
+            l.contains("t. LEGO TV")
+                && l.contains("[ready]")
+                && l.contains("browser broadcast")
+                && l.contains("opens browser")
+        }),
+        "expected `t. LEGO TV` ready in picker:\n{stdout_t}"
+    );
+    assert!(
+        stdout_t.contains("BIN=lego-tv ARGS=--local-audio --open"),
+        "expected piped picker `t` with `--audio` to launch lego-tv with `--local-audio --open`:\n{stdout_t}"
+    );
+
+    let Some(stdout_10) = run_piped_picker(
+        "piped-picker-lego-tv-num",
+        "lego-tv",
+        "rock-raiders/masterpiece-rock-raiders/masterpiece-rock-raiders.iso",
+        &[],
+        "10\n",
+    ) else {
+        return;
+    };
+    assert!(
+        stdout_10.contains("BIN=lego-tv ARGS=--open"),
+        "expected piped picker `10` to launch lego-tv with `--open`:\n{stdout_10}"
     );
 }
