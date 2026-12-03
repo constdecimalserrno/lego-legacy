@@ -11,14 +11,15 @@ use lego_legacy_core::control::bus::{
 };
 use lego_legacy_core::control::host::{service_flip_boundary, ControlHost};
 use lego_legacy_core::control::http::{HttpContext, HttpServer};
-use lego_legacy_core::control::json::{parse_json, JsonValue};
+use lego_legacy_core::control::json::{base64_encode, parse_json, write_json_str, JsonValue};
 use lego_legacy_core::control::observe::{render_frame_png, ObserveOptions};
 use lego_legacy_core::control::spectator::WATCH_HTML;
 use lego_legacy_core::control::timeline::Action;
 use lego_legacy_core::control::ws::{
     decode_audio_frame, decode_binary_frame, decode_binary_frame_header, decode_xor_rle,
-    websocket_accept_key, FRAME_FLAG_PNG_KEYFRAME, FRAME_FLAG_XOR_RLE_DELTA, OPCODE_BINARY,
-    OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
+    encode_binary_frame_with_pointer_state, encode_xor_rle, websocket_accept_key,
+    FRAME_FLAG_PNG_KEYFRAME, FRAME_FLAG_XOR_RLE_DELTA, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING,
+    OPCODE_PONG,
 };
 use lego_legacy_core::guest::GuestMem;
 use lego_legacy_core::host::headless::Headless;
@@ -31,11 +32,12 @@ use lego_legacy_core::stub;
 use lego_legacy_core::testkit::spectator::{count_diff_pixels, crosshair_center, ControlRig};
 use lego_legacy_core::title::{MouseMode, TitleGuide};
 use lego_legacy_core::Title;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
@@ -1982,6 +1984,1160 @@ fn spawn_binary_parses_control_url_drains_stderr_and_cleans_up_on_drop() -> Resu
     assert!(
         !data_root_check.exists(),
         "spawn_binary Drop must remove data_root after killing child"
+    );
+    Ok(())
+}
+
+const WASM_MAGIC_AND_VERSION: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+const WASM_SECTION_IMPORT: u8 = 2;
+const WASM_SECTION_EXPORT: u8 = 7;
+
+fn read_wasm_byte(bytes: &[u8], cursor: &mut usize) -> Result<u8, String> {
+    let b = bytes
+        .get(*cursor)
+        .copied()
+        .ok_or_else(|| format!("unexpected EOF in WASM at offset {}", *cursor))?;
+    *cursor += 1;
+    Ok(b)
+}
+
+fn read_wasm_leb128_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
+    let mut result: u32 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..5 {
+        let byte = read_wasm_byte(bytes, cursor)?;
+        let low = u32::from(byte & 0x7f);
+        if shift == 28 && (byte & 0x70) != 0 {
+            return Err(format!(
+                "LEB128 u32 overflow at WASM offset {}",
+                cursor.saturating_sub(1)
+            ));
+        }
+        result |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(format!(
+        "unterminated LEB128 u32 at WASM offset {}",
+        *cursor
+    ))
+}
+
+fn parse_wasm_imports_and_exports(wasm: &[u8]) -> Result<(u32, BTreeSet<String>), String> {
+    if wasm.get(..WASM_MAGIC_AND_VERSION.len()) != Some(WASM_MAGIC_AND_VERSION.as_slice()) {
+        return Err("watch.wasm does not start with valid WebAssembly v1 magic header".to_owned());
+    }
+
+    let mut cursor = WASM_MAGIC_AND_VERSION.len();
+    let mut import_count: u32 = 0;
+    let mut exports = BTreeSet::new();
+
+    while cursor < wasm.len() {
+        let section_id = read_wasm_byte(wasm, &mut cursor)?;
+        let section_len = usize::try_from(read_wasm_leb128_u32(wasm, &mut cursor)?)
+            .map_err(|_| "WASM section length overflow".to_owned())?;
+        let end = cursor
+            .checked_add(section_len)
+            .ok_or_else(|| "WASM section offset overflow".to_owned())?;
+        let payload = wasm.get(cursor..end).ok_or_else(|| {
+            format!(
+                "WASM section {section_id} claims {section_len}B past EOF ({}B)",
+                wasm.len()
+            )
+        })?;
+        cursor = end;
+
+        match section_id {
+            WASM_SECTION_IMPORT => {
+                let mut pos = 0usize;
+                let count = read_wasm_leb128_u32(payload, &mut pos)?;
+                import_count = import_count.saturating_add(count);
+            }
+            WASM_SECTION_EXPORT => {
+                let mut pos = 0usize;
+                let count = read_wasm_leb128_u32(payload, &mut pos)?;
+                for _ in 0..count {
+                    let name_len = usize::try_from(read_wasm_leb128_u32(payload, &mut pos)?)
+                        .map_err(|_| "WASM export name length overflow".to_owned())?;
+                    let name_end = pos
+                        .checked_add(name_len)
+                        .ok_or_else(|| "WASM export name offset overflow".to_owned())?;
+                    let name_bytes = payload
+                        .get(pos..name_end)
+                        .ok_or_else(|| "WASM export name past section end".to_owned())?;
+                    let name = std::str::from_utf8(name_bytes)
+                        .map_err(|e| format!("invalid UTF-8 WASM export name: {e}"))?;
+                    pos = name_end;
+                    let _kind = read_wasm_byte(payload, &mut pos)?;
+                    let _index = read_wasm_leb128_u32(payload, &mut pos)?;
+                    exports.insert(name.to_owned());
+                }
+                if pos != payload.len() {
+                    return Err(format!(
+                        "WASM export section had trailing bytes ({pos} != {})",
+                        payload.len()
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((import_count, exports))
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn extract_html_wasm_symbols(html: &str) -> BTreeSet<String> {
+    let bytes = html.as_bytes();
+    let needle = b"wasm.";
+    let mut found = BTreeSet::new();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if bytes.get(i..i + needle.len()) == Some(needle.as_slice()) {
+            let prev_is_ident = i
+                .checked_sub(1)
+                .and_then(|p| bytes.get(p).copied())
+                .is_some_and(is_js_ident_continue);
+            let start = i + needle.len();
+            if !prev_is_ident && bytes.get(start).copied().is_some_and(is_js_ident_start) {
+                let mut end = start + 1;
+                while bytes.get(end).copied().is_some_and(is_js_ident_continue) {
+                    end += 1;
+                }
+                if let Some(ident) = html.get(start..end) {
+                    found.insert(ident.to_owned());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn extract_html_script(html: &str) -> Result<&str, String> {
+    let start_tag = "<script>";
+    let end_tag = "</script>";
+    let start = html
+        .find(start_tag)
+        .ok_or_else(|| "watch.html missing <script> tag".to_owned())?
+        + start_tag.len();
+    let rest = html
+        .get(start..)
+        .ok_or_else(|| "watch.html <script> slice out of bounds".to_owned())?;
+    let end = rest
+        .find(end_tag)
+        .ok_or_else(|| "watch.html missing </script> tag".to_owned())?;
+    rest.get(..end)
+        .ok_or_else(|| "watch.html </script> slice out of bounds".to_owned())
+}
+
+fn probe_js_vm(program: &str) -> bool {
+    ProcessCommand::new(program)
+        .args([
+            "-e",
+            "if (typeof WebAssembly !== 'object') throw new Error('no wasm');",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn find_js_vm() -> Option<String> {
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc",
+        "jsc",
+        "node",
+    ];
+    for &cand in CANDIDATES {
+        if cand.starts_with('/') && !Path::new(cand).is_file() {
+            continue;
+        }
+        if probe_js_vm(cand) {
+            return Some(cand.to_owned());
+        }
+    }
+    None
+}
+
+fn require_wasm_vm() -> bool {
+    std::env::var("LEGO_LEGACY_REQUIRE_WASM_VM").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bgra.len());
+    let (chunks, _) = bgra.as_chunks::<4>();
+    for &[b, g, r, _] in chunks {
+        out.extend_from_slice(&[r, g, b, 255]);
+    }
+    out
+}
+
+fn make_gradient_bgra(w: u32, h: u32, salt: u8) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let b = ((x.wrapping_mul(3).wrapping_add(y)) as u8).wrapping_add(salt);
+            let g =
+                ((y.wrapping_mul(5).wrapping_add(x >> 1)) as u8).wrapping_add(salt.wrapping_mul(2));
+            let r = ((x ^ y) as u8).wrapping_add(salt.wrapping_mul(3));
+            bgra.extend_from_slice(&[b, g, r, 0xff]);
+        }
+    }
+    bgra
+}
+
+#[test]
+fn watch_wasm_route_serves_get_and_head_with_application_wasm_and_valid_v1_magic(
+) -> Result<(), String> {
+    let bus = ControlBus::new(ControlConfig::default());
+    let ctx = Arc::new(HttpContext::new(bus, None));
+    let mut server =
+        HttpServer::start("127.0.0.1:0", ctx).map_err(|e| format!("http start: {e}"))?;
+    let addr = server.addr();
+
+    let (get_code, get_hdrs, wasm_body) = tcp_call(addr, "GET", "/watch.wasm", &[], &[])?;
+    assert_eq!(get_code, 200, "GET /watch.wasm must return 200 OK");
+    assert_eq!(
+        get_hdrs.get("content-type").map(String::as_str),
+        Some("application/wasm"),
+        "GET /watch.wasm Content-Type"
+    );
+    assert_eq!(
+        get_hdrs.get("cache-control").map(String::as_str),
+        Some("no-cache"),
+        "GET /watch.wasm Cache-Control"
+    );
+    assert_eq!(
+        get_hdrs.get("content-length").map(String::as_str),
+        Some(wasm_body.len().to_string().as_str()),
+        "GET /watch.wasm Content-Length must match body length"
+    );
+    assert_eq!(
+        wasm_body.get(..WASM_MAGIC_AND_VERSION.len()),
+        Some(WASM_MAGIC_AND_VERSION.as_slice()),
+        "GET /watch.wasm must begin with WebAssembly v1 magic header"
+    );
+
+    let (import_count, exports) = parse_wasm_imports_and_exports(&wasm_body)?;
+    assert_eq!(
+        import_count, 0,
+        "watch.wasm must have zero imports so browser instantiate({{}}) never fails"
+    );
+    for required in [
+        "memory",
+        "video_input_reserve",
+        "video_process_frame",
+        "video_decode_png_raw",
+        "video_framebuffer_ptr",
+        "video_frame_width",
+        "video_frame_height",
+        "video_reset",
+        "stage_map_point",
+        "stage_mapped_x",
+        "stage_mapped_y",
+        "cursor_should_hide_native",
+    ] {
+        assert!(
+            exports.contains(required),
+            "watch.wasm missing required export `{required}`"
+        );
+    }
+
+    let html_symbols = extract_html_wasm_symbols(WATCH_HTML);
+    assert!(
+        html_symbols.len() >= 10,
+        "watch.html must call shared WASM engine exports, found: {html_symbols:?}"
+    );
+    let missing: Vec<&String> = html_symbols
+        .iter()
+        .filter(|sym| !exports.contains(*sym))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "watch.html references wasm.* symbols missing from watch.wasm: {missing:?}"
+    );
+
+    let (head_code, head_hdrs, head_body) = tcp_call(addr, "HEAD", "/watch.wasm", &[], &[])?;
+    assert_eq!(head_code, 200, "HEAD /watch.wasm must return 200 OK");
+    assert_eq!(
+        head_hdrs.get("content-type").map(String::as_str),
+        Some("application/wasm"),
+        "HEAD /watch.wasm Content-Type"
+    );
+    assert_eq!(
+        head_hdrs.get("cache-control").map(String::as_str),
+        Some("no-cache"),
+        "HEAD /watch.wasm Cache-Control"
+    );
+    assert_eq!(
+        head_hdrs.get("content-length").map(String::as_str),
+        Some(wasm_body.len().to_string().as_str()),
+        "HEAD /watch.wasm Content-Length must match GET body length"
+    );
+    assert!(
+        head_body.is_empty(),
+        "HEAD /watch.wasm must return an empty body, got {} bytes",
+        head_body.len()
+    );
+
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn watch_html_executes_in_js_vm_with_wasm_webgpu_and_2d_fallback_and_fault_recovery(
+) -> Result<(), String> {
+    // 1. Static invariants: all hand-written JS video decoding and lossy frameQueue are gone.
+    assert!(
+        !WATCH_HTML.contains("decodeCanvas"),
+        "watch.html must not contain offscreen decodeCanvas"
+    );
+    assert!(
+        !WATCH_HTML.contains("decodePackBits"),
+        "watch.html must not contain JS decodePackBits"
+    );
+    assert!(
+        !WATCH_HTML.contains("decodePngBlob"),
+        "watch.html must not contain JS decodePngBlob"
+    );
+    assert!(
+        !WATCH_HTML.contains("createImageBitmap"),
+        "watch.html must not use createImageBitmap for video decoding"
+    );
+    assert!(
+        !WATCH_HTML.contains("frameQueue"),
+        "watch.html must not retain the lossy async frameQueue"
+    );
+    assert!(
+        WATCH_HTML.contains("/watch.wasm"),
+        "watch.html must fetch /watch.wasm"
+    );
+
+    let Some(vm_bin) = find_js_vm() else {
+        if require_wasm_vm() {
+            return Err(
+                "LEGO_LEGACY_REQUIRE_WASM_VM=1 is set, but neither jsc nor node with WebAssembly was found"
+                    .to_owned(),
+            );
+        }
+        eprintln!(
+            "skipping watch_html_executes_in_js_vm_with_wasm_webgpu_and_2d_fallback_and_fault_recovery: no jsc/node found"
+        );
+        return Ok(());
+    };
+
+    // Fetch real compiled /watch.wasm from the live HTTP server.
+    let bus = ControlBus::new(ControlConfig::default());
+    let ctx = Arc::new(HttpContext::new(bus, None));
+    let mut server =
+        HttpServer::start("127.0.0.1:0", ctx).map_err(|e| format!("http start: {e}"))?;
+    let addr = server.addr();
+    let (code, _, wasm_bytes) = tcp_call(addr, "GET", "/watch.wasm", &[], &[])?;
+    server.stop();
+    assert_eq!(code, 200, "GET /watch.wasm must succeed");
+
+    let watch_script = extract_html_script(WATCH_HTML)?;
+
+    // Build real 640x480 BGRA keyframes + XOR-RLE delta + 320x240 resize keyframe.
+    let (w, h) = (640u32, 480u32);
+    let bgra1 = make_gradient_bgra(w, h, 7);
+    let mut bgra2 = bgra1.clone();
+    // Mutate pixels BOTH inside 300x150 and outside 300x150 (e.g. (600, 440), (639, 479)).
+    for &(px, py, bgr) in &[
+        (10u32, 20u32, [0x11u8, 0x22, 0x33, 0xff]),
+        (320, 240, [0x44, 0x55, 0x66, 0xff]),
+        (600, 440, [0xaa, 0xbb, 0xcc, 0xff]),
+        (639, 479, [0x12, 0xfe, 0x34, 0xff]),
+    ] {
+        let off = ((py * w + px) * 4) as usize;
+        if let Some(slot) = bgra2.get_mut(off..off + 4) {
+            slot.copy_from_slice(&bgr);
+        }
+    }
+    let rgba1 = bgra_to_rgba(&bgra1);
+    let rgba2 = bgra_to_rgba(&bgra2);
+
+    let kf1_png = lego_legacy_core::png::encode(w, h, &bgra1);
+    let kf2_png = lego_legacy_core::png::encode(w, h, &bgra2);
+    let kf1_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_PNG_KEYFRAME,
+        10,
+        w,
+        h,
+        (600, 440),
+        true,
+        false,
+        &kf1_png,
+    );
+    let delta_payload = encode_xor_rle(&bgra1, &bgra2)?;
+    let delta_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_XOR_RLE_DELTA,
+        11,
+        w,
+        h,
+        (612, 448),
+        true,
+        true,
+        &delta_payload,
+    );
+
+    // 320x240 resize frame to verify WebGPU texture/bindGroup recreation on dimension change.
+    let (sw, sh) = (320u32, 240u32);
+    let bgra_small = make_gradient_bgra(sw, sh, 41);
+    let rgba_small = bgra_to_rgba(&bgra_small);
+    let kf_small_png = lego_legacy_core::png::encode(sw, sh, &bgra_small);
+    let kf_small_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_PNG_KEYFRAME,
+        12,
+        sw,
+        sh,
+        (160, 120),
+        true,
+        false,
+        &kf_small_png,
+    );
+
+    // Malformed delta (truncated PackBits payload) and malformed PNG keyframe.
+    let bad_delta_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_XOR_RLE_DELTA,
+        13,
+        sw,
+        sh,
+        (160, 120),
+        true,
+        false,
+        &[0x05, 0x01, 0x02],
+    );
+    let bad_png_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_PNG_KEYFRAME,
+        14,
+        sw,
+        sh,
+        (160, 120),
+        true,
+        false,
+        &[0x89, b'P', b'N', b'G', 0xff, 0x00, 0xde, 0xad],
+    );
+    let valid_small_delta_payload = encode_xor_rle(&bgra_small, &make_gradient_bgra(sw, sh, 42))?;
+    let valid_small_delta_wire = encode_binary_frame_with_pointer_state(
+        FRAME_FLAG_XOR_RLE_DELTA,
+        15,
+        sw,
+        sh,
+        (160, 120),
+        true,
+        false,
+        &valid_small_delta_payload,
+    );
+
+    let mut js = String::with_capacity(wasm_bytes.len() * 2 + watch_script.len() + 65_536);
+    js.push_str("'use strict';\n");
+    js.push_str("const log = typeof print === 'function' ? print : console.log;\n");
+    js.push_str("function assertEq(actual, expected, label) {\n");
+    js.push_str("  if (actual !== expected) throw new Error(label + ': expected ' + expected + ', got ' + actual);\n");
+    js.push_str("}\n");
+    js.push_str("function assertTrue(cond, label) {\n");
+    js.push_str("  if (!cond) throw new Error('assertion failed: ' + label);\n");
+    js.push_str("}\n");
+    js.push_str("function decodeBase64(str) {\n");
+    js.push_str(
+        "  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n",
+    );
+    js.push_str("  const lut = new Int16Array(128).fill(-1);\n");
+    js.push_str("  for (let i = 0; i < alpha.length; i++) lut[alpha.charCodeAt(i)] = i;\n");
+    js.push_str("  const clean = str.replace(/=+$/, '');\n");
+    js.push_str("  const out = new Uint8Array(Math.floor(clean.length * 3 / 4));\n");
+    js.push_str("  let o = 0, buf = 0, bits = 0;\n");
+    js.push_str("  for (let i = 0; i < clean.length; i++) {\n");
+    js.push_str("    const v = lut[clean.charCodeAt(i)];\n");
+    js.push_str("    if (v < 0) throw new Error('invalid base64 char');\n");
+    js.push_str("    buf = (buf << 6) | v;\n");
+    js.push_str("    bits += 6;\n");
+    js.push_str("    if (bits >= 8) { bits -= 8; out[o++] = (buf >> bits) & 0xff; }\n");
+    js.push_str("  }\n");
+    js.push_str("  return out;\n");
+    js.push_str("}\n");
+    js.push_str("function assertBytesExact(actual, expected, label) {\n");
+    js.push_str("  assertEq(actual.length, expected.length, label + ' length');\n");
+    js.push_str("  for (let i = 0; i < expected.length; i++) {\n");
+    js.push_str("    if (actual[i] !== expected[i]) {\n");
+    js.push_str("      const px = (i / 4) | 0;\n");
+    js.push_str("      throw new Error(label + ' mismatch at byte ' + i + ' (px ' + px + '): expected ' + expected[i] + ', got ' + actual[i]);\n");
+    js.push_str("    }\n");
+    js.push_str("  }\n");
+    js.push_str("}\n");
+    js.push_str("function assertPixel(bytes, width, x, y, expected, label) {\n");
+    js.push_str("  const off = (y * width + x) * 4;\n");
+    js.push_str("  for (let c = 0; c < 4; c++) {\n");
+    js.push_str("    if (bytes[off + c] !== expected[off + c]) {\n");
+    js.push_str("      throw new Error(label + ' (' + x + ',' + y + ') ch ' + c + ': expected ' + expected[off + c] + ', got ' + bytes[off + c]);\n");
+    js.push_str("    }\n");
+    js.push_str("  }\n");
+    js.push_str("}\n");
+
+    js.push_str("const WATCH_SCRIPT = ");
+    write_json_str(&mut js, watch_script);
+    js.push_str(";\n");
+    let _ = writeln!(
+        js,
+        "const WASM_BYTES = decodeBase64('{}');",
+        base64_encode(&wasm_bytes)
+    );
+    let _ = writeln!(
+        js,
+        "const KF1_WIRE = decodeBase64('{}');",
+        base64_encode(&kf1_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const DELTA_WIRE = decodeBase64('{}');",
+        base64_encode(&delta_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const KF_SMALL_WIRE = decodeBase64('{}');",
+        base64_encode(&kf_small_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const BAD_DELTA_WIRE = decodeBase64('{}');",
+        base64_encode(&bad_delta_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const BAD_PNG_WIRE = decodeBase64('{}');",
+        base64_encode(&bad_png_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const VALID_SMALL_DELTA_WIRE = decodeBase64('{}');",
+        base64_encode(&valid_small_delta_wire)
+    );
+    let _ = writeln!(
+        js,
+        "const KF2_PNG = decodeBase64('{}');",
+        base64_encode(&kf2_png)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA1 = decodeBase64('{}');",
+        base64_encode(&rgba1)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA2 = decodeBase64('{}');",
+        base64_encode(&rgba2)
+    );
+    let _ = writeln!(
+        js,
+        "const RGBA_SMALL = decodeBase64('{}');",
+        base64_encode(&rgba_small)
+    );
+
+    js.push_str(
+        r#"
+function createMockEnv(gpuMode) {
+  const elements = Object.create(null);
+  function makeClassList(el) {
+    const set = new Set();
+    return {
+      add(...cs) { for (const c of cs) set.add(c); el._className = Array.from(set).join(' '); },
+      remove(...cs) { for (const c of cs) set.delete(c); el._className = Array.from(set).join(' '); },
+      toggle(c, force) {
+        const next = force === undefined ? !set.has(c) : Boolean(force);
+        if (next) set.add(c); else set.delete(c);
+        el._className = Array.from(set).join(' ');
+        return next;
+      },
+      contains(c) { return set.has(c); }
+    };
+  }
+  function makeElement(tag, id) {
+    const listeners = Object.create(null);
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: id || '',
+      style: {},
+      dataset: {},
+      childNodes: [],
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      open: false,
+      clientWidth: 800,
+      clientHeight: 600,
+      width: tag === 'canvas' ? 640 : 0,
+      height: tag === 'canvas' ? 480 : 0,
+      _className: '',
+      get className() { return this._className; },
+      set className(v) {
+        this._className = String(v);
+      },
+      appendChild(child) { this.childNodes.push(child); return child; },
+      append(...children) { for (const c of children) this.childNodes.push(c); },
+      focus() {},
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 1920, height: 1080 };
+      },
+      addEventListener(type, fn) {
+        (listeners[type] || (listeners[type] = [])).push(fn);
+      },
+      dispatch(type, ev) {
+        for (const fn of (listeners[type] || [])) fn(ev);
+      }
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  let resolveWsReady, rejectWsReady;
+  const wsReady = new Promise((resolve, reject) => {
+    resolveWsReady = resolve;
+    rejectWsReady = reject;
+  });
+
+  const state = {
+    gpuEvents: [],
+    stageContextCalls: [],
+    stageLockedContext: null,
+    textures: [],
+    bindGroups: [],
+    writeTextures: [],
+    draws: [],
+    submits: 0,
+    putImageDataCalls: [],
+    ws: null,
+    wsReady,
+    es: null,
+    intervals: new Map(),
+    nextTimerId: 1,
+    nextPngPollBytes: KF2_PNG,
+    deviceLostTriggers: [],
+    postedActs: [],
+    postedModes: []
+  };
+
+  const stageEl = makeElement('canvas', 'stage');
+  const overlayEl = makeElement('canvas', 'overlay');
+  const overlayCtx = {
+    clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fillRect() {}, fillText() {}, arc() {}
+  };
+  overlayEl.getContext = () => overlayCtx;
+
+  const stage2dCtx = {
+    putImageData(imgData, dx, dy) {
+      const copy = new Uint8Array(imgData.data.length);
+      copy.set(imgData.data);
+      state.putImageDataCalls.push({
+        dx, dy,
+        width: imgData.width,
+        height: imgData.height,
+        data: copy
+      });
+    }
+  };
+
+  let nextTexId = 1;
+  const gpuCanvasCtx = {
+    configuredWith: [],
+    configure(cfg) {
+      state.gpuEvents.push('ctx.configure');
+      this.configuredWith.push(cfg);
+    },
+    getCurrentTexture() {
+      return { createView() { return { swapchain: true }; } };
+    }
+  };
+
+  stageEl.getContext = function(kind) {
+    state.stageContextCalls.push(kind);
+    if (state.stageLockedContext && state.stageLockedContext !== kind) {
+      return null;
+    }
+    state.stageLockedContext = kind;
+    if (kind === 'webgpu') {
+      state.gpuEvents.push('stage.getContext(webgpu)');
+      return gpuCanvasCtx;
+    }
+    if (kind === '2d') {
+      return stage2dCtx;
+    }
+    return null;
+  };
+
+  elements['stage'] = stageEl;
+  elements['overlay'] = overlayEl;
+  const toastEl = makeElement('div', 'toast');
+  let toastText = '';
+  Object.defineProperty(toastEl, 'textContent', {
+    get() { return toastText; },
+    set(v) {
+      toastText = String(v);
+      if (toastText.includes('WASM init failed')) {
+        rejectWsReady(new Error(toastText));
+      }
+    }
+  });
+  elements['toast'] = toastEl;
+
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeElement('div', id);
+    return elements[id];
+  }
+
+  const windowListeners = Object.create(null);
+  const mockWindow = {
+    location: { protocol: 'http:', host: '127.0.0.1:43210', search: '' },
+    addEventListener(type, fn) {
+      (windowListeners[type] || (windowListeners[type] = [])).push(fn);
+    },
+    dispatch(type, ev) {
+      for (const fn of (windowListeners[type] || [])) fn(ev);
+    }
+  };
+
+  const mockDocument = {
+    activeElement: null,
+    getElementById: getEl,
+    createElement(tag) { return makeElement(tag, ''); },
+    querySelectorAll() { return []; }
+  };
+
+  const store = Object.create(null);
+  const mockLocalStorage = {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); },
+    removeItem(k) { delete store[k]; }
+  };
+
+  class MockURLSearchParams {
+    constructor() {}
+    get() { return null; }
+  }
+
+  class MockImageData {
+    constructor(data, width, height) {
+      this.data = data;
+      this.width = width;
+      this.height = height;
+    }
+  }
+
+  function makeMockDevice() {
+    let triggerLost;
+    const lost = new Promise(resolve => { triggerLost = resolve; });
+    state.deviceLostTriggers.push(triggerLost);
+    return {
+      lost,
+      createShaderModule(desc) {
+        assertTrue(desc.code.includes('@vertex') && desc.code.includes('@fragment'), 'WGSL shader');
+        return { code: desc.code };
+      },
+      createSampler(desc) {
+        assertEq(desc.magFilter, 'nearest', 'sampler magFilter');
+        assertEq(desc.minFilter, 'nearest', 'sampler minFilter');
+        return { desc };
+      },
+      createRenderPipeline(desc) {
+        return {
+          desc,
+          getBindGroupLayout(idx) { return { groupIndex: idx }; }
+        };
+      },
+      createTexture(desc) {
+        const tex = {
+          id: nextTexId++,
+          width: desc.size.width,
+          height: desc.size.height,
+          format: desc.format,
+          usage: desc.usage,
+          destroyed: false,
+          destroy() { this.destroyed = true; },
+          createView() { return { textureId: this.id }; }
+        };
+        state.textures.push(tex);
+        return tex;
+      },
+      createBindGroup(desc) {
+        const bg = { layout: desc.layout, entries: desc.entries };
+        state.bindGroups.push(bg);
+        return bg;
+      },
+      createCommandEncoder() {
+        return {
+          beginRenderPass(desc) {
+            return {
+              desc,
+              setPipeline() {},
+              setBindGroup() {},
+              draw(vertexCount, instanceCount, firstVertex, firstInstance) {
+                state.draws.push({ vertexCount, instanceCount, firstVertex, firstInstance });
+              },
+              end() {}
+            };
+          },
+          finish() { return { cmdBuf: true }; }
+        };
+      },
+      queue: {
+        writeTexture(dest, data, dataLayout, size) {
+          assertTrue(data instanceof Uint8Array, 'writeTexture data must be Uint8Array');
+          assertEq(data.byteLength, size.width * size.height * 4, 'writeTexture byteLength');
+          assertEq(dataLayout.bytesPerRow, size.width * 4, 'writeTexture bytesPerRow');
+          assertEq(dataLayout.rowsPerImage, size.height, 'writeTexture rowsPerImage');
+          const snap = new Uint8Array(data.byteLength);
+          snap.set(data);
+          state.writeTextures.push({
+            texture: dest.texture,
+            width: size.width,
+            height: size.height,
+            bytesPerRow: dataLayout.bytesPerRow,
+            rowsPerImage: dataLayout.rowsPerImage,
+            zeroCopyWasmBuffer: data.buffer.byteLength >= 65536 && data.byteOffset > 0,
+            data: snap
+          });
+        },
+        submit(cmds) {
+          assertEq(cmds.length, 1, 'queue.submit cmd count');
+          state.submits++;
+        }
+      }
+    };
+  }
+
+  let mockNavigator = {};
+  if (gpuMode === 'webgpu') {
+    mockNavigator = {
+      gpu: {
+        getPreferredCanvasFormat() { return 'bgra8unorm'; },
+        async requestAdapter() {
+          state.gpuEvents.push('requestAdapter');
+          return {
+            async requestDevice() {
+              state.gpuEvents.push('requestDevice');
+              return makeMockDevice();
+            }
+          };
+        }
+      }
+    };
+  } else if (gpuMode === 'null-adapter') {
+    mockNavigator = {
+      gpu: {
+        getPreferredCanvasFormat() { return 'bgra8unorm'; },
+        async requestAdapter() {
+          state.gpuEvents.push('requestAdapter(null)');
+          return null;
+        }
+      }
+    };
+  }
+
+  async function mockFetch(url, opts) {
+    if (url === '/watch.wasm') {
+      const resp = {
+        ok: true,
+        status: 200,
+        clone() { return resp; },
+        async arrayBuffer() { return WASM_BYTES.slice().buffer; }
+      };
+      return resp;
+    }
+    if (String(url).startsWith('/api/frame.png')) {
+      return {
+        ok: true,
+        status: 200,
+        async arrayBuffer() { return state.nextPngPollBytes.slice().buffer; }
+      };
+    }
+    if (url === '/api/act' && opts && opts.body) {
+      state.postedActs.push(JSON.parse(opts.body));
+    }
+    if (url === '/api/mode' && opts && opts.body) {
+      state.postedModes.push(JSON.parse(opts.body));
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() { return { ok: true }; },
+      async text() { return '{}'; }
+    };
+  }
+
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.binaryType = 'blob';
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      state.ws = this;
+      resolveWsReady(this);
+    }
+    close() { this.closed = true; }
+  }
+
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = Object.create(null);
+      state.es = this;
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] || (this.listeners[type] = [])).push(fn);
+    }
+    close() { this.closed = true; }
+  }
+
+  function mockSetTimeout(fn) {
+    const id = state.nextTimerId++;
+    return id;
+  }
+  function mockClearTimeout() {}
+  function mockSetInterval(fn) {
+    const id = state.nextTimerId++;
+    state.intervals.set(id, fn);
+    return id;
+  }
+  function mockClearInterval(id) {
+    state.intervals.delete(id);
+  }
+  function mockGetComputedStyle() {
+    return {
+      paddingLeft: '0', paddingRight: '0', paddingTop: '0', paddingBottom: '0',
+      borderLeftWidth: '0', borderRightWidth: '0', borderTopWidth: '0', borderBottomWidth: '0'
+    };
+  }
+  class MockResizeObserver {
+    observe() {}
+  }
+  const mockPerf = {
+    _t: 1000.0,
+    now() { this._t += 16.0; return this._t; }
+  };
+
+  const runner = new Function(
+    'window', 'document', 'location', 'localStorage', 'URLSearchParams', 'navigator',
+    'fetch', 'WebSocket', 'EventSource', 'requestAnimationFrame', 'performance',
+    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+    'getComputedStyle', 'ResizeObserver', 'ImageData', 'GPUTextureUsage',
+    WATCH_SCRIPT
+  );
+  runner(
+    mockWindow, mockDocument, mockWindow.location, mockLocalStorage, MockURLSearchParams,
+    mockNavigator, mockFetch, MockWebSocket, MockEventSource, () => 1, mockPerf,
+    mockSetTimeout, mockClearTimeout, mockSetInterval, mockClearInterval,
+    mockGetComputedStyle, MockResizeObserver, MockImageData,
+    { COPY_DST: 0x02, TEXTURE_BINDING: 0x04 }
+  );
+
+  return { state, elements, stageEl, mockWindow };
+}
+
+async function waitTicks(n) {
+  for (let i = 0; i < (n || 8); i++) {
+    await Promise.resolve();
+  }
+}
+
+async function waitForWs(env) {
+  await env.state.wsReady;
+  assertTrue(Boolean(env.state.ws), 'WebSocket should open after WASM + renderer boot');
+}
+
+(async () => {
+  // === Scenario A: WebGPU path ===
+  const gpuEnv = createMockEnv('webgpu');
+  await waitForWs(gpuEnv);
+
+  // Critical HTML5 Canvas rule: requestAdapter & requestDevice MUST precede stage.getContext('webgpu'),
+  // and stage.getContext('2d') must NEVER be called.
+  const idxAdapter = gpuEnv.state.gpuEvents.indexOf('requestAdapter');
+  const idxDevice = gpuEnv.state.gpuEvents.indexOf('requestDevice');
+  const idxGetCtx = gpuEnv.state.gpuEvents.indexOf('stage.getContext(webgpu)');
+  assertTrue(idxAdapter >= 0 && idxDevice > idxAdapter && idxGetCtx > idxDevice,
+    'requestAdapter -> requestDevice -> stage.getContext(webgpu) ordering: ' + gpuEnv.state.gpuEvents.join(','));
+  assertEq(gpuEnv.state.stageContextCalls.includes('2d'), false, 'stage must not request 2d context in WebGPU mode');
+  assertEq(gpuEnv.elements['renderLabel'].textContent, 'WASM • WebGPU', 'WebGPU status pill');
+
+  gpuEnv.state.ws.onopen();
+  // 1. Feed real 640x480 PNG keyframe over WS -> synchronous WASM decode -> WebGPU writeTexture.
+  gpuEnv.state.ws.onmessage({ data: KF1_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, 1, 'keyframe writeTexture count');
+  const wt1 = gpuEnv.state.writeTextures[0];
+  assertEq(wt1.width, 640, 'kf1 width');
+  assertEq(wt1.height, 480, 'kf1 height');
+  assertTrue(wt1.zeroCopyWasmBuffer, 'kf1 uploaded directly from WASM linear memory');
+  assertBytesExact(wt1.data, RGBA1, 'WebGPU 640x480 keyframe');
+  assertPixel(wt1.data, 640, 10, 20, RGBA1, 'WebGPU kf1 inside 300x150');
+  assertPixel(wt1.data, 640, 600, 440, RGBA1, 'WebGPU kf1 outside 300x150 (600,440)');
+  assertPixel(wt1.data, 640, 639, 479, RGBA1, 'WebGPU kf1 corner (639,479)');
+  assertEq(gpuEnv.state.draws.length, 1, 'kf1 fullscreen triangle draw');
+  assertEq(gpuEnv.state.draws[0].vertexCount, 3, 'fullscreen triangle vertex count');
+  assertEq(gpuEnv.state.submits, 1, 'kf1 queue submit');
+  assertEq(gpuEnv.elements['coordReadout'].textContent, '640x480 · ptr (600, 440)', 'kf1 pointer readout');
+
+  // 2. Feed real 640x480 XOR-RLE delta -> bit-exact 640x480 RGBA8888, reuses GPUTexture.
+  gpuEnv.state.ws.onmessage({ data: DELTA_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, 2, 'delta writeTexture count');
+  assertEq(gpuEnv.state.textures.length, 1, 'texture reused when dimensions stay 640x480');
+  const wt2 = gpuEnv.state.writeTextures[1];
+  assertBytesExact(wt2.data, RGBA2, 'WebGPU 640x480 XOR-RLE delta');
+  assertPixel(wt2.data, 640, 10, 20, RGBA2, 'WebGPU delta inside 300x150');
+  assertPixel(wt2.data, 640, 600, 440, RGBA2, 'WebGPU delta outside 300x150 (600,440)');
+  assertPixel(wt2.data, 640, 639, 479, RGBA2, 'WebGPU delta corner (639,479)');
+  assertEq(gpuEnv.elements['coordReadout'].textContent, '640x480 · ptr (612, 448)', 'delta pointer readout');
+
+  // 3. Dimension change (640x480 -> 320x240) destroys old texture and creates new 320x240 texture + bindGroup.
+  gpuEnv.state.ws.onmessage({ data: KF_SMALL_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.textures.length, 2, 'new texture created on dimension change');
+  assertTrue(gpuEnv.state.textures[0].destroyed, 'old 640x480 texture destroyed on resize');
+  assertEq(gpuEnv.state.textures[1].width, 320, 'resized texture width');
+  assertEq(gpuEnv.state.textures[1].height, 240, 'resized texture height');
+  assertEq(gpuEnv.state.bindGroups.length, 2, 'new bindGroup created on resize');
+  assertBytesExact(gpuEnv.state.writeTextures[2].data, RGBA_SMALL, 'WebGPU 320x240 resize keyframe');
+
+  // 4. Fault resilience: malformed delta, dimension-mismatch delta, and malformed PNG never corrupt rendered FB.
+  const uploadsBeforeFaults = gpuEnv.state.writeTextures.length;
+  gpuEnv.state.ws.onmessage({ data: BAD_DELTA_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforeFaults, 'malformed delta must not upload');
+  gpuEnv.state.ws.onmessage({ data: DELTA_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforeFaults, 'dimension-mismatch delta must return NeedsKeyframe and not upload');
+  gpuEnv.state.ws.onmessage({ data: BAD_PNG_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforeFaults, 'malformed PNG must not upload');
+  // After malformed PNG invalidated has_keyframe, even a well-formed 320x240 delta must be rejected (NeedsKeyframe)!
+  gpuEnv.state.ws.onmessage({ data: VALID_SMALL_DELTA_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforeFaults, 'delta after malformed PNG must not XOR stale frame');
+
+  // Recover cleanly on next valid 640x480 keyframe.
+  gpuEnv.state.ws.onmessage({ data: KF1_WIRE.slice().buffer });
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforeFaults + 1, 'valid keyframe recovers cleanly');
+  assertBytesExact(gpuEnv.state.writeTextures[uploadsBeforeFaults].data, RGBA1, 'recovery 640x480 keyframe');
+
+  // 5. WebGPU device.lost recovery: recreates device/pipeline/texture and re-presents current 640x480 FB.
+  const uploadsBeforeLost = gpuEnv.state.writeTextures.length;
+  gpuEnv.state.deviceLostTriggers[0]({ reason: 'unknown', message: 'simulated gpu reset' });
+  await waitTicks(16);
+  assertEq(gpuEnv.elements['renderLabel'].textContent, 'WASM • WebGPU', 'status pill restored after device.lost');
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforeLost + 1, 'current framebuffer re-uploaded after device.lost');
+  assertBytesExact(gpuEnv.state.writeTextures[uploadsBeforeLost].data, RGBA1, 're-uploaded 640x480 FB after device.lost');
+
+  // 6. Pointer mapping via WASM stage_map_point (letterboxed 1920x1080 rect -> 640x480: x=240..1680).
+  gpuEnv.stageEl.dispatch('pointermove', { clientX: 960, clientY: 540 });
+  assertEq(gpuEnv.elements['coordReadout'].textContent, '640x480 · hover (320, 240)', 'letterboxed WASM stage_map_point center');
+  gpuEnv.stageEl.dispatch('pointermove', { clientX: 50, clientY: 540 });
+  assertEq(gpuEnv.elements['coordReadout'].textContent, '640x480 · hover (0, 240)', 'letterboxed WASM stage_map_point pillarbox clamp');
+
+  // 7. Takeover cursor hiding via WASM cursor_should_hide_native (delta_wire set cursor_visible=false).
+  gpuEnv.state.ws.onmessage({ data: DELTA_WIRE.slice().buffer });
+  gpuEnv.elements['btnTakeover'].onclick();
+  await waitTicks(8);
+  assertTrue(gpuEnv.elements['viewport'].classList.contains('hide-cursor'), 'takeover hides native cursor when cursor_visible=false');
+  gpuEnv.elements['btnTakeover'].onclick();
+  await waitTicks(8);
+  assertEq(gpuEnv.elements['viewport'].classList.contains('hide-cursor'), false, 'releasing takeover restores native cursor');
+
+  // 8. PNG-poll fallback via video_decode_png_raw (valid 640x480 PNG then malformed PNG).
+  gpuEnv.elements['btnStreamMode'].onclick();
+  assertEq(gpuEnv.state.intervals.size, 1, 'PNG poll interval registered');
+  const uploadsBeforePoll = gpuEnv.state.writeTextures.length;
+  gpuEnv.state.nextPngPollBytes = KF2_PNG;
+  for (const fn of gpuEnv.state.intervals.values()) await fn();
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforePoll + 1, 'PNG poll uploaded via WebGPU');
+  assertBytesExact(gpuEnv.state.writeTextures[uploadsBeforePoll].data, RGBA2, 'PNG poll 640x480 video_decode_png_raw');
+  assertPixel(gpuEnv.state.writeTextures[uploadsBeforePoll].data, 640, 600, 440, RGBA2, 'PNG poll pixel (600,440)');
+  assertEq(gpuEnv.elements['wsLabel'].textContent, 'PNG', 'PNG poll wsLabel');
+  // Malformed PNG in poll must not upload or corrupt.
+  gpuEnv.state.nextPngPollBytes = new Uint8Array([1, 2, 3, 4]);
+  for (const fn of gpuEnv.state.intervals.values()) await fn();
+  assertEq(gpuEnv.state.writeTextures.length, uploadsBeforePoll + 1, 'malformed PNG poll must not upload');
+
+  // === Scenario B: 2D Canvas Fallback (navigator.gpu === undefined) ===
+  const ctx2dEnv = createMockEnv('none');
+  await waitForWs(ctx2dEnv);
+  assertEq(ctx2dEnv.state.stageContextCalls.includes('webgpu'), false, '2D fallback must not call getContext(webgpu)');
+  assertEq(ctx2dEnv.state.stageContextCalls.includes('2d'), true, '2D fallback must acquire 2d context');
+  assertEq(ctx2dEnv.elements['renderLabel'].textContent, 'WASM • 2D', '2D fallback status pill');
+
+  ctx2dEnv.state.ws.onopen();
+  ctx2dEnv.state.ws.onmessage({ data: KF1_WIRE.slice().buffer });
+  assertEq(ctx2dEnv.state.putImageDataCalls.length, 1, '2D keyframe putImageData');
+  assertBytesExact(ctx2dEnv.state.putImageDataCalls[0].data, RGBA1, '2D 640x480 keyframe');
+  assertPixel(ctx2dEnv.state.putImageDataCalls[0].data, 640, 600, 440, RGBA1, '2D kf1 outside 300x150 (600,440)');
+
+  ctx2dEnv.state.ws.onmessage({ data: DELTA_WIRE.slice().buffer });
+  assertEq(ctx2dEnv.state.putImageDataCalls.length, 2, '2D delta putImageData');
+  assertBytesExact(ctx2dEnv.state.putImageDataCalls[1].data, RGBA2, '2D 640x480 XOR-RLE delta');
+  assertPixel(ctx2dEnv.state.putImageDataCalls[1].data, 640, 600, 440, RGBA2, '2D delta outside 300x150 (600,440)');
+
+  // 2D PNG-poll fallback via video_decode_png_raw.
+  ctx2dEnv.elements['btnStreamMode'].onclick();
+  ctx2dEnv.state.nextPngPollBytes = KF2_PNG;
+  for (const fn of ctx2dEnv.state.intervals.values()) await fn();
+  assertEq(ctx2dEnv.state.putImageDataCalls.length, 3, '2D PNG poll putImageData');
+  assertBytesExact(ctx2dEnv.state.putImageDataCalls[2].data, RGBA2, '2D PNG poll 640x480');
+
+  // === Scenario C: navigator.gpu present but requestAdapter() returns null ===
+  const nullAdapterEnv = createMockEnv('null-adapter');
+  await waitForWs(nullAdapterEnv);
+  assertEq(nullAdapterEnv.state.stageContextCalls.includes('webgpu'), false,
+    'must NOT lock stage canvas to webgpu when requestAdapter() returns null');
+  assertEq(nullAdapterEnv.state.stageContextCalls.includes('2d'), true,
+    'must fall back cleanly to 2d context when requestAdapter() returns null');
+  assertEq(nullAdapterEnv.elements['renderLabel'].textContent, 'WASM • 2D', 'null-adapter 2D status pill');
+  nullAdapterEnv.state.ws.onopen();
+  nullAdapterEnv.state.ws.onmessage({ data: KF1_WIRE.slice().buffer });
+  assertEq(nullAdapterEnv.state.putImageDataCalls.length, 1, 'null-adapter 2D keyframe render');
+  assertBytesExact(nullAdapterEnv.state.putImageDataCalls[0].data, RGBA1, 'null-adapter 2D 640x480 keyframe');
+
+  log('WATCH_VM_OK');
+})().catch(err => {
+  log('FAIL: ' + (err && err.stack ? (err + '\n' + err.stack) : String(err)));
+});
+"#,
+    );
+
+    let scratch = ScratchDir::new("watch-wasm-vm")?;
+    let harness_path = scratch.path()?.join("watch_wasm_vm_check.js");
+    std::fs::write(&harness_path, js.as_bytes())
+        .map_err(|e| format!("write {}: {e}", harness_path.display()))?;
+
+    let out = ProcessCommand::new(&vm_bin)
+        .arg(&harness_path)
+        .output()
+        .map_err(|e| format!("run JS/WASM VM `{vm_bin}`: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "JS/WASM VM `{vm_bin}` failed (status {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        !stdout.contains("FAIL:"),
+        "JS/WASM VM `{vm_bin}` reported failure:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("WATCH_VM_OK"),
+        "expected WATCH_VM_OK sentinel from `{vm_bin}`, got:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     Ok(())
 }
