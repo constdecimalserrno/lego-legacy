@@ -599,7 +599,7 @@ impl Drop for SimSessionGuard {
 
 struct SimChild {
     addr: SocketAddr,
-    ephemeral_dir: String,
+    ephemeral_dir: Option<String>,
     world: Rc<RefCell<SimWorld>>,
     stopped: bool,
 }
@@ -628,7 +628,9 @@ impl ChildHandle for SimChild {
         self.stopped = true;
         let mut world = self.world.borrow_mut();
         world.registry.live_children.remove(&self.addr);
-        world.registry.ephemeral_dirs.remove(&self.ephemeral_dir);
+        if let Some(dir) = &self.ephemeral_dir {
+            world.registry.ephemeral_dirs.remove(dir);
+        }
     }
 }
 
@@ -895,6 +897,7 @@ impl SupervisorBackend for SimBackend {
         &mut self,
         title_key: &str,
         route: Option<&RouteSource>,
+        ephemeral_data_root: bool,
         stop: &AtomicBool,
     ) -> Result<Self::Child, String> {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -943,7 +946,11 @@ impl SupervisorBackend for SimBackend {
         let flip_interval_ms = world.rng.gen_range_u64(20, 60);
         let now_ms = world.clock.now_ms();
         let addr = world.registry.alloc_addr()?;
-        let ephemeral_dir = world.registry.alloc_ephemeral_dir();
+        let ephemeral_dir = if ephemeral_data_root {
+            Some(world.registry.alloc_ephemeral_dir())
+        } else {
+            None
+        };
         world.registry.total_spawns = world.registry.total_spawns.saturating_add(1);
         world.registry.live_children.insert(
             addr,
@@ -1775,8 +1782,10 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
                     &mut digest,
                 )?;
             }
-            // Now test a 0-event segment (`lego-stunt-rally` has no routes -> FreePlay
-            // with `events == 0, max_flip == 0` in Script mode!) under slow setup().
+            // Now test a 0-route FreePlay segment (`lego-stunt-rally` has no routes ->
+            // FreePlay with `source == "none"` in Script mode) under slow setup():
+            // `route_done_at_ms` must stay `None` BOTH during setup (`flip: null`) AND
+            // after flip 0, and must NOT be kicked after `linger_ms`.
             let zero_setup_ms = world
                 .borrow_mut()
                 .rng
@@ -1794,10 +1803,11 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
             )?;
             if zero_resp.status != 200 {
                 return Err(format!(
-                    "phase1a zero-event free-play tune failed: status {}",
+                    "phase1a zero-route free-play tune failed: status {}",
                     zero_resp.status
                 ));
             }
+            let free_play_gen = state.generation();
             world
                 .borrow_mut()
                 .clock
@@ -1807,31 +1817,45 @@ fn run_seed(seed: u64) -> Result<SimSummary, String> {
             steps += 1;
             if engine.active_segment_diag().and_then(|(_, d)| d).is_some() {
                 return Err(
-                    "0-event segment armed route_done_at_ms during setup() with flip: null"
+                    "0-route FreePlay armed route_done_at_ms during setup() with flip: null"
                         .to_owned(),
                 );
             }
             check_invariants(
-                "phase1a_zero_event_setup",
+                "phase1a_zero_route_setup",
                 &state,
                 &engine,
                 &world,
                 &mut mono,
                 &mut digest,
             )?;
-            // 1ms later setup completes (`flip: Some(0)`) -> `route_done_at_ms` arms cleanly.
+            // 1ms later setup completes (`flip: Some(0)`) -> 0-route FreePlay MUST NOT arm
+            // `route_done_at_ms`, and advancing past `linger_ms` MUST NOT kick it.
             world.borrow_mut().clock.advance(1);
             let t_done = world.borrow().clock.now_ms();
             engine.tick(t_done);
             steps += 1;
-            if engine.active_segment_diag().and_then(|(_, d)| d) != Some(t_done) {
+            if engine.active_segment_diag().and_then(|(_, d)| d).is_some() {
                 return Err(format!(
-                    "0-event segment failed to arm route_done_at_ms at setup completion {t_done}: {:?}",
+                    "0-route FreePlay erroneously armed route_done_at_ms at flip 0: {:?}",
                     engine.active_segment_diag()
                 ));
             }
+            world
+                .borrow_mut()
+                .clock
+                .advance(linger_ms.saturating_add(100));
+            let t_after_linger = world.borrow().clock.now_ms();
+            engine.tick(t_after_linger);
+            steps += 1;
+            if state.generation() != free_play_gen {
+                return Err(format!(
+                    "0-route FreePlay in Script mode was kicked after linger_ms ({free_play_gen} -> {})",
+                    state.generation()
+                ));
+            }
             check_invariants(
-                "phase1a_zero_event_armed",
+                "phase1a_zero_route_persists",
                 &state,
                 &engine,
                 &world,

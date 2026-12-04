@@ -158,6 +158,10 @@ pub struct ChildSpawnSpec<'a> {
     pub runs_dir: &'a Path,
     pub local_audio: bool,
     pub data_dir: Option<&'a Path>,
+    /// When `true`, pass `--data-root <ephemeral_dir>` so automated Script/Agent
+    /// runs stay deterministic and never touch player saves. When `false`
+    /// (Human Free Play), omit `--data-root` so saves persist in `game-data/`.
+    pub ephemeral_data_root: bool,
 }
 
 type ChildLaunchFn = dyn Fn(&ChildSpawnSpec<'_>) -> Result<Command, String> + Send + Sync;
@@ -234,10 +238,12 @@ pub fn real_title_command(spec: &ChildSpawnSpec<'_>) -> Result<Command, String> 
         "live",
         "--no-session-registry",
     ])
-    .arg("--data-root")
-    .arg(spec.ephemeral_dir)
-    .env("LEGO_LEGACY_RUNS", spec.runs_dir);
+    .env("LEGO_LEGACY_RUNS", spec.runs_dir)
+    .env_remove("LEGO_LEGACY_TOKEN");
 
+    if spec.ephemeral_data_root {
+        cmd.arg("--data-root").arg(spec.ephemeral_dir);
+    }
     if let Some(rp) = spec.route_path {
         cmd.arg("--pace-route").arg("--route").arg(rp);
     }
@@ -387,12 +393,17 @@ impl ManagedChild {
     /// `--route` and `--pace-route` when `None` for clean free-play / live agent
     /// launches), wait for its announced control URL, and return a RAII [`ManagedChild`].
     ///
+    /// When `ephemeral_data_root` is `false` (Human Free Play), the child uses
+    /// the player's persistent `game-data/` profile instead of `--data-root`;
+    /// only the temporary scratch dir (for `LEGO_LEGACY_RUNS`) is deleted on stop.
+    ///
     /// # Errors
     /// Returns an error (after killing any partial child and removing the
     /// ephemeral dir) if spawning fails, the child exits early, or startup times out.
     pub fn spawn(
         title_key: &str,
         route: Option<&RouteSource>,
+        ephemeral_data_root: bool,
         config: &RunnerConfig,
         stop: &AtomicBool,
     ) -> Result<Self, String> {
@@ -426,6 +437,7 @@ impl ManagedChild {
             runs_dir: &runs_dir,
             local_audio: config.local_audio,
             data_dir: config.playlist_config.data_dir.as_deref(),
+            ephemeral_data_root,
         };
         let mut cmd = match config.child_launcher.build(&spec) {
             Ok(cmd) => cmd,
@@ -603,6 +615,7 @@ pub trait SupervisorBackend: ChildHttpTransport {
         &mut self,
         title_key: &str,
         route: Option<&RouteSource>,
+        ephemeral_data_root: bool,
         stop: &AtomicBool,
     ) -> Result<Self::Child, String>;
 
@@ -653,9 +666,10 @@ impl SupervisorBackend for RealSupervisorBackend {
         &mut self,
         title_key: &str,
         route: Option<&RouteSource>,
+        ephemeral_data_root: bool,
         stop: &AtomicBool,
     ) -> Result<Self::Child, String> {
-        ManagedChild::spawn(title_key, route, &self.config, stop)
+        ManagedChild::spawn(title_key, route, ephemeral_data_root, &self.config, stop)
     }
 
     fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
@@ -723,8 +737,9 @@ fn drain_pipe<R: io::Read>(
 struct ActiveSegment<C: ChildHandle> {
     child: C,
     started_at_ms: u64,
-    max_flip: u64,
-    events: usize,
+    /// `Some((events, max_flip))` for scheduled/explicit route segments;
+    /// `None` for Free Play segments (`now_playing.source == "none"`).
+    route_bounds: Option<(usize, u64)>,
     saw_route_active: bool,
     route_done_at_ms: Option<u64>,
 }
@@ -845,15 +860,20 @@ fn poll_child_status_via<T: ChildHttpTransport + ?Sized>(
 /// reporting `flip: null, route_active: false` until flip 0. Never arm
 /// `route_done_at_ms` until either `route_active` has been observed `true` or
 /// `flips.is_some()` confirms the guest has finished `setup()`.
+///
+/// When `route_bounds` is `None` (Free Play with `now_playing.source == "none"`),
+/// there is no route to complete, so `route_done_at_ms` is never armed.
 pub(crate) fn update_route_done_at(
     saw_route_active: &mut bool,
     route_done_at_ms: &mut Option<u64>,
-    events: usize,
-    max_flip: u64,
+    route_bounds: Option<(usize, u64)>,
     route_active: bool,
     flips: Option<u64>,
     now_ms: u64,
 ) {
+    let Some((events, max_flip)) = route_bounds else {
+        return;
+    };
     if route_active {
         *saw_route_active = true;
         *route_done_at_ms = None;
@@ -967,9 +987,9 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
             prev.child.stop();
         }
 
-        let child = self
-            .backend
-            .spawn_child(&entry.title_key, Some(&entry.source), &self.stop)?;
+        let child =
+            self.backend
+                .spawn_child(&entry.title_key, Some(&entry.source), true, &self.stop)?;
         let addr = child.control_addr();
 
         if post_effect != ChildModeEffect::None {
@@ -997,8 +1017,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         self.active = Some(ActiveSegment {
             child,
             started_at_ms: now_ms,
-            max_flip: entry.max_flip,
-            events: entry.events,
+            route_bounds: Some((entry.events, entry.max_flip)),
             saw_route_active: false,
             route_done_at_ms: None,
         });
@@ -1013,7 +1032,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         now_ms: u64,
     ) -> Result<(), String> {
         let has_route = matches!(target, TuneTarget::PlaylistIndex(_));
-        let (_, post_effect) = self
+        let (next_mode, post_effect) = self
             .state
             .read(|s| s.planned_tune_mode(agent, human, has_route));
 
@@ -1029,9 +1048,12 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                     prev.child.stop();
                 }
 
-                let mut child =
-                    self.backend
-                        .spawn_child(&entry.title_key, Some(&entry.source), &self.stop)?;
+                let mut child = self.backend.spawn_child(
+                    &entry.title_key,
+                    Some(&entry.source),
+                    true,
+                    &self.stop,
+                )?;
                 let addr = child.control_addr();
                 if post_effect != ChildModeEffect::None {
                     if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, post_effect) {
@@ -1054,8 +1076,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 self.active = Some(ActiveSegment {
                     child,
                     started_at_ms: now_ms,
-                    max_flip: entry.max_flip,
-                    events: entry.events,
+                    route_bounds: Some((entry.events, entry.max_flip)),
                     saw_route_active: false,
                     route_done_at_ms: None,
                 });
@@ -1071,7 +1092,12 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                     prev.child.stop();
                 }
 
-                let mut child = self.backend.spawn_child(&title.key, None, &self.stop)?;
+                // Human Free Play uses the player's persistent game-data profile
+                // (`ephemeral_data_root = false`); Script and Agent stay ephemeral.
+                let ephemeral_data_root = next_mode != TvMode::Human;
+                let mut child =
+                    self.backend
+                        .spawn_child(&title.key, None, ephemeral_data_root, &self.stop)?;
                 let addr = child.control_addr();
                 if post_effect != ChildModeEffect::None {
                     if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, post_effect) {
@@ -1089,8 +1115,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 self.active = Some(ActiveSegment {
                     child,
                     started_at_ms: now_ms,
-                    max_flip: 0,
-                    events: 0,
+                    route_bounds: None,
                     saw_route_active: false,
                     route_done_at_ms: None,
                 });
@@ -1216,8 +1241,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 update_route_done_at(
                     &mut seg.saw_route_active,
                     &mut seg.route_done_at_ms,
-                    seg.events,
-                    seg.max_flip,
+                    seg.route_bounds,
                     sample.route_active,
                     sample.flips,
                     now_ms,
@@ -1245,8 +1269,16 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
             let (playlist_len, mode, cycle_paused) = self
                 .state
                 .read(|s| (s.playlist.len(), s.mode, s.cycle_paused));
-            if playlist_len > 0 && mode == TvMode::Script && !cycle_paused {
-                should_advance = true;
+            if playlist_len > 0 {
+                if mode != TvMode::Script {
+                    // No active child remains (e.g. a failed Human/Agent tune or channel
+                    // switch stopped the old child and could not spawn its replacement).
+                    // Restore Script mode so auto-recovery resumes instead of sticking in 503.
+                    self.state.write(TvState::on_child_exit);
+                }
+                if !cycle_paused {
+                    should_advance = true;
+                }
             }
         }
 
@@ -1431,8 +1463,7 @@ mod tests {
         update_route_done_at(
             &mut saw_active,
             &mut route_done_at_ms,
-            20,
-            500,
+            Some((20, 500)),
             false,
             None,
             t0,
@@ -1444,8 +1475,7 @@ mod tests {
         update_route_done_at(
             &mut saw_active,
             &mut route_done_at_ms,
-            0,
-            0,
+            Some((0, 0)),
             false,
             None,
             t0,
@@ -1457,8 +1487,7 @@ mod tests {
         update_route_done_at(
             &mut saw_active,
             &mut route_done_at_ms,
-            0,
-            0,
+            Some((0, 0)),
             false,
             Some(0),
             t1,
@@ -1468,12 +1497,240 @@ mod tests {
         // On a normal route: active -> inactive transition arms `route_done_at_ms`.
         let mut saw2 = false;
         let mut done2 = None;
-        update_route_done_at(&mut saw2, &mut done2, 10, 500, true, Some(1), t0);
+        update_route_done_at(&mut saw2, &mut done2, Some((10, 500)), true, Some(1), t0);
         assert!(saw2);
         assert!(done2.is_none());
         let t2 = t0 + 5_000;
-        update_route_done_at(&mut saw2, &mut done2, 10, 500, false, Some(501), t2);
+        update_route_done_at(&mut saw2, &mut done2, Some((10, 500)), false, Some(501), t2);
         assert_eq!(done2, Some(t2));
+    }
+
+    #[test]
+    fn zero_route_free_play_does_not_arm_route_done_at_on_flip_zero() {
+        let t0 = 1_000u64;
+        let mut saw_active = false;
+        let mut route_done_at_ms = None;
+
+        for (flip, ts) in [(None, t0), (Some(0), t0 + 1_000), (Some(500), t0 + 12_000)] {
+            update_route_done_at(
+                &mut saw_active,
+                &mut route_done_at_ms,
+                None,
+                false,
+                flip,
+                ts,
+            );
+            assert!(
+                route_done_at_ms.is_none(),
+                "0-route FreePlay must never arm route_done_at_ms (flip={flip:?}, ts={ts})"
+            );
+        }
+    }
+
+    #[test]
+    fn real_title_command_distinguishes_ephemeral_vs_persistent_and_strips_token(
+    ) -> Result<(), String> {
+        use std::ffi::OsStr;
+
+        let eph_dir = Path::new("/tmp/lego-tv-test-eph");
+        let runs_dir = Path::new("/tmp/lego-tv-test-eph/runs");
+        let route_path = Path::new("/tmp/lego-tv-test-eph/seg.route");
+
+        let eph_cmd = real_title_command(&ChildSpawnSpec {
+            title_key: "lego-racers",
+            route_path: Some(route_path),
+            ephemeral_dir: eph_dir,
+            runs_dir,
+            local_audio: false,
+            data_dir: None,
+            ephemeral_data_root: true,
+        })?;
+        let eph_args: Vec<&OsStr> = eph_cmd.get_args().collect();
+        assert!(eph_args.contains(&OsStr::new("--data-root")));
+        assert!(eph_args.contains(&eph_dir.as_os_str()));
+        assert!(eph_args.contains(&OsStr::new("--route")));
+        assert!(
+            eph_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("LEGO_LEGACY_TOKEN") && v.is_none()),
+            "expected LEGO_LEGACY_TOKEN to be explicitly removed"
+        );
+
+        let persistent_cmd = real_title_command(&ChildSpawnSpec {
+            title_key: "lego-racers",
+            route_path: None,
+            ephemeral_dir: eph_dir,
+            runs_dir,
+            local_audio: true,
+            data_dir: None,
+            ephemeral_data_root: false,
+        })?;
+        let persistent_args: Vec<&OsStr> = persistent_cmd.get_args().collect();
+        assert!(
+            !persistent_args.contains(&OsStr::new("--data-root")),
+            "Human Free Play must omit --data-root to preserve game-data saves, got {persistent_args:?}"
+        );
+        assert!(!persistent_args.contains(&OsStr::new("--route")));
+        assert!(persistent_args.contains(&OsStr::new("--audio")));
+        assert!(
+            persistent_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("LEGO_LEGACY_TOKEN") && v.is_none()),
+            "expected LEGO_LEGACY_TOKEN to be explicitly removed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_tune_in_human_or_agent_mode_recovers_to_script_on_next_tick() -> Result<(), String> {
+        use crate::playlist::{PlaylistEntry, RunnableTitle};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct MiniChild(SocketAddr);
+        impl ChildHandle for MiniChild {
+            fn control_addr(&self) -> SocketAddr {
+                self.0
+            }
+            fn try_exited(&mut self) -> bool {
+                false
+            }
+            fn stop(&mut self) {}
+        }
+
+        struct MiniBackend {
+            next_port: u16,
+            fail_next: bool,
+            spawns: Vec<(String, bool, bool)>,
+        }
+        impl ChildHttpTransport for MiniBackend {
+            type Stream = io::Cursor<Vec<u8>>;
+            fn exchange(
+                &self,
+                _addr: SocketAddr,
+                _request_wire: &[u8],
+                _timeout: Duration,
+            ) -> Result<Self::Stream, String> {
+                let body = r#"{"ok":true,"flip":1,"route_active":false,"declared_ms":100,"finished":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                Ok(io::Cursor::new(resp.into_bytes()))
+            }
+        }
+        impl SupervisorBackend for MiniBackend {
+            type Child = MiniChild;
+            fn spawn_child(
+                &mut self,
+                title_key: &str,
+                route: Option<&RouteSource>,
+                ephemeral_data_root: bool,
+                _stop: &AtomicBool,
+            ) -> Result<Self::Child, String> {
+                self.spawns
+                    .push((title_key.to_owned(), route.is_some(), ephemeral_data_root));
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("simulated spawn failure".to_owned());
+                }
+                let port = self.next_port;
+                self.next_port = self.next_port.saturating_add(1);
+                Ok(MiniChild(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                )))
+            }
+            fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
+                Err("unused".to_owned())
+            }
+            fn update_session_title(&mut self, _title_key: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let entries = vec![PlaylistEntry {
+            title_key: "lego-racers".to_owned(),
+            title_name: "LEGO Racers".to_owned(),
+            route_name: "first-race".to_owned(),
+            source: RouteSource::Bundled(""),
+            max_flip: 100,
+            events: 2,
+        }];
+        let titles = vec![
+            RunnableTitle {
+                key: "lego-racers".to_owned(),
+                name: "LEGO Racers".to_owned(),
+            },
+            RunnableTitle {
+                key: "lego-chess".to_owned(),
+                name: "LEGO Chess".to_owned(),
+            },
+        ];
+        let state = SharedState::new(TvState::new(entries, titles, false, 300));
+        let stop = Arc::new(AtomicBool::new(false));
+        let backend = MiniBackend {
+            next_port: 42_000,
+            fail_next: false,
+            spawns: Vec::new(),
+        };
+        let mut engine =
+            SupervisorEngine::new(backend, state.clone(), stop, Duration::from_secs(8), None);
+        engine.start_initial(1_000);
+        assert!(state.active_child().1.is_some());
+
+        // Enter Human mode via FreePlay -> ephemeral_data_root must be false.
+        let (tx, rx) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::Tune {
+                target: TuneTarget::FreePlay {
+                    title: RunnableTitle {
+                        key: "lego-chess".to_owned(),
+                        name: "LEGO Chess".to_owned(),
+                    },
+                    channel_index: None,
+                },
+                agent: None,
+                human: Some(true),
+                reply: tx,
+            },
+            2_000,
+        );
+        rx.recv().map_err(|e| e.to_string())??;
+        assert_eq!(state.read(|s| s.mode), TvMode::Human);
+        assert_eq!(
+            engine.backend().spawns.last(),
+            Some(&("lego-chess".to_owned(), false, false))
+        );
+
+        // Now fail a tune while in Human mode -> active child is cleared, tune returns Err,
+        // and the next tick restores Script mode and spawns a replacement child cleanly.
+        engine.backend_mut().fail_next = true;
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::Tune {
+                target: TuneTarget::FreePlay {
+                    title: RunnableTitle {
+                        key: "lego-racers".to_owned(),
+                        name: "LEGO Racers".to_owned(),
+                    },
+                    channel_index: Some(0),
+                },
+                agent: None,
+                human: Some(true),
+                reply: tx2,
+            },
+            3_000,
+        );
+        assert!(rx2.recv().map_err(|e| e.to_string())?.is_err());
+        assert!(state.active_child().1.is_none());
+
+        engine.tick(3_100);
+        assert_eq!(state.read(|s| s.mode), TvMode::Script);
+        assert!(
+            state.active_child().1.is_some(),
+            "supervisor must recover from failed Human tune instead of staying stuck in 503"
+        );
+        Ok(())
     }
 
     #[test]

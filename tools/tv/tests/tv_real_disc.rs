@@ -497,9 +497,11 @@ fn real_title_launcher_with_fallback(fallback_bin: PathBuf) -> ChildLauncher {
             "live",
             "--no-session-registry",
         ])
-        .arg("--data-root")
-        .arg(spec.ephemeral_dir)
-        .env("LEGO_LEGACY_RUNS", spec.runs_dir);
+        .env("LEGO_LEGACY_RUNS", spec.runs_dir)
+        .env_remove("LEGO_LEGACY_TOKEN");
+        if spec.ephemeral_data_root {
+            cmd.arg("--data-root").arg(spec.ephemeral_dir);
+        }
         if let Some(rp) = spec.route_path {
             cmd.arg("--pace-route").arg("--route").arg(rp);
         }
@@ -794,8 +796,8 @@ fn sim_child_matches_real_title_contract_without_drift() -> Result<(), String> {
         ..RunnerConfig::default()
     };
 
-    let mut real_child = ManagedChild::spawn(candidate.title.key, None, &real_cfg, &stop)?;
-    let mut sim_child = ManagedChild::spawn(candidate.title.key, None, &sim_cfg, &stop)?;
+    let mut real_child = ManagedChild::spawn(candidate.title.key, None, true, &real_cfg, &stop)?;
+    let mut sim_child = ManagedChild::spawn(candidate.title.key, None, true, &sim_cfg, &stop)?;
 
     let real_http =
         HttpClient::new(real_child.control_addr()).with_timeout(Duration::from_secs(15));

@@ -4,7 +4,7 @@ use lego_legacy_core::host::{headless::Headless, Host};
 use lego_tv::cli::{parse_args, ParsedCli, TvCli, USAGE};
 use lego_tv::playlist::PlaylistConfig;
 use lego_tv::runner::{ChildLauncher, RunnerConfig};
-use lego_tv::server::{ServerConfig, TvServer};
+use lego_tv::server::{handoff_existing_instance, ServerConfig, StartError, TvServer};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -67,6 +67,10 @@ fn open_in_browser(url: &str) {
 fn run_daemon(cli: TvCli) -> ExitCode {
     lego_legacy_core::host::listen();
 
+    let handoff_title = cli.title.clone();
+    let handoff_route = cli.route.clone();
+    let open_browser = cli.open_browser;
+
     let playlist_config = PlaylistConfig {
         routes_dirs: cli.routes_dirs,
         include_default_disk_roots: true,
@@ -99,9 +103,25 @@ fn run_daemon(cli: TvCli) -> ExitCode {
         session_dir_override: None,
     };
 
-    let mut server = match TvServer::start(server_cfg) {
+    let mut server = match TvServer::start_detailed(server_cfg) {
         Ok(s) => s,
-        Err(err) => {
+        Err(StartError::AddrInUse { bind, message }) => {
+            if let Some(handoff) =
+                handoff_existing_instance(&bind, handoff_title.as_deref(), handoff_route.as_deref())
+            {
+                if let Some(err) = handoff.tune_error {
+                    eprintln!("lego-tv: warning: failed to tune running instance: {err}");
+                }
+                if open_browser {
+                    open_in_browser(&handoff.tv_url);
+                }
+                println!("lego-tv: already running at {}", handoff.tv_url);
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("lego-tv: {message}");
+            return ExitCode::FAILURE;
+        }
+        Err(StartError::Other(err)) => {
             eprintln!("lego-tv: {err}");
             return ExitCode::FAILURE;
         }
@@ -109,7 +129,7 @@ fn run_daemon(cli: TvCli) -> ExitCode {
 
     let tv_url = server.tv_url();
     println!("lego-tv listening on {} (TV UI: {tv_url})", server.url());
-    if cli.open_browser {
+    if open_browser {
         open_in_browser(&tv_url);
     }
 

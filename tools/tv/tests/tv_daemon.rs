@@ -26,20 +26,23 @@ use lego_tv::playlist::{
 use lego_tv::proxy::{
     ChildHttpTransport, WsRelaySession, WsStepOutcome, WsUpstreamTransport, UPSTREAM_WS_KEY,
 };
-use lego_tv::runner::{ChildHandle, RunnerConfig, SupervisorBackend, SupervisorEngine};
+use lego_tv::runner::{
+    ChildHandle, ChildLauncher, ChildSpawnSpec, RunnerConfig, SupervisorBackend, SupervisorEngine,
+};
 use lego_tv::server::{
-    dispatch_tv_api_with, handle_proxy_http_with, read_http_request, ServerConfig, TvServer,
+    dispatch_tv_api_with, handle_proxy_http_with, handoff_existing_instance, read_http_request,
+    ServerConfig, StartError, TvServer,
 };
 use lego_tv::state::{SharedState, TvState};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Cursor, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1233,6 +1236,7 @@ impl SupervisorBackend for DriftSimBackend {
         &mut self,
         title_key: &str,
         route: Option<&RouteSource>,
+        _ephemeral_data_root: bool,
         _stop: &AtomicBool,
     ) -> Result<Self::Child, String> {
         let mut world = self.world.borrow_mut();
@@ -1698,5 +1702,339 @@ fn sim_world_matches_real_tv_server_without_drift() -> Result<(), String> {
         real_trace.ws_delivered_post_switch_frame,
         "persistent downstream WS must deliver post-switch frame on both sim and real TvServer"
     );
+    Ok(())
+}
+
+#[test]
+fn single_instance_handoff_probes_live_tv_tunes_and_rejects_foreign_port_owner(
+) -> Result<(), String> {
+    let scratch = ScratchDir::new("single-instance")?;
+    let routes_root = scratch.path().join("routes");
+    write_route(&routes_root, "lego-racers", "seg-a", 5000)?;
+    write_route(&routes_root, "lego-island", "seg-b", 4000)?;
+
+    let mut server = start_stub_tv(
+        scratch.path(),
+        &routes_root,
+        Duration::from_secs(5),
+        15,
+        true,
+    )?;
+    let bind = server.addr().to_string();
+    let http = HttpClient::new(server.addr()).with_timeout(Duration::from_secs(10));
+    let _ = wait_for_generation(&http, 1, Duration::from_secs(10))?;
+
+    // 1. Attempting to start a second TvServer on the same bind hits AddrInUse.
+    let dup_cfg = ServerConfig {
+        bind: bind.clone(),
+        runner: RunnerConfig {
+            playlist_config: PlaylistConfig {
+                routes_dirs: vec![routes_root.clone()],
+                include_default_disk_roots: false,
+                runnable_override: Some(two_stub_titles()),
+                bundled_routes: &[],
+                ..PlaylistConfig::default()
+            },
+            child_launcher: stub_child_launcher(STUB_ENTRYPOINT, 15),
+            ephemeral_root: Some(scratch.path().join("ephemeral-dup")),
+            ..RunnerConfig::default()
+        },
+        agent_idle_secs: 300,
+        no_session_registry: true,
+        session_dir_override: None,
+    };
+    let dup_err = match TvServer::start_detailed(dup_cfg) {
+        Ok(_) => return Err("expected AddrInUse when binding duplicate TvServer".to_owned()),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(dup_err, StartError::AddrInUse { .. }),
+        "expected StartError::AddrInUse, got {dup_err:?}"
+    );
+
+    // 2. Direct handoff helper probes `/api/tv/status` and tunes to `lego-island`.
+    let handoff = handoff_existing_instance(&bind, Some("lego-island"), None)
+        .ok_or("expected handoff_existing_instance to detect live lego-tv")?;
+    assert_eq!(handoff.tv_url, format!("http://{bind}/tv"));
+    assert!(handoff.tuned, "expected handoff tune to succeed");
+    assert_eq!(handoff.tune_error, None);
+
+    let after_tune = http.get_json("/api/tv/status")?;
+    assert_eq!(
+        after_tune
+            .as_object()
+            .and_then(|o| o.get("now_playing"))
+            .and_then(JsonValue::as_object)
+            .and_then(|n| n.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("lego-island")
+    );
+
+    // 3. Shipped `lego-tv` binary targeting the same bind hands off cleanly and exits 0.
+    let bin = shipped_lego_tv_bin();
+    let out = Command::new(&bin)
+        .args(["--bind", &bind, "--title", "lego-racers"])
+        .output()
+        .map_err(|e| format!("run {} handoff: {e}", bin.display()))?;
+    assert!(
+        out.status.success(),
+        "expected shipped lego-tv handoff to exit 0, got {} stderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected_line = format!("lego-tv: already running at http://{bind}/tv");
+    assert!(
+        stdout.contains(&expected_line),
+        "expected stdout to contain `{expected_line}`, got:\n{stdout}"
+    );
+    let after_cli = http.get_json("/api/tv/status")?;
+    assert_eq!(
+        after_cli
+            .as_object()
+            .and_then(|o| o.get("now_playing"))
+            .and_then(JsonValue::as_object)
+            .and_then(|n| n.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("lego-racers")
+    );
+
+    server.stop();
+
+    // 4. When a non-lego-tv listener owns the port, handoff returns None and CLI fails.
+    let foreign = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let foreign_addr = foreign.local_addr().map_err(|e| e.to_string())?;
+    let foreign_bind = foreign_addr.to_string();
+    let foreign_stop = Arc::new(AtomicBool::new(false));
+    let fstop = Arc::clone(&foreign_stop);
+    let _ = foreign.set_nonblocking(true);
+    let foreign_thread = thread::spawn(move || {
+        while !fstop.load(Ordering::Relaxed) {
+            match foreign.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot tv ok",
+                    );
+                    let _ = conn.flush();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    assert_eq!(
+        handoff_existing_instance(&foreign_bind, None, None),
+        None,
+        "foreign HTTP 404 server must not be mistaken for lego-tv"
+    );
+    let fail_out = Command::new(&bin)
+        .args(["--bind", &foreign_bind, "--no-session-registry"])
+        .output()
+        .map_err(|e| format!("run {} foreign bind: {e}", bin.display()))?;
+    assert!(
+        !fail_out.status.success(),
+        "expected lego-tv to fail when foreign server owns port"
+    );
+
+    foreign_stop.store(true, Ordering::Relaxed);
+    let _ = foreign_thread.join();
+    Ok(())
+}
+
+#[test]
+fn zero_disc_startup_runs_idle_http_server_without_spawning_children() -> Result<(), String> {
+    let scratch = ScratchDir::new("zero-disc")?;
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&spawn_count);
+
+    let launcher = ChildLauncher::custom(move |_spec: &ChildSpawnSpec<'_>| {
+        sc.fetch_add(1, Ordering::SeqCst);
+        Err("should never spawn a child with zero runnable titles".to_owned())
+    });
+
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        runner: RunnerConfig {
+            playlist_config: PlaylistConfig {
+                routes_dirs: Vec::new(),
+                include_default_disk_roots: false,
+                runnable_override: Some(Vec::new()),
+                bundled_routes: &[],
+                ..PlaylistConfig::default()
+            },
+            linger: Duration::from_millis(100),
+            max_duration: None,
+            local_audio: false,
+            child_launcher: launcher,
+            ephemeral_root: Some(scratch.path().join("ephemeral")),
+        },
+        agent_idle_secs: 300,
+        no_session_registry: true,
+        session_dir_override: None,
+    };
+
+    let mut server = TvServer::start(cfg)?;
+    let http = HttpClient::new(server.addr()).with_timeout(Duration::from_secs(5));
+
+    // `/tv` HTML shell serves cleanly.
+    let (tv_status, _, _) = raw_http_call(server.addr(), "GET", "/tv")?;
+    assert_eq!(tv_status, 200);
+
+    // `/api/tv/status` and `/api/tv/playlist` report idle 0-disc state.
+    let status = http.get_json("/api/tv/status")?;
+    let sobj = status.as_object().ok_or("status not object")?;
+    assert_eq!(sobj.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(sobj.get("generation").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(
+        sobj.get("playlist_len").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert!(matches!(sobj.get("now_playing"), Some(JsonValue::Null)));
+    assert_eq!(
+        sobj.get("runnable_titles")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(0)
+    );
+
+    let playlist = http.get_json("/api/tv/playlist")?;
+    let pobj = playlist.as_object().ok_or("playlist not object")?;
+    assert_eq!(
+        pobj.get("entries")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(0)
+    );
+
+    // Wait across multiple supervisor ticks -> 0 spawns, still generation 0.
+    thread::sleep(Duration::from_millis(350));
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state().generation(), 0);
+
+    server.stop();
+
+    // Explicit `--title <unknown>` still returns a clear startup error.
+    let bad_title = TvServer::start(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        runner: RunnerConfig {
+            playlist_config: PlaylistConfig {
+                include_default_disk_roots: false,
+                runnable_override: Some(Vec::new()),
+                title_filter: Some("nonexistent".to_owned()),
+                bundled_routes: &[],
+                ..PlaylistConfig::default()
+            },
+            ..RunnerConfig::default()
+        },
+        agent_idle_secs: 300,
+        no_session_registry: true,
+        session_dir_override: None,
+    });
+    assert!(
+        bad_title.is_err(),
+        "explicit --title matching zero titles must still error"
+    );
+    Ok(())
+}
+
+#[test]
+fn human_free_play_uses_persistent_data_root_and_zero_route_free_play_stays_active(
+) -> Result<(), String> {
+    let scratch = ScratchDir::new("persistent-free-play")?;
+    let routes_root = scratch.path().join("routes");
+    write_route(&routes_root, "lego-racers", "seg-a", 5000)?;
+
+    let recorded: Arc<Mutex<Vec<(String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&recorded);
+    let inner = stub_child_launcher(STUB_ENTRYPOINT, 15);
+    let spy_launcher = ChildLauncher::custom(move |spec: &ChildSpawnSpec<'_>| {
+        if let Ok(mut guard) = rec.lock() {
+            guard.push((
+                spec.title_key.to_owned(),
+                spec.route_path.is_some(),
+                spec.ephemeral_data_root,
+            ));
+        }
+        inner.build(spec)
+    });
+
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        runner: RunnerConfig {
+            playlist_config: PlaylistConfig {
+                routes_dirs: vec![routes_root],
+                include_default_disk_roots: false,
+                runnable_override: Some(vec![
+                    RunnableTitle {
+                        key: "lego-racers".to_owned(),
+                        name: "LEGO Racers".to_owned(),
+                    },
+                    RunnableTitle {
+                        key: "lego-chess".to_owned(),
+                        name: "LEGO Chess".to_owned(),
+                    },
+                ]),
+                bundled_routes: &[],
+                ..PlaylistConfig::default()
+            },
+            // Very short linger (150ms) so any bug kicking 0-route FreePlay fires immediately.
+            linger: Duration::from_millis(150),
+            max_duration: None,
+            local_audio: false,
+            child_launcher: spy_launcher,
+            ephemeral_root: Some(scratch.path().join("ephemeral")),
+        },
+        agent_idle_secs: 300,
+        no_session_registry: true,
+        session_dir_override: None,
+    };
+
+    let mut server = TvServer::start(cfg)?;
+    let http = HttpClient::new(server.addr()).with_timeout(Duration::from_secs(10));
+    let _ = wait_for_generation(&http, 1, Duration::from_secs(10))?;
+
+    // 1. Initial Script route -> ephemeral_data_root == true.
+    // 2. Tune to 0-route title `lego-chess` in Script mode -> ephemeral_data_root == true,
+    //    AND stays active past 150ms linger without getting kicked!
+    let _ = http.post_json("/api/tv/tune", r#"{"title":"lego-chess"}"#)?;
+    let gen_script_fp = server.state().generation();
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        server.state().generation(),
+        gen_script_fp,
+        "0-route FreePlay in Script mode must not be kicked after linger"
+    );
+
+    // 3. Tune to `lego-racers` in Agent FreePlay -> ephemeral_data_root == true.
+    let _ = http.post_json("/api/tv/tune", r#"{"title":"lego-racers","agent":true}"#)?;
+
+    // 4. Tune to `lego-racers` with explicit route in Human mode -> ephemeral_data_root == true.
+    let _ = http.post_json(
+        "/api/tv/tune",
+        r#"{"title":"lego-racers","route":"seg-a","human":true}"#,
+    )?;
+
+    // 5. Tune to `lego-racers` in Human FreePlay (no route) -> ephemeral_data_root == false!
+    let _ = http.post_json("/api/tv/tune", r#"{"title":"lego-racers","human":true}"#)?;
+
+    let log = recorded
+        .lock()
+        .map_err(|_| "recorded mutex poisoned".to_owned())?
+        .clone();
+    assert_eq!(
+        log,
+        vec![
+            ("lego-racers".to_owned(), true, true),
+            ("lego-chess".to_owned(), false, true),
+            ("lego-racers".to_owned(), false, true),
+            ("lego-racers".to_owned(), true, true),
+            ("lego-racers".to_owned(), false, false),
+        ]
+    );
+
+    server.stop();
     Ok(())
 }

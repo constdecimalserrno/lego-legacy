@@ -3,19 +3,20 @@
 
 use crate::playlist::{build_playlist, ChannelMode};
 use crate::proxy::{
-    apply_child_mode_effect_via, forward_http_via, is_agent_mutating_request, serve_ws_relay,
-    ChildHttpTransport, RealHttpTransport,
+    apply_child_mode_effect_via, child_get_json, child_post_json, forward_http_via,
+    is_agent_mutating_request, serve_ws_relay, ChildHttpTransport, RealHttpTransport,
 };
 use crate::runner::{
     resolve_session_dir, RunnerConfig, SessionRegistry, SupervisorCmd, SupervisorHandle,
 };
 use crate::state::{ChildModeEffect, SharedState, TvMode, TvState};
 use lego_legacy_core::control::http::HttpResponse;
-use lego_legacy_core::control::json::{parse_json, JsonValue};
+use lego_legacy_core::control::json::{parse_json, write_json_str, JsonValue};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -31,6 +32,154 @@ const SUPERVISOR_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 const SSE_ROUTINE_INTERVAL: Duration = Duration::from_millis(200);
 /// Keepalive heartbeat interval for SSE clients.
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Timeout when probing an already-bound port for a live `lego-tv` instance.
+const HANDOFF_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Structured startup error returned by [`TvServer::start_detailed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// Binding `bind` failed with [`io::ErrorKind::AddrInUse`].
+    AddrInUse { bind: String, message: String },
+    /// Any other startup failure (playlist, socket setup, thread spawn).
+    Other(String),
+}
+
+impl StartError {
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::AddrInUse { message, .. } | Self::Other(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddrInUse { message, .. } | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Result of handing off a duplicate launch to an already-running `lego-tv` daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffResult {
+    pub addr: SocketAddr,
+    pub tv_url: String,
+    pub tuned: bool,
+    pub tune_error: Option<String>,
+}
+
+fn probe_addrs_for_bind(bind: &str) -> Vec<SocketAddr> {
+    let Ok(addrs) = bind.to_socket_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in addrs {
+        let addr = match raw.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), raw.port())
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), raw.port())
+            }
+            _ => raw,
+        };
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn display_tv_url_for_handoff(bind: &str, addr: SocketAddr) -> String {
+    if bind.starts_with("0.0.0.0:") || bind.starts_with("[::]:") {
+        format!("http://{addr}/tv")
+    } else {
+        format!("http://{bind}/tv")
+    }
+}
+
+fn build_handoff_tune_body(title: Option<&str>, route: Option<&Path>) -> Option<String> {
+    let title_trimmed = title.map(str::trim).filter(|s| !s.is_empty());
+    let route_name = route.and_then(|p| {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if p.extension().and_then(|e| e.to_str()) == Some("route") {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+    if title_trimmed.is_none() && route_name.is_none() {
+        return None;
+    }
+    let mut body = String::from("{");
+    let mut first = true;
+    if let Some(t) = title_trimmed {
+        body.push_str("\"title\":");
+        write_json_str(&mut body, t);
+        first = false;
+    }
+    if let Some(r) = route_name {
+        if !first {
+            body.push(',');
+        }
+        body.push_str("\"route\":");
+        write_json_str(&mut body, &r);
+    }
+    body.push('}');
+    Some(body)
+}
+
+/// Probe `bind` for a live `lego-tv` instance (`GET /api/tv/status` returning
+/// HTTP 200 with `"ok":true`). When found, optionally forward `POST /api/tv/tune`
+/// for `title`/`route` and return the handoff details.
+///
+/// Returns `None` when nothing responds or a non-`lego-tv` service owns the port.
+#[must_use]
+pub fn handoff_existing_instance(
+    bind: &str,
+    title: Option<&str>,
+    route: Option<&Path>,
+) -> Option<HandoffResult> {
+    for addr in probe_addrs_for_bind(bind) {
+        let Ok(val) = child_get_json(addr, "/api/tv/status", HANDOFF_PROBE_TIMEOUT) else {
+            continue;
+        };
+        let is_live_tv = val
+            .as_object()
+            .and_then(|o| o.get("ok"))
+            .and_then(JsonValue::as_bool)
+            == Some(true);
+        if !is_live_tv {
+            continue;
+        }
+
+        let (tuned, tune_error) = if let Some(body) = build_handoff_tune_body(title, route) {
+            match child_post_json(addr, "/api/tv/tune", &body, SUPERVISOR_CMD_TIMEOUT) {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e)),
+            }
+        } else {
+            (false, None)
+        };
+
+        return Some(HandoffResult {
+            addr,
+            tv_url: display_tv_url_for_handoff(bind, addr),
+            tuned,
+            tune_error,
+        });
+    }
+    None
+}
 
 /// Embedded zero-dependency HTML/CSS/JS shell served at `GET /` and `GET /tv` (#462).
 pub const TV_HTML: &str = include_str!("tv.html");
@@ -104,22 +253,42 @@ impl TvServer {
     /// Returns an error if playlist setup, TCP bind, session registration, or
     /// thread spawning fails.
     pub fn start(config: ServerConfig) -> Result<Self, String> {
-        let built = build_playlist(&config.runner.playlist_config)?;
+        Self::start_detailed(config).map_err(StartError::into_message)
+    }
+
+    /// Same as [`TvServer::start`], preserving [`StartError::AddrInUse`] so
+    /// callers can perform single-instance handoff when another `lego-tv`
+    /// already owns `config.bind`.
+    ///
+    /// # Errors
+    /// Returns [`StartError::AddrInUse`] if binding `config.bind` fails with
+    /// `AddrInUse`, or [`StartError::Other`] on any other startup failure.
+    pub fn start_detailed(config: ServerConfig) -> Result<Self, StartError> {
+        let listener = TcpListener::bind(&config.bind).map_err(|e| {
+            let message = format!("bind {}: {e}", config.bind);
+            if e.kind() == io::ErrorKind::AddrInUse {
+                StartError::AddrInUse {
+                    bind: config.bind.clone(),
+                    message,
+                }
+            } else {
+                StartError::Other(message)
+            }
+        })?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| StartError::Other(format!("local_addr: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| StartError::Other(format!("set_nonblocking: {e}")))?;
+
+        let built = build_playlist(&config.runner.playlist_config).map_err(StartError::Other)?;
         let initial_title = built
             .entries
             .first()
             .map_or("lego-tv", |e| e.title_key.as_str())
             .to_owned();
         let shuffle = config.runner.playlist_config.channel == ChannelMode::Shuffle;
-
-        let listener =
-            TcpListener::bind(&config.bind).map_err(|e| format!("bind {}: {e}", config.bind))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("local_addr: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking: {e}"))?;
 
         let session = if config.no_session_registry {
             None
@@ -155,7 +324,7 @@ impl TvServer {
             session.clone(),
             Arc::clone(&stop),
         )
-        .map_err(|e| format!("spawn supervisor: {e}"))?;
+        .map_err(|e| StartError::Other(format!("spawn supervisor: {e}")))?;
 
         let ctx = Arc::new(ServerContext {
             state: state.clone(),
@@ -195,7 +364,7 @@ impl TvServer {
             .map_err(|e| {
                 stop.store(true, Ordering::Relaxed);
                 state.notify_all();
-                format!("spawn tv-http thread: {e}")
+                StartError::Other(format!("spawn tv-http thread: {e}"))
             })?;
 
         Ok(Self {
@@ -608,20 +777,29 @@ where
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/takeover") => {
-            // Confirm child takeover BEFORE committing Human mode so a child failure never poisons state.
-            if let (_, Some(addr)) = state.active_child() {
+            // Capture generation before blocking child I/O and re-check under lock
+            // so a concurrent channel switch cannot leave the new child un-taken-over.
+            let (gen_before, maybe_addr) = state.active_child();
+            if let Some(addr) = maybe_addr {
                 if let Err(e) =
                     apply_child_mode_effect_via(transport, addr, ChildModeEffect::HumanTakeover)
                 {
                     return HttpResponse::error_json(503, &format!("child takeover failed: {e}"));
                 }
             }
-            state.write(|s| {
+            let committed = state.write(|s| {
+                if s.generation != gen_before {
+                    return false;
+                }
                 let _ = s.human_takeover();
                 if let Some(np) = &mut s.now_playing {
                     np.route_active = false;
                 }
+                true
             });
+            if !committed {
+                return HttpResponse::error_json(409, "channel switched during takeover; retry");
+            }
             let now_ms = now_ms_fn();
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
@@ -631,9 +809,15 @@ where
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/agent/claim") => {
-            let needs_abort = state.read(|s| s.mode == TvMode::Script);
+            let (gen_before, needs_abort, maybe_addr) = state.read(|s| {
+                (
+                    s.generation,
+                    s.mode == TvMode::Script,
+                    s.now_playing.as_ref().and_then(|np| np.child_addr),
+                )
+            });
             if needs_abort {
-                if let (_, Some(addr)) = state.active_child() {
+                if let Some(addr) = maybe_addr {
                     if let Err(e) =
                         apply_child_mode_effect_via(transport, addr, ChildModeEffect::AbortRoute)
                     {
@@ -645,14 +829,30 @@ where
                 }
             }
             let now_ms = now_ms_fn();
-            state.write(|s| {
+            let committed = state.write(|s| {
+                if s.generation != gen_before {
+                    return false;
+                }
+                if !needs_abort
+                    && s.mode == TvMode::Script
+                    && s.now_playing
+                        .as_ref()
+                        .and_then(|np| np.child_addr)
+                        .is_some()
+                {
+                    return false;
+                }
                 let _ = s.claim_agent(now_ms);
                 if needs_abort {
                     if let Some(np) = &mut s.now_playing {
                         np.route_active = false;
                     }
                 }
+                true
             });
+            if !committed {
+                return HttpResponse::error_json(409, "channel switched during agent claim; retry");
+            }
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/agent/release") => {
@@ -740,7 +940,7 @@ pub fn handle_proxy_http_with<T, W>(
     T: ChildHttpTransport + ?Sized,
     W: Write + ?Sized,
 {
-    let (_, maybe_addr) = state.active_child();
+    let (gen_before, maybe_addr) = state.active_child();
     let Some(child_addr) = maybe_addr else {
         let _ = HttpResponse::error_json(503, "no active child").write_to(stream);
         return;
@@ -760,14 +960,26 @@ pub fn handle_proxy_http_with<T, W>(
                 return;
             }
         }
-        state.write(|s| {
+        let committed = state.write(|s| {
+            if s.generation != gen_before {
+                return false;
+            }
+            if !needs_abort && s.mode == TvMode::Script {
+                return false;
+            }
             let _ = s.claim_agent(now_ms);
             if needs_abort {
                 if let Some(np) = &mut s.now_playing {
                     np.route_active = false;
                 }
             }
+            true
         });
+        if !committed {
+            let _ = HttpResponse::error_json(409, "channel switched during agent claim; retry")
+                .write_to(stream);
+            return;
+        }
     }
 
     match forward_http_via(
@@ -1314,5 +1526,133 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn takeover_and_agent_claim_reject_stale_generation_toctou() -> Result<(), String> {
+        use crate::playlist::{PlaylistEntry, RouteSource, RunnableTitle};
+
+        struct RacingTransport {
+            state: SharedState,
+            next_entry: PlaylistEntry,
+            next_addr: SocketAddr,
+        }
+        impl ChildHttpTransport for RacingTransport {
+            type Stream = io::Cursor<Vec<u8>>;
+            fn exchange(
+                &self,
+                _addr: SocketAddr,
+                _request_wire: &[u8],
+                _timeout: Duration,
+            ) -> Result<Self::Stream, String> {
+                // Simulate supervisor switching channels while `POST /api/mode` is in flight.
+                self.state.write(|s| {
+                    s.begin_segment(0, &self.next_entry, self.next_addr, 2_000);
+                });
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                Ok(io::Cursor::new(resp.into_bytes()))
+            }
+        }
+
+        let entry = PlaylistEntry {
+            title_key: "lego-racers".to_owned(),
+            title_name: "LEGO Racers".to_owned(),
+            route_name: "first-race".to_owned(),
+            source: RouteSource::Bundled(""),
+            max_flip: 500,
+            events: 10,
+        };
+        let title = RunnableTitle {
+            key: "lego-racers".to_owned(),
+            name: "LEGO Racers".to_owned(),
+        };
+        let addr1: SocketAddr = "127.0.0.1:41001"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let addr2: SocketAddr = "127.0.0.1:41002"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+
+        for path in ["/api/tv/takeover", "/api/tv/agent/claim"] {
+            let state = SharedState::new(TvState::new(
+                vec![entry.clone()],
+                vec![title.clone()],
+                false,
+                300,
+            ));
+            state.write(|s| s.begin_segment(0, &entry, addr1, 1_000));
+            let transport = RacingTransport {
+                state: state.clone(),
+                next_entry: entry.clone(),
+                next_addr: addr2,
+            };
+            let req = ParsedRequest {
+                method: "POST".to_owned(),
+                path: path.to_owned(),
+                raw_target: path.to_owned(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            };
+            let resp = dispatch_tv_api_with(&req, &state, &transport, 2_500, |_| {
+                Err(HttpResponse::error_json(500, "unused"))
+            });
+            let mut wire = Vec::new();
+            resp.write_to(&mut wire).map_err(|e| e.to_string())?;
+            let wire_str = String::from_utf8(wire).map_err(|e| e.to_string())?;
+            assert!(
+                wire_str.starts_with("HTTP/1.1 409 "),
+                "expected 409 Conflict on generation race for {path}, got:\n{wire_str}"
+            );
+            state.read(|s| {
+                assert_eq!(
+                    s.mode,
+                    TvMode::Script,
+                    "{path} must not mutate mode on race"
+                );
+                assert!(
+                    !s.agent_claimed,
+                    "{path} must not mutate agent_claimed on race"
+                );
+                assert_eq!(s.generation, 2);
+                assert_eq!(
+                    s.now_playing.as_ref().map(|np| np.route_active),
+                    Some(true),
+                    "{path} must preserve new generation's route_active"
+                );
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builds_handoff_tune_body_and_display_url() {
+        assert_eq!(build_handoff_tune_body(None, None), None);
+        assert_eq!(
+            build_handoff_tune_body(Some("racers"), None).as_deref(),
+            Some(r#"{"title":"racers"}"#)
+        );
+        assert_eq!(
+            build_handoff_tune_body(Some("racers"), Some(Path::new("/a/b/first-race.route")))
+                .as_deref(),
+            Some(r#"{"title":"racers","route":"first-race"}"#)
+        );
+        assert_eq!(
+            build_handoff_tune_body(None, Some(Path::new("pizza-delivery"))).as_deref(),
+            Some(r#"{"route":"pizza-delivery"}"#)
+        );
+
+        let loop_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7777);
+        assert_eq!(
+            display_tv_url_for_handoff("127.0.0.1:7777", loop_addr),
+            "http://127.0.0.1:7777/tv"
+        );
+        assert_eq!(
+            display_tv_url_for_handoff("0.0.0.0:7777", loop_addr),
+            "http://127.0.0.1:7777/tv"
+        );
     }
 }

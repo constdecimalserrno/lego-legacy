@@ -27,7 +27,7 @@ usage: lego-tv [flags]
   --linger-secs <u64>        seconds to linger after route completion (default: 8)
   --max-duration <u64>       max seconds per segment; 0 = unlimited (default: 600)
   --agent-idle-secs <u64>    idle seconds before Agent returns to Script; 0 = disabled (default: 300)
-  --local-audio              also pass --audio to child title binaries for host speaker output
+  --local-audio, --audio     also pass --audio to child title binaries for host speaker output
   --no-session-registry      skip writing ~/.local/state/lego-legacy/sessions/<pid>.json
   --open                     open the TV URL in the system default browser on startup
   -V, --version              print version and exit
@@ -182,7 +182,7 @@ where
                 let v = next_flag_value(&raw, &mut i, "--agent-idle-secs", inline_val)?;
                 cfg.agent_idle_secs = parse_u64_flag("--agent-idle-secs", &v)?;
             }
-            "--local-audio" => cfg.local_audio = true,
+            "--local-audio" | "--audio" => cfg.local_audio = true,
             "--no-session-registry" => cfg.no_session_registry = true,
             "--open" => cfg.open_browser = true,
             other => return Err(format!("unknown argument `{other}`")),
@@ -277,6 +277,20 @@ mod tests {
                 "expected `unknown argument` for `{flag}`, got `{err}`"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_audio_alias_for_local_audio() -> Result<(), String> {
+        let parsed = parse_args(["--audio"])?;
+        assert_eq!(
+            parsed,
+            ParsedCli::Daemon(TvCli {
+                local_audio: true,
+                ..TvCli::default()
+            })
+        );
+        assert!(USAGE.contains("--audio"));
         Ok(())
     }
 }
