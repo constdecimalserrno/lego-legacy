@@ -3,6 +3,13 @@
 One heading per version, newest first. What each part of a tool's version means is in
 [ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
 
+## 0.3.0 — 2026-12-04
+
+Play Native host-window launch option from LEGO TV (#500):
+
+- Added `POST /api/tv/launch-native` (`{"title":"...","audio":true}`), `TvState::native_playing` / `begin_native` / `clear_native` (`"native_playing"` field in `GET /api/tv/status` and SSE `event: tv`), `real_native_title_command` (launching sibling title binaries directly without `--headless`, `--control`, `--route`, or `--data-root`, stripping `LEGO_LEGACY_TOKEN`, forwarding `LEGO_LEGACY_GAME_DATA`, and passing `--audio` when requested), and `NativeChildHandle` / `ManagedNativeChild` supervisor lifecycle that stops active headless broadcasts while a native window runs, rejects competing launch/tune/takeover/claim calls with `409 Conflict`, reaps cleanly on shutdown/drop, and automatically resumes broadcast cycling when the native window closes.
+- Updated the `/tv` Broadcast Deck UI (`tools/tv/src/tv.html`) with **`▶ Play Native`** as the primary CTA alongside **`Play in Browser`**, compact `Native`/`Web`/`Agent` quick-launch buttons per ready title, EPG mini `▶` Play Native shortcuts, and a studio-styled **Native Window Active** state card (`NATIVE WINDOW` mode pill, PID & elapsed readout, paused WebAudio, disabled competing controls, and automatic broadcast resume transition).
+
 ## 0.2.0 — 2026-12-03
 
 Broadcast Deck front door, 9-title roster API, and single-instance daemon upgrades (#496, #497, #498):

@@ -1070,6 +1070,7 @@ function createBrowserEnv(opts) {
   const wsSockets = [];
   const sseSources = [];
   const fetchCalls = [];
+  const fetchPosts = [];
   const windowListeners = new Map();
   let createdWebGpu = null;
   let resolveDeviceLost = null;
@@ -1101,7 +1102,8 @@ function createBrowserEnv(opts) {
     // Docked Broadcast Deck & EPG interactive elements (#498)
     ['controlDeck', 'ASIDE', []], ['tabPlayRoutes', 'BUTTON', []], ['tabLiveAgent', 'BUTTON', []],
     ['epgBar', 'FOOTER', []], ['epgRail', 'DIV', []], ['epgSummary', 'SPAN', []],
-    ['btnCrt', 'BUTTON', []], ['hostAudioBadge', 'SPAN', []], ['btnPlayFree', 'BUTTON', []],
+    ['btnCrt', 'BUTTON', []], ['hostAudioBadge', 'SPAN', []], ['btnPlayNative', 'BUTTON', []],
+    ['btnPlayFree', 'BUTTON', []],
     ['btnAgentStage', 'BUTTON', []], ['btnRouteScope', 'BUTTON', []], ['deckChannelBadge', 'SPAN', []],
     ['deckStatusTag', 'SPAN', []], ['deckPressing', 'SPAN', []], ['deckAudioNotes', 'DIV', []],
     ['deckDiagBox', 'DIV', []], ['signalCard', 'DIV', []], ['signalTag', 'SPAN', []],
@@ -1206,8 +1208,11 @@ function createBrowserEnv(opts) {
     }
   } : undefined;
 
-  const mockFetch = async url => {
+  const mockFetch = async (url, init) => {
     fetchCalls.push(url);
+    if (init && init.method === 'POST') {
+      fetchPosts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    }
     if (url === '/tv.wasm') {
       if (opts.failWasmStatus) {
         return { ok: false, status: opts.failWasmStatus, arrayBuffer: async () => new ArrayBuffer(0) };
@@ -1299,6 +1304,7 @@ function createBrowserEnv(opts) {
     getSse() { return sseSources[0]; },
     getGpu() { return createdWebGpu; },
     getFetchCalls() { return fetchCalls; },
+    getFetchPosts() { return fetchPosts; },
     disableAdapterForRetry() { adapterAvailable = false; },
     setThrowOnWriteTexture(flag) { throwOnWriteTexture = Boolean(flag); },
     dispatchWindowEvent(type, ev) {
@@ -1529,6 +1535,61 @@ async function runTests() {
     preventDefault() { plainWPrevented = true; }
   });
   assertTrue(plainWPrevented, 'normal gameplay KeyW must be prevented and forwarded in Human mode');
+
+  // === Scenario 6: Play Native button posts /api/tv/launch-native & SSE native_playing UI lifecycle ===
+  const btnPlayNative = envDeck.getElement('btnPlayNative');
+  const btnPlayFree = envDeck.getElement('btnPlayFree');
+  const btnTakeover = envDeck.getElement('btnTakeover');
+  const btnAgentStage = envDeck.getElement('btnAgentStage');
+  assertTrue(btnPlayNative !== null, 'btnPlayNative element exists');
+  assertTrue(!btnPlayNative.disabled, 'btnPlayNative enabled when ready title active');
+
+  btnPlayNative.click();
+  await flushMicrotasks();
+  const nativePost = envDeck.getFetchPosts().find(p => p.url === '/api/tv/launch-native');
+  assertTrue(nativePost !== undefined, 'clicking btnPlayNative posts /api/tv/launch-native');
+  assertEq(nativePost.body.title, 'legoland', 'launch-native posts active ready title');
+  assertEq(nativePost.body.audio, true, 'launch-native posts audio: true');
+
+  // SSE delivers active native_playing: hides tuningOverlay, shows native signal card, disables buttons.
+  envDeck.getSse().emit('tv', {
+    ok: true,
+    generation: 2,
+    mode: 'script',
+    local_audio: true,
+    now_playing: null,
+    native_playing: { title: 'legoland', title_name: 'LEGOLAND', pid: 4321, started_secs: 65 }
+  });
+  assertTrue(!envDeck.getElement('tuningOverlay').classList.contains('visible'), 'native_playing hides tuningOverlay');
+  assertTrue(envDeck.getElement('signalCard').classList.contains('visible'), 'native_playing shows signalCard');
+  assertTrue(envDeck.getElement('signalCard').classList.contains('is-native'), 'native_playing applies .is-native styling');
+  assertEq(envDeck.getElement('modeLabel').textContent, 'NATIVE WINDOW', 'modeLabel shows NATIVE WINDOW');
+  assertTrue(envDeck.getElement('modePill').className.includes('mode-native'), 'modePill uses mode-native class');
+  assertEq(envDeck.getElement('signalTitle').textContent, 'LEGOLAND', 'native signal card shows title name');
+  assertTrue(envDeck.getElement('signalPath').textContent.includes('4321'), 'native signal card shows PID');
+  assertTrue(envDeck.getElement('signalPath').textContent.includes('01:05'), 'native signal card shows elapsed clock');
+  assertTrue(btnPlayNative.disabled, 'btnPlayNative disabled while native window active');
+  assertTrue(btnPlayFree.disabled, 'btnPlayFree disabled while native window active');
+  assertTrue(btnTakeover.disabled, 'btnTakeover disabled while native window active');
+  assertTrue(btnAgentStage.disabled, 'btnAgentStage disabled while native window active');
+
+  // SSE clears native_playing when game closes: hides native card, shows tuningOverlay, restores controls.
+  envDeck.getSse().emit('tv', {
+    ok: true,
+    generation: 3,
+    mode: 'script',
+    local_audio: true,
+    now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: 'intro', flips: 1, max_flip: 100, declared_ms: 50 },
+    native_playing: null
+  });
+  assertTrue(!envDeck.getElement('signalCard').classList.contains('visible'), 'clearing native_playing hides signalCard');
+  assertTrue(!envDeck.getElement('signalCard').classList.contains('is-native'), 'clearing native_playing removes .is-native');
+  assertTrue(envDeck.getElement('tuningOverlay').classList.contains('visible'), 'clearing native_playing shows tuningOverlay until resumed frame arrives');
+  assertEq(envDeck.getElement('modeLabel').textContent, 'SCRIPT', 'modeLabel restores SCRIPT');
+  assertTrue(!btnPlayNative.disabled, 'btnPlayNative re-enabled after native exit');
+  assertTrue(!btnPlayFree.disabled, 'btnPlayFree re-enabled after native exit');
+  assertTrue(!btnTakeover.disabled, 'btnTakeover re-enabled after native exit');
+  assertTrue(!btnAgentStage.disabled, 'btnAgentStage re-enabled after native exit');
 }
 
 let testErr = null;

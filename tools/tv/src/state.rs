@@ -83,6 +83,15 @@ pub struct NowPlaying {
     pub child_addr: Option<SocketAddr>,
 }
 
+/// Live identity of a native host-window game launched from LEGO TV (#500).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePlaying {
+    pub title_key: String,
+    pub title_name: String,
+    pub pid: u32,
+    pub started_at_ms: u64,
+}
+
 /// Core mutable state of the LEGO TV state machine.
 #[derive(Clone, Debug)]
 pub struct TvState {
@@ -101,6 +110,7 @@ pub struct TvState {
     pub shuffle: bool,
     pub cycle_paused: bool,
     pub now_playing: Option<NowPlaying>,
+    pub native_playing: Option<NativePlaying>,
     /// Incremented on every observable state mutation (for SSE wakeups).
     pub state_version: u64,
     /// Incremented on urgent changes (mode/generation/channel/pause/shuffle) so
@@ -137,6 +147,7 @@ impl TvState {
             shuffle,
             cycle_paused: false,
             now_playing: None,
+            native_playing: None,
             state_version: 1,
             urgent_version: 1,
         }
@@ -468,6 +479,50 @@ impl TvState {
         self.bump_routine();
     }
 
+    /// Record a native host-window launch, pausing headless broadcast state (#500).
+    pub fn begin_native(&mut self, title_key: &str, title_name: &str, pid: u32, now_ms: u64) {
+        self.now_playing = None;
+        self.agent_claimed = false;
+        self.last_agent_activity_ms = None;
+        self.mode = TvMode::Script;
+        self.native_playing = Some(NativePlaying {
+            title_key: title_key.to_owned(),
+            title_name: title_name.to_owned(),
+            pid,
+            started_at_ms: now_ms,
+        });
+        self.generation = self.generation.saturating_add(1);
+        self.bump_urgent();
+    }
+
+    /// Clear `native_playing` once the native host window exits (#500).
+    pub fn clear_native(&mut self) {
+        self.native_playing = None;
+        self.generation = self.generation.saturating_add(1);
+        self.bump_urgent();
+    }
+
+    /// Resolve a title query (full key, unique short name, or display name)
+    /// against currently runnable titles (#500).
+    ///
+    /// # Errors
+    /// Returns an error message when no runnable title matches or the query is ambiguous.
+    pub fn resolve_runnable_title(&self, query: &str) -> Result<RunnableTitle, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("empty title query".to_owned());
+        }
+        match resolve_title_key(trimmed, &self.runnable_title_info) {
+            Ok(found) => Ok(found),
+            Err(err) => self
+                .runnable_title_info
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(trimmed))
+                .cloned()
+                .ok_or(err),
+        }
+    }
+
     /// Update live telemetry polled from the active child's `GET /api/status`.
     pub fn update_telemetry(&mut self, route_active: bool, flips: Option<u64>, declared_ms: u64) {
         let Some(np) = &mut self.now_playing else {
@@ -696,6 +751,23 @@ impl TvState {
                     out,
                     ",\"max_flip\":{},\"events\":{},\"started_secs\":{},\"route_active\":{},\"flips\":{},\"declared_ms\":{}}}",
                     np.max_flip, np.events, started_secs, np.route_active, np.flips, np.declared_ms
+                );
+            }
+            None => out.push_str("null"),
+        }
+
+        out.push_str(",\"native_playing\":");
+        match &self.native_playing {
+            Some(native) => {
+                let started_secs = now_ms.saturating_sub(native.started_at_ms) / 1000;
+                out.push_str("{\"title\":");
+                write_json_str(&mut out, &native.title_key);
+                out.push_str(",\"title_name\":");
+                write_json_str(&mut out, &native.title_name);
+                let _ = write!(
+                    out,
+                    ",\"pid\":{},\"started_secs\":{}}}",
+                    native.pid, started_secs
                 );
             }
             None => out.push_str("null"),
@@ -1369,6 +1441,84 @@ mod tests {
             st.begin_segment(idx, &entries[idx], addr, 9_000 + step as u64 * 100);
         }
         assert_eq!(st.history.len(), MAX_CHANNEL_HISTORY);
+        Ok(())
+    }
+
+    #[test]
+    fn native_playing_lifecycle_and_status_json_serialization() -> Result<(), String> {
+        let mut st = sample_state(300);
+        let first = st.playlist.first().cloned().ok_or("missing entry")?;
+        let addr: SocketAddr = "127.0.0.1:41239"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        st.begin_segment(0, &first, addr, 1_000);
+        let _ = st.claim_agent(1_500);
+        let _ = st.human_takeover();
+        assert_eq!(st.mode, TvMode::Human);
+        assert!(st.agent_claimed);
+        assert!(st.now_playing.is_some());
+        assert!(st.native_playing.is_none());
+
+        let before_val = parse_json(&st.status_json(2_000))?;
+        let before_obj = before_val.as_object().ok_or("status not object")?;
+        assert!(matches!(
+            before_obj.get("native_playing"),
+            Some(lego_legacy_core::control::json::JsonValue::Null)
+        ));
+
+        let gen_before = st.generation;
+        let urgent_before = st.urgent_version;
+        st.begin_native("lego-racers", "LEGO Racers", 4242, 5_000);
+        assert_eq!(st.mode, TvMode::Script);
+        assert!(!st.agent_claimed);
+        assert_eq!(st.last_agent_activity_ms, None);
+        assert!(st.now_playing.is_none());
+        assert_eq!(st.generation, gen_before + 1);
+        assert_eq!(st.urgent_version, urgent_before + 1);
+
+        let during_val = parse_json(&st.status_json(12_500))?;
+        let during_obj = during_val.as_object().ok_or("during status not object")?;
+        assert!(matches!(
+            during_obj.get("now_playing"),
+            Some(lego_legacy_core::control::json::JsonValue::Null)
+        ));
+        let native_obj = during_obj
+            .get("native_playing")
+            .and_then(|v| v.as_object())
+            .ok_or("missing native_playing object")?;
+        assert_eq!(
+            native_obj.get("title").and_then(|v| v.as_str()),
+            Some("lego-racers")
+        );
+        assert_eq!(
+            native_obj.get("title_name").and_then(|v| v.as_str()),
+            Some("LEGO Racers")
+        );
+        assert_eq!(native_obj.get("pid").and_then(|v| v.as_u64()), Some(4242));
+        assert_eq!(
+            native_obj.get("started_secs").and_then(|v| v.as_u64()),
+            Some(7)
+        );
+
+        let gen_during = st.generation;
+        let urgent_during = st.urgent_version;
+        st.clear_native();
+        assert!(st.native_playing.is_none());
+        assert_eq!(st.generation, gen_during + 1);
+        assert_eq!(st.urgent_version, urgent_during + 1);
+
+        let after_val = parse_json(&st.status_json(13_000))?;
+        let after_obj = after_val.as_object().ok_or("after status not object")?;
+        assert!(matches!(
+            after_obj.get("native_playing"),
+            Some(lego_legacy_core::control::json::JsonValue::Null)
+        ));
+
+        // Title resolution supports full key, short key, and display name.
+        assert_eq!(st.resolve_runnable_title("lego-racers")?.key, "lego-racers");
+        assert_eq!(st.resolve_runnable_title("racers")?.key, "lego-racers");
+        assert_eq!(st.resolve_runnable_title("LEGO Island")?.key, "lego-island");
+        assert!(st.resolve_runnable_title("unknown-title").is_err());
         Ok(())
     }
 }

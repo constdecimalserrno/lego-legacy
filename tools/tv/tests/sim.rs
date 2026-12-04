@@ -26,7 +26,7 @@ use lego_tv::proxy::{
     write_masked_ws_frame, ChildHttpTransport, WsRelaySession, WsStepOutcome, WsUpstreamTransport,
     KEEPALIVE_INTERVAL_MS, MAX_MID_FRAME_RETRIES, MAX_WS_PAYLOAD_BYTES, UPSTREAM_WS_KEY,
 };
-use lego_tv::runner::{ChildHandle, SupervisorBackend, SupervisorEngine};
+use lego_tv::runner::{ChildHandle, NativeChildHandle, SupervisorBackend, SupervisorEngine};
 use lego_tv::server::{dispatch_tv_api_with, handle_proxy_http_with, read_http_request};
 use lego_tv::state::{SharedState, TvMode, TvState};
 use std::cell::RefCell;
@@ -890,8 +890,28 @@ impl ChildHttpTransport for SimBackend {
     }
 }
 
+struct SimNativeChild {
+    pid: u32,
+    stopped: bool,
+}
+
+impl NativeChildHandle for SimNativeChild {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_wait(&mut self) -> bool {
+        self.stopped
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+    }
+}
+
 impl SupervisorBackend for SimBackend {
     type Child = SimChild;
+    type NativeChild = SimNativeChild;
 
     fn spawn_child(
         &mut self,
@@ -974,6 +994,17 @@ impl SupervisorBackend for SimBackend {
             addr,
             ephemeral_dir,
             world: Rc::clone(&self.world),
+            stopped: false,
+        })
+    }
+
+    fn spawn_native_child(
+        &mut self,
+        _title_key: &str,
+        _audio: bool,
+    ) -> Result<Self::NativeChild, String> {
+        Ok(SimNativeChild {
+            pid: 10_000,
             stopped: false,
         })
     }

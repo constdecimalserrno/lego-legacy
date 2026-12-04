@@ -92,7 +92,7 @@ fn run_daemon(cli: TvCli) -> ExitCode {
         },
         local_audio: cli.local_audio,
         child_launcher: ChildLauncher::real(),
-        ephemeral_root: None,
+        ..RunnerConfig::default()
     };
 
     let server_cfg = ServerConfig {

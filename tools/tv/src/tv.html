@@ -128,6 +128,10 @@ html, body {
   background: rgba(244, 63, 94, 0.18); border-color: rgba(245, 197, 24, 0.8); color: var(--lego-yellow);
 }
 .mode-pill.mode-human .dot { background: var(--crimson); box-shadow: 0 0 8px var(--crimson); }
+.mode-pill.mode-native {
+  background: rgba(16, 185, 129, 0.16); border-color: rgba(245, 197, 24, 0.78); color: #fde68a;
+}
+.mode-pill.mode-native .dot { background: #34d399; box-shadow: 0 0 8px #34d399; }
 @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 /* Telemetry & connection chips */
@@ -346,6 +350,22 @@ html, body {
 .signal-tag.err {
   background: rgba(227, 0, 11, 0.16); border-color: rgba(227, 0, 11, 0.6); color: #fca5a5;
 }
+.signal-tag.native {
+  background: rgba(16, 185, 129, 0.16); border-color: rgba(245, 197, 24, 0.65); color: #6ee7b7;
+}
+.signal-card.is-native .signal-panel {
+  border-color: rgba(16, 185, 129, 0.62);
+  box-shadow: 0 0 0 1px rgba(245, 197, 24, 0.24), 0 20px 56px rgba(0, 0, 0, 0.78);
+}
+.signal-card.is-native .smpte-strip {
+  display: block;
+  background: linear-gradient(90deg, #10b981 0%, #34d399 42%, #f5c518 100%);
+}
+.signal-card.is-native .smpte-strip i { display: none; }
+.signal-card.is-native .signal-path {
+  color: #fde68a; border-color: rgba(16, 185, 129, 0.35);
+}
+.signal-card.is-native .signal-actions { display: none; }
 .signal-title {
   font-size: 18px; font-weight: 800; letter-spacing: -0.01em; color: #fff;
 }
@@ -512,6 +532,11 @@ html, body {
 .btn-play-free {
   width: 100%; padding: 10px 12px; border-radius: 7px;
   font-family: var(--sans); font-size: 13.5px; font-weight: 800;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.btn-play-browser {
+  width: 100%; padding: 7px 12px; border-radius: 7px;
+  font-family: var(--sans); font-size: 12.5px; font-weight: 700;
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
 .btn-play-hint {
@@ -928,9 +953,13 @@ html, body {
 
           <!-- Primary Action Stack -->
           <div class="action-stack">
-            <button class="btn takeover btn-play-free" id="btnPlayFree" title="Launch fresh in Human Free Play with persistent saves">
-              <span>▶ Play Now (Free Play)</span>
-              <span class="btn-play-hint">SAVES ON</span>
+            <button class="btn takeover btn-play-free" id="btnPlayNative" title="Launch in a native host window with full host performance and persistent saves">
+              <span>▶ Play Native</span>
+              <span class="btn-play-hint">NATIVE WINDOW</span>
+            </button>
+            <button class="btn green btn-play-browser" id="btnPlayFree" title="Launch fresh in Browser Free Play inside /tv with persistent saves">
+              <span>Play in Browser</span>
+              <span class="btn-play-hint">WEB · SAVES ON</span>
             </button>
             <div class="action-row-2">
               <button class="btn takeover" id="btnTakeover">Take Over</button>
@@ -1160,6 +1189,7 @@ html, body {
   const deckPressing = document.getElementById('deckPressing');
   const deckAudioNotes = document.getElementById('deckAudioNotes');
   const deckDiagBox = document.getElementById('deckDiagBox');
+  const btnPlayNative = document.getElementById('btnPlayNative');
   const btnPlayFree = document.getElementById('btnPlayFree');
   const btnAgentStage = document.getElementById('btnAgentStage');
   const btnRouteScope = document.getElementById('btnRouteScope');
@@ -1224,6 +1254,7 @@ html, body {
   let tvPlaylist = null;
   let tvRoster = [];
   let childStatus = null;
+  let nativePlaying = null;
   let currentGeneration = -1;
   let tvMode = 'script'; // 'script' | 'agent' | 'human'
   let agentClaimed = false;
@@ -1627,7 +1658,7 @@ html, body {
 
   // Synchronous WS video frame decode (PNG keyframes & XOR-RLE deltas run 100% inside WASM)
   function handleVideoFrame(arrayBuf) {
-    if (!wasm || arrayBuf.byteLength < 9) return;
+    if (nativePlaying || !wasm || arrayBuf.byteLength < 9) return;
     const len = arrayBuf.byteLength;
     const inPtr = wasm.video_input_reserve(len) >>> 0;
     new Uint8Array(wasm.memory.buffer, inPtr, len).set(new Uint8Array(arrayBuf));
@@ -1643,7 +1674,7 @@ html, body {
   }
 
   function isZeroDiscState() {
-    if (tvStatus && tvStatus.now_playing) return false;
+    if (tvStatus && (tvStatus.now_playing || tvStatus.native_playing)) return false;
     const hasRunnableStatus = tvStatus && Array.isArray(tvStatus.runnable_titles) && tvStatus.runnable_titles.length > 0;
     const hasPlaylistStatus = tvStatus && typeof tvStatus.playlist_len === 'number' && tvStatus.playlist_len > 0;
     const hasRunnablePl = tvPlaylist && Array.isArray(tvPlaylist.runnable_titles) && tvPlaylist.runnable_titles.length > 0;
@@ -1838,7 +1869,7 @@ html, body {
   }
 
   function handleAudioPacket(arrayBuf) {
-    if (!soundEnabled || !wasm || !audioCtx || audioCtx.state !== 'running') return;
+    if (nativePlaying || !soundEnabled || !wasm || !audioCtx || audioCtx.state !== 'running') return;
     const len = arrayBuf.byteLength;
     if (len < 8) return;
     const inPtr = wasm.audio_input_reserve(len) >>> 0;
@@ -2026,9 +2057,33 @@ html, body {
     return ready ? ready.key : null;
   }
 
-  // Disc Diagnostic / 0-Disc SMPTE Signal Card
+  // Disc Diagnostic / Native Window Active / 0-Disc SMPTE Signal Card
   function updateSignalCard() {
     if (!signalCard) return;
+
+    if (nativePlaying) {
+      clearFallbackFrameTimer();
+      tuningOverlay.classList.remove('visible');
+      signalCard.classList.add('is-native');
+      const nameMap = buildTitleNameMap();
+      const titleName = nativePlaying.title_name || nameMap[nativePlaying.title] || nativePlaying.title || 'LEGO Game';
+      const elapsedStr = formatClock((nativePlaying.started_secs || 0) * 1000);
+      if (signalTag) {
+        signalTag.className = 'signal-tag native';
+        signalTag.textContent = 'NATIVE WINDOW ACTIVE';
+      }
+      if (signalTitle) signalTitle.textContent = titleName;
+      if (signalReason) {
+        signalReason.textContent = 'Running in native host window for full host performance — LEGO TV broadcast is paused and will resume automatically when you close the game window.';
+      }
+      if (signalPath) {
+        signalPath.textContent = 'PID ' + nativePlaying.pid + ' · Elapsed ' + elapsedStr;
+      }
+      signalCard.classList.add('visible');
+      return;
+    }
+    signalCard.classList.remove('is-native');
+
     const inspected = inspectedTitleKey ? findRosterItem(inspectedTitleKey) : null;
     const hasLiveShow = Boolean(tvStatus && tvStatus.now_playing);
 
@@ -2097,11 +2152,17 @@ html, body {
   function renderDeckInspector() {
     const activeNp = tvStatus && tvStatus.now_playing ? tvStatus.now_playing : null;
     const inspected = inspectedTitleKey ? findRosterItem(inspectedTitleKey) : null;
-    const activeItem = activeNp ? findRosterItem(activeNp.title) : null;
+    const activeItem = nativePlaying
+      ? findRosterItem(nativePlaying.title)
+      : (activeNp ? findRosterItem(activeNp.title) : null);
     const focusItem = inspected || activeItem;
 
     if (deckChannelBadge) {
-      if (inspected) {
+      if (nativePlaying) {
+        deckChannelBadge.textContent = activeItem
+          ? ('CH ' + padCh(activeItem.index) + ' · NATIVE')
+          : 'NATIVE WINDOW';
+      } else if (inspected) {
         const isLive = activeNp && activeNp.title === inspected.key;
         deckChannelBadge.textContent = 'CH ' + padCh(inspected.index) + (isLive ? ' · ON AIR' : ' · INSPECT');
       } else if (activeItem) {
@@ -2112,7 +2173,10 @@ html, body {
     }
 
     if (deckStatusTag) {
-      if (!focusItem) {
+      if (nativePlaying) {
+        deckStatusTag.className = 'status-tag ready';
+        deckStatusTag.textContent = 'NATIVE';
+      } else if (!focusItem) {
         deckStatusTag.className = 'status-tag ' + (isZeroDiscState() ? 'missing' : 'tv');
         deckStatusTag.textContent = isZeroDiscState() ? '0/9 READY' : 'BROADCAST';
       } else if (focusItem.status === 'ready') {
@@ -2127,7 +2191,11 @@ html, body {
       }
     }
 
-    if (inspected && (!activeNp || activeNp.title !== inspected.key)) {
+    if (nativePlaying) {
+      const nameMap = buildTitleNameMap();
+      npTitle.textContent = nativePlaying.title_name || nameMap[nativePlaying.title] || nativePlaying.title;
+      npRoute.textContent = 'Native Host Window · PID ' + nativePlaying.pid;
+    } else if (inspected && (!activeNp || activeNp.title !== inspected.key)) {
       npTitle.textContent = inspected.name;
       npRoute.textContent = inspected.status === 'ready'
         ? (inspected.route_count + ' route' + (inspected.route_count === 1 ? '' : 's') + ' · Ready to tune')
@@ -2173,12 +2241,22 @@ html, body {
       }
     }
 
-    const canLaunchFocus = Boolean(focusItem && focusItem.status === 'ready');
+    const canLaunchFocus = Boolean(!nativePlaying && focusItem && focusItem.status === 'ready');
+    if (btnPlayNative) {
+      btnPlayNative.disabled = !canLaunchFocus;
+      btnPlayNative.title = nativePlaying
+        ? ('Native window running: ' + (nativePlaying.title_name || nativePlaying.title))
+        : canLaunchFocus
+          ? ('Launch ' + focusItem.name + ' in a native host window with full performance and persistent saves')
+          : 'Select a ready title to Play Native';
+    }
     if (btnPlayFree) {
       btnPlayFree.disabled = !canLaunchFocus;
-      btnPlayFree.title = canLaunchFocus
-        ? ('Launch ' + focusItem.name + ' in Human Free Play with persistent saves')
-        : 'Select a ready title to Play Now';
+      btnPlayFree.title = nativePlaying
+        ? ('Close native window (' + (nativePlaying.title_name || nativePlaying.title) + ') before playing in browser')
+        : canLaunchFocus
+          ? ('Launch ' + focusItem.name + ' in Browser Free Play inside /tv with persistent saves')
+          : 'Select a ready title to Play in Browser';
     }
     if (btnAgentStage) {
       btnAgentStage.disabled = !canLaunchFocus;
@@ -2202,7 +2280,7 @@ html, body {
       epgSummary.textContent = readyCount + '/' + totalCount + ' titles · ' + entries.length + ' routes';
     }
 
-    const epgKey = [playlistRevision, activeTitle, tvMode, inspectedTitleKey || '', readyCount, totalCount, entries.length].join('|');
+    const epgKey = [playlistRevision, activeTitle, nativePlaying ? nativePlaying.title : '', tvMode, inspectedTitleKey || '', readyCount, totalCount, entries.length].join('|');
     if (!force && epgKey === lastEpgRenderKey) return;
     lastEpgRenderKey = epgKey;
 
@@ -2322,16 +2400,11 @@ html, body {
         const playMini = document.createElement('button');
         playMini.className = 'ch-play-mini';
         playMini.textContent = '▶';
-        playMini.title = 'Play Now (Free Play): ' + item.name;
+        playMini.title = 'Play Native (full host window): ' + item.name;
+        playMini.disabled = Boolean(nativePlaying);
         playMini.onclick = async ev => {
           if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-          inspectedTitleKey = item.key;
-          const res = await apiPost('/api/tv/tune', { title: item.key, human: true });
-          if (res && res.ok) {
-            applyTvStatus(res);
-            stage.focus();
-            showToast('Free Play: ' + item.name);
-          }
+          await launchNativeTitle(item.key, item.name);
         };
         rightBox.appendChild(playMini);
       }
@@ -2458,10 +2531,13 @@ html, body {
     }
 
     const prevMode = tvMode;
+    const prevNative = nativePlaying;
+    nativePlaying = st.native_playing || null;
+    const exitedNative = Boolean(prevNative && !nativePlaying);
     tvMode = st.mode || 'script';
     agentClaimed = Boolean(st.agent_claimed);
 
-    // Handle initial generation sync and channel switches without reloading the page
+    // Handle initial generation sync, native window transitions, and channel switches without reloading the page
     if (typeof st.generation === 'number' && st.generation !== currentGeneration) {
       const isInitialGeneration = currentGeneration === -1;
       currentGeneration = st.generation;
@@ -2473,10 +2549,10 @@ html, body {
       renderInputStrip();
       npPace.textContent = '1.0×';
       resetChildMetaDefaults();
-      if (st.now_playing) fetchChildMeta(0);
+      if (st.now_playing && !nativePlaying) fetchChildMeta(0);
 
       // Clear inspected ready-title pin only when broadcast automatically moves to a different title
-      if (inspectedTitleKey) {
+      if (inspectedTitleKey && !nativePlaying) {
         const curInsp = findRosterItem(inspectedTitleKey);
         const nowKey = st.now_playing ? st.now_playing.title : '';
         if (curInsp && curInsp.status === 'ready' && nowKey && nowKey !== inspectedTitleKey) {
@@ -2484,7 +2560,16 @@ html, body {
         }
       }
 
-      if (isInitialGeneration) {
+      if (nativePlaying) {
+        videoEpoch++;
+        wsPointerLocked = false;
+        hasRenderedFrame = false;
+        if (wasm) wasm.video_reset();
+        clearFallbackFrameTimer();
+        tuningOverlay.classList.remove('visible');
+        disconnectAudioWs();
+        resetAudioPlayback(false);
+      } else if (isInitialGeneration) {
         if (!hasRenderedFrame && !isZeroDiscState()) {
           updateTuningOverlayText(st);
           tuningOverlay.classList.add('visible');
@@ -2495,12 +2580,36 @@ html, body {
         wsPointerLocked = false;
         hasRenderedFrame = false;
         if (wasm) wasm.video_reset();
+        if (exitedNative && soundEnabled && !audioWs) {
+          connectAudioWs();
+        }
         resetAudioPlayback(true);
         if (!isZeroDiscState()) {
           updateTuningOverlayText(st);
           tuningOverlay.classList.add('visible');
           scheduleFallbackFrameFetch(videoEpoch);
         }
+      }
+    } else if (nativePlaying) {
+      clearFallbackFrameTimer();
+      tuningOverlay.classList.remove('visible');
+      if (!prevNative) {
+        disconnectAudioWs();
+        resetAudioPlayback(false);
+      }
+    } else if (exitedNative) {
+      videoEpoch++;
+      wsPointerLocked = false;
+      hasRenderedFrame = false;
+      if (wasm) wasm.video_reset();
+      if (soundEnabled && !audioWs) {
+        connectAudioWs();
+      }
+      resetAudioPlayback(true);
+      if (!isZeroDiscState()) {
+        updateTuningOverlayText(st);
+        tuningOverlay.classList.add('visible');
+        scheduleFallbackFrameFetch(videoEpoch);
       }
     }
 
@@ -2513,34 +2622,55 @@ html, body {
     }
 
     // Mode pill & stage border
-    modePill.className = 'mode-pill mode-' + tvMode;
-    modeLabel.textContent = tvMode === 'human'
-      ? 'HUMAN CONTROL'
-      : tvMode === 'agent'
-        ? 'AGENT PLAYING'
-        : 'SCRIPT';
-    viewport.classList.toggle('mode-human', tvMode === 'human');
-    viewport.classList.toggle('mode-agent', tvMode === 'agent');
-    humanStrip.classList.toggle('visible', tvMode === 'human');
-    btnTakeover.textContent = tvMode === 'human' ? 'Release (Esc)' : 'Take Over';
-    btnTakeover.classList.toggle('release', tvMode === 'human');
-    btnTakeover.disabled = tvMode !== 'human' && !st.now_playing;
-    btnReleaseAgent.style.display = (tvMode === 'agent' || agentClaimed) ? 'inline-block' : 'none';
-    if (tabLiveAgent) tabLiveAgent.classList.toggle('has-agent', tvMode === 'agent' || agentClaimed);
-    syncCursorVisibility();
+    if (nativePlaying) {
+      modePill.className = 'mode-pill mode-native';
+      modeLabel.textContent = 'NATIVE WINDOW';
+      viewport.classList.remove('mode-human', 'mode-agent');
+      humanStrip.classList.remove('visible');
+      btnTakeover.textContent = 'Take Over';
+      btnTakeover.classList.remove('release');
+      btnTakeover.disabled = true;
+      if (btnPlayNative) btnPlayNative.disabled = true;
+      if (btnPlayFree) btnPlayFree.disabled = true;
+      if (btnAgentStage) btnAgentStage.disabled = true;
+      btnReleaseAgent.style.display = 'none';
+      if (tabLiveAgent) tabLiveAgent.classList.remove('has-agent');
+      syncCursorVisibility();
+    } else {
+      modePill.className = 'mode-pill mode-' + tvMode;
+      modeLabel.textContent = tvMode === 'human'
+        ? 'HUMAN CONTROL'
+        : tvMode === 'agent'
+          ? 'AGENT PLAYING'
+          : 'SCRIPT';
+      viewport.classList.toggle('mode-human', tvMode === 'human');
+      viewport.classList.toggle('mode-agent', tvMode === 'agent');
+      humanStrip.classList.toggle('visible', tvMode === 'human');
+      btnTakeover.textContent = tvMode === 'human' ? 'Release (Esc)' : 'Take Over';
+      btnTakeover.classList.toggle('release', tvMode === 'human');
+      btnTakeover.disabled = tvMode !== 'human' && !st.now_playing;
+      btnReleaseAgent.style.display = (tvMode === 'agent' || agentClaimed) ? 'inline-block' : 'none';
+      if (tabLiveAgent) tabLiveAgent.classList.toggle('has-agent', tvMode === 'agent' || agentClaimed);
+      syncCursorVisibility();
 
-    // Auto-switch Right Deck to Live Agent whenever Agent mode activates (unless manually dismissed for this generation)
-    if ((tvMode === 'agent' || agentClaimed) && agentDismissedGen !== currentGeneration) {
-      if (activeDeckTab !== 'agent') setDeckTab('agent');
-    }
-    if (prevMode !== tvMode) {
-      scheduleOverlayDraw();
-      if (tvMode === 'human') stage.focus();
+      // Auto-switch Right Deck to Live Agent whenever Agent mode activates (unless manually dismissed for this generation)
+      if ((tvMode === 'agent' || agentClaimed) && agentDismissedGen !== currentGeneration) {
+        if (activeDeckTab !== 'agent') setDeckTab('agent');
+      }
+      if (prevMode !== tvMode) {
+        scheduleOverlayDraw();
+        if (tvMode === 'human') stage.focus();
+      }
     }
 
     // Now Playing telemetry
     const np = st.now_playing;
-    if (np) {
+    if (nativePlaying) {
+      npFlip.textContent = 'PID ' + nativePlaying.pid;
+      npClock.textContent = formatClock((nativePlaying.started_secs || 0) * 1000);
+      npSource.textContent = '[native]';
+      progressFill.style.width = '100%';
+    } else if (np) {
       const flipStr = np.max_flip > 0 ? ('#' + np.flips + ' / ' + np.max_flip) : ('#' + np.flips);
       npFlip.textContent = flipStr;
       npClock.textContent = formatClock(np.declared_ms);
@@ -2579,7 +2709,7 @@ html, body {
     const entries = Array.isArray(tvPlaylist.entries) ? tvPlaylist.entries : [];
     const activeTitle = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.title : '';
     const activeRoute = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.route : '';
-    const guideKey = [playlistRevision, activeTitle, activeRoute, inspectedTitleKey || '', routeFilterScope, runnable.length, entries.length].join('|');
+    const guideKey = [playlistRevision, activeTitle, activeRoute, nativePlaying ? nativePlaying.title : '', inspectedTitleKey || '', routeFilterScope, runnable.length, entries.length].join('|');
     if (!force && guideKey === lastGuideRenderKey) return;
     lastGuideRenderKey = guideKey;
 
@@ -2598,22 +2728,34 @@ html, body {
       const btns = document.createElement('div');
       btns.className = 'title-row-btns';
 
-      const bHuman = document.createElement('button');
-      bHuman.className = 'btn xs takeover';
-      bHuman.textContent = 'Play';
-      bHuman.onclick = async () => {
+      const bNative = document.createElement('button');
+      bNative.className = 'btn xs takeover';
+      bNative.textContent = 'Native';
+      bNative.title = 'Play Native (full host window): ' + (nameMap[key] || key);
+      bNative.disabled = Boolean(nativePlaying);
+      bNative.onclick = async () => {
+        await launchNativeTitle(key, nameMap[key] || key);
+      };
+
+      const bWeb = document.createElement('button');
+      bWeb.className = 'btn xs green';
+      bWeb.textContent = 'Web';
+      bWeb.title = 'Play in Browser: ' + (nameMap[key] || key);
+      bWeb.disabled = Boolean(nativePlaying);
+      bWeb.onclick = async () => {
         inspectedTitleKey = key;
         const res = await apiPost('/api/tv/tune', { title: key, human: true });
         if (res && res.ok) {
           applyTvStatus(res);
           stage.focus();
-          showToast('Free Play: ' + (nameMap[key] || key));
+          showToast('Play in Browser: ' + (nameMap[key] || key));
         }
       };
 
       const bAgent = document.createElement('button');
       bAgent.className = 'btn xs violet';
       bAgent.textContent = 'Agent';
+      bAgent.disabled = Boolean(nativePlaying);
       bAgent.onclick = async () => {
         inspectedTitleKey = key;
         const res = await apiPost('/api/tv/tune', { title: key, agent: true });
@@ -2623,7 +2765,7 @@ html, body {
         }
       };
 
-      btns.append(bHuman, bAgent);
+      btns.append(bNative, bWeb, bAgent);
       row.append(lbl, btns);
       launchEl.appendChild(row);
     }
@@ -2794,7 +2936,7 @@ html, body {
 
   let pollBusy = false;
   async function pollChildDetails() {
-    if (pollBusy || document.hidden || isZeroDiscState()) return;
+    if (pollBusy || document.hidden || isZeroDiscState() || nativePlaying) return;
     const wantAgent = tvMode === 'agent' || agentClaimed || (!theaterMode && activeDeckTab === 'agent');
     const wantStatus = tvMode === 'human' || wantAgent;
     if (!wantStatus) return;
@@ -2914,12 +3056,42 @@ html, body {
     else enterTakeover();
   };
 
+  async function launchNativeTitle(key, displayName) {
+    if (nativePlaying) {
+      showToast('Native window already running: ' + (nativePlaying.title_name || nativePlaying.title));
+      return;
+    }
+    const item = findRosterItem(key);
+    if (!item || item.status !== 'ready') {
+      showToast('Select a ready title to Play Native');
+      return;
+    }
+    inspectedTitleKey = item.key;
+    const res = await apiPost('/api/tv/launch-native', { title: item.key, audio: true });
+    if (res && res.ok) {
+      applyTvStatus(res);
+      showToast('Launched Native Window: ' + (displayName || item.name));
+    }
+  }
+
+  if (btnPlayNative) {
+    btnPlayNative.onclick = async () => {
+      const key = getSelectedOrActiveTitleKey();
+      const item = findRosterItem(key);
+      if (!item || item.status !== 'ready') {
+        showToast('Select a ready title to Play Native');
+        return;
+      }
+      await launchNativeTitle(item.key, item.name);
+    };
+  }
+
   if (btnPlayFree) {
     btnPlayFree.onclick = async () => {
       const key = getSelectedOrActiveTitleKey();
       const item = findRosterItem(key);
       if (!item || item.status !== 'ready') {
-        showToast('Select a ready title to Play Now');
+        showToast('Select a ready title to Play in Browser');
         return;
       }
       inspectedTitleKey = item.key;
@@ -2928,7 +3100,7 @@ html, body {
       if (res && res.ok) {
         applyTvStatus(res);
         stage.focus();
-        showToast('Free Play: ' + item.name);
+        showToast('Play in Browser: ' + item.name);
       }
     };
   }

@@ -256,6 +256,94 @@ pub fn real_title_command(spec: &ChildSpawnSpec<'_>) -> Result<Command, String> 
     Ok(cmd)
 }
 
+/// Parameters passed to a [`NativeChildLauncher`] when spawning a native
+/// host-window title (#500).
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSpawnSpec<'a> {
+    pub title_key: &'a str,
+    pub audio: bool,
+    pub data_dir: Option<&'a Path>,
+}
+
+type NativeChildLaunchFn = dyn Fn(&NativeSpawnSpec<'_>) -> Result<Command, String> + Send + Sync;
+
+/// Constructor-injected strategy for building a native host-window [`Command`] (#500).
+///
+/// Defaults to [`NativeChildLauncher::real`], which spawns the sibling
+/// `<title_key>` binary directly without headless/control flags. Integration
+/// tests inject a stub process via [`NativeChildLauncher::custom`].
+#[derive(Clone)]
+pub struct NativeChildLauncher {
+    inner: Option<Arc<NativeChildLaunchFn>>,
+}
+
+impl NativeChildLauncher {
+    /// Default launcher that runs the real sibling title binary in a native window.
+    #[must_use]
+    pub fn real() -> Self {
+        Self { inner: None }
+    }
+
+    /// Custom launcher callback (used by integration tests).
+    #[must_use]
+    pub fn custom<F>(f: F) -> Self
+    where
+        F: Fn(&NativeSpawnSpec<'_>) -> Result<Command, String> + Send + Sync + 'static,
+    {
+        Self {
+            inner: Some(Arc::new(f)),
+        }
+    }
+
+    /// Build the native host-window [`Command`] for `spec`.
+    ///
+    /// # Errors
+    /// Propagates any error returned by a custom launcher callback.
+    pub fn build(&self, spec: &NativeSpawnSpec<'_>) -> Result<Command, String> {
+        match &self.inner {
+            Some(f) => f(spec),
+            None => {
+                let exe = resolve_title_binary(spec.title_key);
+                Ok(real_native_title_command(&exe, spec.audio, spec.data_dir))
+            }
+        }
+    }
+}
+
+impl Default for NativeChildLauncher {
+    fn default() -> Self {
+        Self::real()
+    }
+}
+
+impl std::fmt::Debug for NativeChildLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            Some(_) => f.write_str("NativeChildLauncher::Custom(<fn>)"),
+            None => f.write_str("NativeChildLauncher::Real"),
+        }
+    }
+}
+
+/// Build the [`Command`] that launches a native host-window `<title_key>` binary
+/// directly (no `--headless`, `--control`, `--route`, or `--data-root`) so it
+/// opens a native window with full host performance and persistent saves (#500).
+#[must_use]
+pub fn real_native_title_command(exe: &Path, audio: bool, data_dir: Option<&Path>) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("LEGO_LEGACY_TOKEN");
+    if audio {
+        cmd.arg("--audio");
+    }
+    if let Some(dir) = data_dir {
+        cmd.env("LEGO_LEGACY_GAME_DATA", dir);
+    }
+    cmd
+}
+
 /// Configuration for the child supervisor.
 #[derive(Clone, Debug)]
 pub struct RunnerConfig {
@@ -264,6 +352,7 @@ pub struct RunnerConfig {
     pub max_duration: Option<Duration>,
     pub local_audio: bool,
     pub child_launcher: ChildLauncher,
+    pub native_launcher: NativeChildLauncher,
     /// Optional root directory for ephemeral `--data-root` segment directories.
     pub ephemeral_root: Option<PathBuf>,
 }
@@ -276,6 +365,7 @@ impl Default for RunnerConfig {
             max_duration: Some(Duration::from_secs(600)),
             local_audio: false,
             child_launcher: ChildLauncher::real(),
+            native_launcher: NativeChildLauncher::real(),
             ephemeral_root: None,
         }
     }
@@ -294,6 +384,11 @@ pub enum SupervisorCmd {
         agent: Option<bool>,
         human: Option<bool>,
         reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    LaunchNative {
+        title: String,
+        audio: bool,
+        reply: mpsc::SyncSender<Result<(), (u16, String)>>,
     },
     RefreshPlaylist {
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -603,9 +698,104 @@ impl ChildHandle for ManagedChild {
     }
 }
 
+/// Minimal lifecycle handle for one running native host-window process managed
+/// by [`SupervisorEngine`] (#500).
+pub trait NativeChildHandle {
+    fn pid(&self) -> u32;
+    fn try_wait(&mut self) -> bool;
+    fn stop(&mut self);
+}
+
+/// One running native host-window game process launched from LEGO TV (#500).
+/// Always kills and reaps the child on drop if still running.
+pub struct ManagedNativeChild {
+    child: Child,
+    pid: u32,
+    stopped: bool,
+}
+
+impl ManagedNativeChild {
+    /// Spawn a native host-window process for `title_key`.
+    ///
+    /// # Errors
+    /// Returns an error if building the command or spawning the process fails.
+    pub fn spawn(title_key: &str, audio: bool, config: &RunnerConfig) -> Result<Self, String> {
+        let spec = NativeSpawnSpec {
+            title_key,
+            audio,
+            data_dir: config.playlist_config.data_dir.as_deref(),
+        };
+        let mut cmd = config.native_launcher.build(&spec)?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn native child for `{title_key}`: {e}"))?;
+        let pid = child.id();
+        Ok(Self {
+            child,
+            pid,
+            stopped: false,
+        })
+    }
+
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Non-blocking check whether the native process has exited.
+    pub fn try_wait(&mut self) -> bool {
+        if self.stopped {
+            return true;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                self.stopped = true;
+                true
+            }
+            Ok(None) => false,
+        }
+    }
+
+    /// Kill and reap the native child if still running.
+    pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Drop for ManagedNativeChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl NativeChildHandle for ManagedNativeChild {
+    fn pid(&self) -> u32 {
+        Self::pid(self)
+    }
+
+    fn try_wait(&mut self) -> bool {
+        Self::try_wait(self)
+    }
+
+    fn stop(&mut self) {
+        Self::stop(self);
+    }
+}
+
 /// External process, playlist, session, and HTTP seam for [`SupervisorEngine`].
 pub trait SupervisorBackend: ChildHttpTransport {
     type Child: ChildHandle;
+    type NativeChild: NativeChildHandle;
 
     /// Spawn one child segment for `title_key` and optional `route`.
     ///
@@ -618,6 +808,16 @@ pub trait SupervisorBackend: ChildHttpTransport {
         ephemeral_data_root: bool,
         stop: &AtomicBool,
     ) -> Result<Self::Child, String>;
+
+    /// Spawn one native host-window game for `title_key` (#500).
+    ///
+    /// # Errors
+    /// Returns an error if spawning the native process fails.
+    fn spawn_native_child(
+        &mut self,
+        title_key: &str,
+        audio: bool,
+    ) -> Result<Self::NativeChild, String>;
 
     /// Refresh the playlist from its backing route store.
     ///
@@ -661,6 +861,7 @@ impl ChildHttpTransport for RealSupervisorBackend {
 
 impl SupervisorBackend for RealSupervisorBackend {
     type Child = ManagedChild;
+    type NativeChild = ManagedNativeChild;
 
     fn spawn_child(
         &mut self,
@@ -670,6 +871,14 @@ impl SupervisorBackend for RealSupervisorBackend {
         stop: &AtomicBool,
     ) -> Result<Self::Child, String> {
         ManagedChild::spawn(title_key, route, ephemeral_data_root, &self.config, stop)
+    }
+
+    fn spawn_native_child(
+        &mut self,
+        title_key: &str,
+        audio: bool,
+    ) -> Result<Self::NativeChild, String> {
+        ManagedNativeChild::spawn(title_key, audio, &self.config)
     }
 
     fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
@@ -742,6 +951,12 @@ struct ActiveSegment<C: ChildHandle> {
     route_bounds: Option<(usize, u64)>,
     saw_route_active: bool,
     route_done_at_ms: Option<u64>,
+}
+
+/// Active native host-window process tracking internal to [`SupervisorEngine`] (#500).
+struct ActiveNative<N: NativeChildHandle> {
+    child: N,
+    title_name: String,
 }
 
 /// Running supervisor handle owned by `TvServer`.
@@ -911,6 +1126,7 @@ pub struct SupervisorEngine<B: SupervisorBackend> {
     linger_ms: u64,
     max_duration_ms: Option<u64>,
     active: Option<ActiveSegment<B::Child>>,
+    native: Option<ActiveNative<B::NativeChild>>,
     consecutive_failures: usize,
     initial_attempted: bool,
     backoff_until_ms: Option<u64>,
@@ -932,6 +1148,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
             linger_ms: u64::try_from(linger.as_millis()).unwrap_or(u64::MAX),
             max_duration_ms: max_duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             active: None,
+            native: None,
             consecutive_failures: 0,
             initial_attempted: false,
             backoff_until_ms: None,
@@ -1153,12 +1370,65 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         }
     }
 
+    fn launch_native(
+        &mut self,
+        title: &str,
+        audio: bool,
+        now_ms: u64,
+    ) -> Result<(), (u16, String)> {
+        if let Some(native) = &self.native {
+            return Err((
+                409,
+                format!(
+                    "native game `{}` is already running; close it first",
+                    native.title_name
+                ),
+            ));
+        }
+        let resolved = self
+            .state
+            .read(|s| s.resolve_runnable_title(title))
+            .map_err(|e| (404, e))?;
+
+        // Stop any active headless broadcast child first so the native game gets
+        // 100% of host CPU/GPU and zero competing background audio.
+        self.state.write(TvState::clear_active_child);
+        if let Some(mut prev) = self.active.take() {
+            prev.child.stop();
+        }
+
+        let child = self
+            .backend
+            .spawn_native_child(&resolved.key, audio)
+            .map_err(|e| (500, e))?;
+        let pid = child.pid();
+        self.state
+            .write(|s| s.begin_native(&resolved.key, &resolved.name, pid, now_ms));
+        if let Err(e) = self.backend.update_session_title(&resolved.key) {
+            eprintln!("lego-tv: warning: failed to update session registry: {e}");
+        }
+        self.native = Some(ActiveNative {
+            child,
+            title_name: resolved.name,
+        });
+        self.consecutive_failures = 0;
+        self.backoff_until_ms = None;
+        Ok(())
+    }
+
     /// Process one [`SupervisorCmd`]. Returns `false` when [`SupervisorCmd::Shutdown`]
     /// requests termination of the supervisor loop.
     pub fn handle_cmd(&mut self, cmd: SupervisorCmd, now_ms: u64) -> bool {
         match cmd {
             SupervisorCmd::Shutdown => false,
             SupervisorCmd::Next { reply } => {
+                if let Some(native) = &self.native {
+                    let _ = reply.send(Err(format!(
+                        "native game `{}` is running; close it first",
+                        native.title_name
+                    )));
+                    return true;
+                }
                 self.initial_attempted = true;
                 let res = match self.state.read(|s| s.next_index()) {
                     Some((next_idx, wrapped)) => {
@@ -1180,6 +1450,13 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 true
             }
             SupervisorCmd::Prev { reply } => {
+                if let Some(native) = &self.native {
+                    let _ = reply.send(Err(format!(
+                        "native game `{}` is running; close it first",
+                        native.title_name
+                    )));
+                    return true;
+                }
                 self.initial_attempted = true;
                 let res = match self.state.read(|s| s.prev_index()) {
                     Some(prev_idx) => {
@@ -1201,12 +1478,29 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 human,
                 reply,
             } => {
+                if let Some(native) = &self.native {
+                    let _ = reply.send(Err(format!(
+                        "native game `{}` is running; close it first",
+                        native.title_name
+                    )));
+                    return true;
+                }
                 self.initial_attempted = true;
                 let res = self.switch_to_tune_target(&target, agent, human, now_ms);
                 if res.is_ok() {
                     self.consecutive_failures = 0;
                     self.backoff_until_ms = None;
                 }
+                let _ = reply.send(res);
+                true
+            }
+            SupervisorCmd::LaunchNative {
+                title,
+                audio,
+                reply,
+            } => {
+                self.initial_attempted = true;
+                let res = self.launch_native(&title, audio, now_ms);
                 let _ = reply.send(res);
                 true
             }
@@ -1223,6 +1517,29 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
     pub fn tick(&mut self, now_ms: u64) {
         if self.stop.load(Ordering::Relaxed) {
             return;
+        }
+
+        // While a native host-window game is running, pause headless broadcast
+        // cycling until the native process exits (#500).
+        if let Some(native) = self.native.as_mut() {
+            if !native.child.try_wait() {
+                return;
+            }
+            if let Some(mut finished_native) = self.native.take() {
+                finished_native.child.stop();
+            }
+            self.state.write(TvState::clear_native);
+            let (playlist_len, cycle_paused, cur_idx) = self
+                .state
+                .read(|s| (s.playlist.len(), s.cycle_paused, s.channel_index));
+            if playlist_len > 0 && cycle_paused {
+                let target = cur_idx % playlist_len;
+                if let Err(e) = self.switch_to_index(target, ChildModeEffect::None, now_ms) {
+                    eprintln!("lego-tv: resume after native failed: {e}");
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                }
+                return;
+            }
         }
 
         // Enforce `--agent-idle-secs`.
@@ -1332,11 +1649,26 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         }
     }
 
-    /// Stop any active child and clear the active child address from shared state.
+    /// Stop any active headless or native child and clear active state.
     pub fn shutdown(&mut self) {
         self.state.write(TvState::clear_active_child);
         if let Some(mut seg) = self.active.take() {
             seg.child.stop();
+        }
+        if let Some(mut native) = self.native.take() {
+            native.child.stop();
+            self.state.write(TvState::clear_native);
+        }
+    }
+}
+
+impl<B: SupervisorBackend> Drop for SupervisorEngine<B> {
+    fn drop(&mut self) {
+        if let Some(mut seg) = self.active.take() {
+            seg.child.stop();
+        }
+        if let Some(mut native) = self.native.take() {
+            native.child.stop();
         }
     }
 }
@@ -1602,10 +1934,30 @@ mod tests {
             fn stop(&mut self) {}
         }
 
+        struct MiniNativeChild {
+            pid: u32,
+            exited: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+        }
+        impl NativeChildHandle for MiniNativeChild {
+            fn pid(&self) -> u32 {
+                self.pid
+            }
+            fn try_wait(&mut self) -> bool {
+                self.exited.load(Ordering::Relaxed) || self.stopped.load(Ordering::Relaxed)
+            }
+            fn stop(&mut self) {
+                self.stopped.store(true, Ordering::Relaxed);
+            }
+        }
+
         struct MiniBackend {
             next_port: u16,
             fail_next: bool,
             spawns: Vec<(String, bool, bool)>,
+            native_spawns: Vec<(String, bool)>,
+            native_exited: Arc<AtomicBool>,
+            native_stopped: Arc<AtomicBool>,
         }
         impl ChildHttpTransport for MiniBackend {
             type Stream = io::Cursor<Vec<u8>>;
@@ -1625,6 +1977,7 @@ mod tests {
         }
         impl SupervisorBackend for MiniBackend {
             type Child = MiniChild;
+            type NativeChild = MiniNativeChild;
             fn spawn_child(
                 &mut self,
                 title_key: &str,
@@ -1644,6 +1997,18 @@ mod tests {
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     port,
                 )))
+            }
+            fn spawn_native_child(
+                &mut self,
+                title_key: &str,
+                audio: bool,
+            ) -> Result<Self::NativeChild, String> {
+                self.native_spawns.push((title_key.to_owned(), audio));
+                Ok(MiniNativeChild {
+                    pid: 9001,
+                    exited: Arc::clone(&self.native_exited),
+                    stopped: Arc::clone(&self.native_stopped),
+                })
             }
             fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
                 Err("unused".to_owned())
@@ -1673,10 +2038,15 @@ mod tests {
         ];
         let state = SharedState::new(TvState::new(entries, titles, false, 300));
         let stop = Arc::new(AtomicBool::new(false));
+        let native_exited = Arc::new(AtomicBool::new(false));
+        let native_stopped = Arc::new(AtomicBool::new(false));
         let backend = MiniBackend {
             next_port: 42_000,
             fail_next: false,
             spawns: Vec::new(),
+            native_spawns: Vec::new(),
+            native_exited: Arc::clone(&native_exited),
+            native_stopped: Arc::clone(&native_stopped),
         };
         let mut engine =
             SupervisorEngine::new(backend, state.clone(), stop, Duration::from_secs(8), None);
@@ -1780,5 +2150,246 @@ mod tests {
         // If segment 1 also fails, channel_index becomes 1 and next wraps cleanly to 0.
         st.channel_index = 1;
         assert_eq!(select_next_retry_index(&st, false, true), Some((0, true)));
+    }
+
+    #[test]
+    fn real_native_title_command_omits_headless_flags_and_handles_audio_and_env() {
+        use std::ffi::OsStr;
+
+        let exe = Path::new("/opt/lego/lego-racers");
+        let data_dir = Path::new("/opt/lego/game-data");
+
+        let with_audio = real_native_title_command(exe, true, Some(data_dir));
+        assert_eq!(with_audio.get_program(), exe.as_os_str());
+        let args_on: Vec<&OsStr> = with_audio.get_args().collect();
+        assert_eq!(args_on, vec![OsStr::new("--audio")]);
+        for forbidden in ["--headless", "--control", "--route", "--data-root"] {
+            assert!(
+                !args_on.contains(&OsStr::new(forbidden)),
+                "native command must never pass `{forbidden}`, got {args_on:?}"
+            );
+        }
+        assert!(
+            with_audio
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("LEGO_LEGACY_TOKEN") && v.is_none()),
+            "native command must strip LEGO_LEGACY_TOKEN"
+        );
+        assert!(
+            with_audio
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("LEGO_LEGACY_GAME_DATA")
+                    && v == Some(data_dir.as_os_str())),
+            "native command must forward LEGO_LEGACY_GAME_DATA when data_dir is Some"
+        );
+
+        let without_audio = real_native_title_command(exe, false, None);
+        let args_off: Vec<&OsStr> = without_audio.get_args().collect();
+        assert!(
+            args_off.is_empty(),
+            "native command with audio=false should pass zero args, got {args_off:?}"
+        );
+        assert!(
+            without_audio
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("LEGO_LEGACY_TOKEN") && v.is_none()),
+            "native command must strip LEGO_LEGACY_TOKEN"
+        );
+        assert!(
+            !without_audio
+                .get_envs()
+                .any(|(k, _)| k == OsStr::new("LEGO_LEGACY_GAME_DATA")),
+            "native command must omit LEGO_LEGACY_GAME_DATA when data_dir is None"
+        );
+    }
+
+    #[test]
+    fn supervisor_pauses_broadcast_for_native_rejects_competing_cmds_and_resumes_on_exit(
+    ) -> Result<(), String> {
+        use crate::playlist::{PlaylistEntry, RunnableTitle};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct StubChild {
+            addr: SocketAddr,
+            stopped: Arc<AtomicBool>,
+        }
+        impl ChildHandle for StubChild {
+            fn control_addr(&self) -> SocketAddr {
+                self.addr
+            }
+            fn try_exited(&mut self) -> bool {
+                self.stopped.load(Ordering::Relaxed)
+            }
+            fn stop(&mut self) {
+                self.stopped.store(true, Ordering::Relaxed);
+            }
+        }
+        struct StubNative {
+            pid: u32,
+            exited: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+        }
+        impl NativeChildHandle for StubNative {
+            fn pid(&self) -> u32 {
+                self.pid
+            }
+            fn try_wait(&mut self) -> bool {
+                self.exited.load(Ordering::Relaxed) || self.stopped.load(Ordering::Relaxed)
+            }
+            fn stop(&mut self) {
+                self.stopped.store(true, Ordering::Relaxed);
+            }
+        }
+        struct TestBackend {
+            next_port: u16,
+            headless_spawns: usize,
+            last_headless_stopped: Option<Arc<AtomicBool>>,
+            native_exited: Arc<AtomicBool>,
+            native_stopped: Arc<AtomicBool>,
+            native_spawns: Vec<(String, bool)>,
+        }
+        impl ChildHttpTransport for TestBackend {
+            type Stream = io::Cursor<Vec<u8>>;
+            fn exchange(
+                &self,
+                _addr: SocketAddr,
+                _request_wire: &[u8],
+                _timeout: Duration,
+            ) -> Result<Self::Stream, String> {
+                let body =
+                    r#"{"ok":true,"flip":5,"route_active":true,"declared_ms":50,"finished":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                Ok(io::Cursor::new(resp.into_bytes()))
+            }
+        }
+        impl SupervisorBackend for TestBackend {
+            type Child = StubChild;
+            type NativeChild = StubNative;
+            fn spawn_child(
+                &mut self,
+                _title_key: &str,
+                _route: Option<&RouteSource>,
+                _ephemeral_data_root: bool,
+                _stop: &AtomicBool,
+            ) -> Result<Self::Child, String> {
+                self.headless_spawns += 1;
+                let port = self.next_port;
+                self.next_port = self.next_port.saturating_add(1);
+                let stopped = Arc::new(AtomicBool::new(false));
+                self.last_headless_stopped = Some(Arc::clone(&stopped));
+                Ok(StubChild {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    stopped,
+                })
+            }
+            fn spawn_native_child(
+                &mut self,
+                title_key: &str,
+                audio: bool,
+            ) -> Result<Self::NativeChild, String> {
+                self.native_spawns.push((title_key.to_owned(), audio));
+                Ok(StubNative {
+                    pid: 7777,
+                    exited: Arc::clone(&self.native_exited),
+                    stopped: Arc::clone(&self.native_stopped),
+                })
+            }
+            fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
+                Err("unused".to_owned())
+            }
+            fn update_session_title(&mut self, _title_key: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let entries = vec![PlaylistEntry {
+            title_key: "lego-racers".to_owned(),
+            title_name: "LEGO Racers".to_owned(),
+            route_name: "first-race".to_owned(),
+            source: RouteSource::Bundled(""),
+            max_flip: 100,
+            events: 2,
+        }];
+        let titles = vec![RunnableTitle {
+            key: "lego-racers".to_owned(),
+            name: "LEGO Racers".to_owned(),
+        }];
+        let state = SharedState::new(TvState::new(entries, titles, false, 300));
+        let stop = Arc::new(AtomicBool::new(false));
+        let native_exited = Arc::new(AtomicBool::new(false));
+        let native_stopped = Arc::new(AtomicBool::new(false));
+        let backend = TestBackend {
+            next_port: 43_000,
+            headless_spawns: 0,
+            last_headless_stopped: None,
+            native_exited: Arc::clone(&native_exited),
+            native_stopped: Arc::clone(&native_stopped),
+            native_spawns: Vec::new(),
+        };
+        let mut engine =
+            SupervisorEngine::new(backend, state.clone(), stop, Duration::from_secs(8), None);
+        engine.start_initial(1_000);
+        assert_eq!(engine.backend().headless_spawns, 1);
+        let first_headless_stopped = engine
+            .backend()
+            .last_headless_stopped
+            .clone()
+            .ok_or("missing first headless child")?;
+
+        // Launch native game -> stops active headless child and sets native_playing.
+        let (tx, rx) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::LaunchNative {
+                title: "racers".to_owned(),
+                audio: true,
+                reply: tx,
+            },
+            2_000,
+        );
+        rx.recv().map_err(|e| e.to_string())?.map_err(|(_, m)| m)?;
+        assert!(first_headless_stopped.load(Ordering::Relaxed));
+        assert_eq!(
+            engine.backend().native_spawns,
+            vec![("lego-racers".to_owned(), true)]
+        );
+        assert!(state.active_child().1.is_none());
+        assert_eq!(
+            state.read(|s| s.native_playing.as_ref().map(|n| n.pid)),
+            Some(7777)
+        );
+
+        // Second LaunchNative returns 409; Next/Prev/Tune return errors; ticks do not spawn headless.
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::LaunchNative {
+                title: "racers".to_owned(),
+                audio: true,
+                reply: tx2,
+            },
+            2_500,
+        );
+        assert_eq!(
+            rx2.recv().map_err(|e| e.to_string())?.err().map(|(c, _)| c),
+            Some(409)
+        );
+
+        let (tx_next, rx_next) = mpsc::sync_channel(1);
+        engine.handle_cmd(SupervisorCmd::Next { reply: tx_next }, 2_600);
+        assert!(rx_next.recv().map_err(|e| e.to_string())?.is_err());
+
+        engine.tick(3_000);
+        engine.tick(4_000);
+        assert_eq!(engine.backend().headless_spawns, 1);
+
+        // Native exits -> next tick clears native_playing and resumes headless broadcast!
+        native_exited.store(true, Ordering::Relaxed);
+        engine.tick(5_000);
+        assert!(state.read(|s| s.native_playing.is_none()));
+        assert_eq!(engine.backend().headless_spawns, 2);
+        assert!(state.active_child().1.is_some());
+        Ok(())
     }
 }

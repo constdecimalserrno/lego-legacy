@@ -27,7 +27,8 @@ use lego_tv::proxy::{
     ChildHttpTransport, WsRelaySession, WsStepOutcome, WsUpstreamTransport, UPSTREAM_WS_KEY,
 };
 use lego_tv::runner::{
-    ChildHandle, ChildLauncher, ChildSpawnSpec, RunnerConfig, SupervisorBackend, SupervisorEngine,
+    ChildHandle, ChildLauncher, ChildSpawnSpec, NativeChildHandle, NativeChildLauncher,
+    NativeSpawnSpec, RunnerConfig, SupervisorBackend, SupervisorEngine,
 };
 use lego_tv::server::{
     dispatch_tv_api_with, handle_proxy_http_with, handoff_existing_instance, read_http_request,
@@ -47,12 +48,36 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const STUB_ENTRYPOINT: &str = "stub_child_process_entrypoint";
+const STUB_NATIVE_ENTRYPOINT: &str = "stub_native_process_entrypoint";
 
 /// Internal test-binary entrypoint spawned by [`common::stub_child_launcher`].
 #[test]
 #[ignore = "internal child simulator entrypoint spawned by tv_daemon tests"]
 fn stub_child_process_entrypoint() -> Result<(), String> {
     common::run_stub_child_from_env()
+}
+
+/// Internal test-binary entrypoint simulating a native host-window game process (#500).
+#[test]
+#[ignore = "internal native child simulator entrypoint spawned by tv_daemon tests"]
+fn stub_native_process_entrypoint() -> Result<(), String> {
+    let marker = std::env::var("LEGO_TV_STUB_NATIVE_EXIT_FILE")
+        .map_err(|_| "missing LEGO_TV_STUB_NATIVE_EXIT_FILE".to_owned())?;
+    let started = std::env::var("LEGO_TV_STUB_NATIVE_STARTED_FILE").ok();
+    let title = std::env::var("LEGO_TV_STUB_NATIVE_TITLE").unwrap_or_default();
+    let audio = std::env::var("LEGO_TV_STUB_NATIVE_AUDIO").unwrap_or_default();
+    if let Some(started_path) = started {
+        let _ = std::fs::write(&started_path, format!("{title}:{audio}"));
+    }
+    let marker_path = PathBuf::from(marker);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if marker_path.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 fn shipped_lego_tv_bin() -> PathBuf {
@@ -103,6 +128,7 @@ fn start_stub_tv(
         local_audio: false,
         child_launcher: stub_child_launcher(STUB_ENTRYPOINT, flip_delay_ms),
         ephemeral_root: Some(scratch.join("ephemeral")),
+        ..RunnerConfig::default()
     };
     let cfg = ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
@@ -1229,8 +1255,28 @@ impl ChildHttpTransport for DriftSimBackend {
     }
 }
 
+struct DriftSimNative {
+    pid: u32,
+    stopped: bool,
+}
+
+impl NativeChildHandle for DriftSimNative {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_wait(&mut self) -> bool {
+        self.stopped
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+    }
+}
+
 impl SupervisorBackend for DriftSimBackend {
     type Child = DriftSimChild;
+    type NativeChild = DriftSimNative;
 
     fn spawn_child(
         &mut self,
@@ -1255,6 +1301,17 @@ impl SupervisorBackend for DriftSimBackend {
         Ok(DriftSimChild {
             addr,
             world: Rc::clone(&self.world),
+            stopped: false,
+        })
+    }
+
+    fn spawn_native_child(
+        &mut self,
+        _title_key: &str,
+        _audio: bool,
+    ) -> Result<Self::NativeChild, String> {
+        Ok(DriftSimNative {
+            pid: 20_000,
             stopped: false,
         })
     }
@@ -1870,6 +1927,7 @@ fn zero_disc_startup_runs_idle_http_server_without_spawning_children() -> Result
             local_audio: false,
             child_launcher: launcher,
             ephemeral_root: Some(scratch.path().join("ephemeral")),
+            ..RunnerConfig::default()
         },
         agent_idle_secs: 300,
         no_session_registry: true,
@@ -1986,6 +2044,7 @@ fn human_free_play_uses_persistent_data_root_and_zero_route_free_play_stays_acti
             local_audio: false,
             child_launcher: spy_launcher,
             ephemeral_root: Some(scratch.path().join("ephemeral")),
+            ..RunnerConfig::default()
         },
         agent_idle_secs: 300,
         no_session_registry: true,
@@ -2034,6 +2093,200 @@ fn human_free_play_uses_persistent_data_root_and_zero_route_free_play_stays_acti
             ("lego-racers".to_owned(), false, false),
         ]
     );
+
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn launch_native_stops_broadcast_rejects_conflicts_and_resumes_rotation_on_exit(
+) -> Result<(), String> {
+    let scratch = ScratchDir::new("launch-native")?;
+    let routes_root = scratch.path().join("routes");
+    write_route(&routes_root, "lego-racers", "seg-a", 5000)?;
+    write_route(&routes_root, "lego-island", "seg-b", 4000)?;
+
+    let exit_marker = scratch.path().join("native-exit.flag");
+    let started_marker = scratch.path().join("native-started.txt");
+    let exit_marker_for_cb = exit_marker.clone();
+    let started_marker_for_cb = started_marker.clone();
+
+    let native_launcher = NativeChildLauncher::custom(move |spec: &NativeSpawnSpec<'_>| {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("locate test binary for native stub: {e}"))?;
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            STUB_NATIVE_ENTRYPOINT,
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("LEGO_TV_STUB_NATIVE_EXIT_FILE", &exit_marker_for_cb)
+        .env("LEGO_TV_STUB_NATIVE_STARTED_FILE", &started_marker_for_cb)
+        .env("LEGO_TV_STUB_NATIVE_TITLE", spec.title_key)
+        .env(
+            "LEGO_TV_STUB_NATIVE_AUDIO",
+            if spec.audio { "1" } else { "0" },
+        );
+        Ok(cmd)
+    });
+
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        runner: RunnerConfig {
+            playlist_config: PlaylistConfig {
+                routes_dirs: vec![routes_root],
+                include_default_disk_roots: false,
+                channel: ChannelMode::All,
+                include_short: false,
+                runnable_override: Some(two_stub_titles()),
+                bundled_routes: &[],
+                ..PlaylistConfig::default()
+            },
+            linger: Duration::from_secs(5),
+            max_duration: None,
+            local_audio: false,
+            child_launcher: stub_child_launcher(STUB_ENTRYPOINT, 15),
+            native_launcher,
+            ephemeral_root: Some(scratch.path().join("ephemeral")),
+        },
+        agent_idle_secs: 300,
+        no_session_registry: true,
+        session_dir_override: None,
+    };
+
+    let mut server = TvServer::start(cfg)?;
+    let http = HttpClient::new(server.addr()).with_timeout(Duration::from_secs(10));
+    let initial = wait_for_generation(&http, 1, Duration::from_secs(10))?;
+    assert!(matches!(
+        initial.as_object().and_then(|o| o.get("native_playing")),
+        Some(JsonValue::Null)
+    ));
+    let (pre_child_code, _) = http.http_request("GET", "/api/status", None)?;
+    assert_eq!(pre_child_code, 200);
+
+    // 1. Launch native window for `racers` -> stops headless broadcast and reports `native_playing`.
+    let (launch_code, launch_body) = http.http_request(
+        "POST",
+        "/api/tv/launch-native",
+        Some(r#"{"title":"racers","audio":true}"#),
+    )?;
+    assert_eq!(launch_code, 200);
+    let launch_json = parse_json(
+        std::str::from_utf8(&launch_body).map_err(|e| format!("launch body utf8: {e}"))?,
+    )?;
+    let launch_obj = launch_json.as_object().ok_or("launch json not object")?;
+    assert!(matches!(
+        launch_obj.get("now_playing"),
+        Some(JsonValue::Null)
+    ));
+    let native_obj = launch_obj
+        .get("native_playing")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing native_playing in launch response")?;
+    assert_eq!(
+        native_obj.get("title").and_then(JsonValue::as_str),
+        Some("lego-racers")
+    );
+    assert_eq!(
+        native_obj.get("title_name").and_then(JsonValue::as_str),
+        Some("LEGO Racers")
+    );
+    let native_pid = native_obj
+        .get("pid")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    assert!(native_pid > 0, "expected native PID > 0");
+    let gen_during_native = launch_obj
+        .get("generation")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+
+    // Headless child was stopped: `/api/status` returns 503.
+    let (child_code_during, _) = http.http_request("GET", "/api/status", None)?;
+    assert_eq!(child_code_during, 503);
+
+    // Wait for stub native process to confirm it started with expected title & audio flag.
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !started_marker.exists() && Instant::now() < start_deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let started_txt = std::fs::read_to_string(&started_marker)
+        .map_err(|e| format!("read native started marker: {e}"))?;
+    assert_eq!(started_txt, "lego-racers:1");
+
+    // 2. Concurrent launch-native, tune, takeover, and agent claim all return 409 Conflict.
+    let (dup_code, _) = http.http_request(
+        "POST",
+        "/api/tv/launch-native",
+        Some(r#"{"title":"lego-island"}"#),
+    )?;
+    assert_eq!(dup_code, 409, "second launch-native must return 409");
+
+    let (tune_code, _) =
+        http.http_request("POST", "/api/tv/tune", Some(r#"{"title":"lego-island"}"#))?;
+    assert_eq!(tune_code, 409, "tune while native runs must return 409");
+
+    let (takeover_code, _) = http.http_request("POST", "/api/tv/takeover", Some("{}"))?;
+    assert_eq!(
+        takeover_code, 409,
+        "takeover while native runs must return 409"
+    );
+
+    let (claim_code, _) = http.http_request("POST", "/api/tv/agent/claim", Some("{}"))?;
+    assert_eq!(
+        claim_code, 409,
+        "agent claim while native runs must return 409"
+    );
+
+    // Verify status still reports `native_playing` and did not auto-cycle while running.
+    thread::sleep(Duration::from_millis(250));
+    let during_status = http.get_json("/api/tv/status")?;
+    let during_obj = during_status
+        .as_object()
+        .ok_or("during status not object")?;
+    assert_eq!(
+        during_obj.get("generation").and_then(JsonValue::as_u64),
+        Some(gen_during_native)
+    );
+    assert!(during_obj
+        .get("native_playing")
+        .and_then(JsonValue::as_object)
+        .is_some());
+
+    // 3. Signal stub native child to exit -> `native_playing` clears and broadcast resumes!
+    std::fs::write(&exit_marker, b"bye").map_err(|e| format!("write exit marker: {e}"))?;
+
+    let resume_deadline = Instant::now() + Duration::from_secs(10);
+    let resumed = loop {
+        let st = http.get_json("/api/tv/status")?;
+        let sobj = st.as_object().ok_or("resumed status not object")?;
+        let native_cleared = matches!(sobj.get("native_playing"), Some(JsonValue::Null));
+        let has_now_playing = sobj
+            .get("now_playing")
+            .and_then(JsonValue::as_object)
+            .is_some();
+        if native_cleared && has_now_playing {
+            break st;
+        }
+        if Instant::now() >= resume_deadline {
+            return Err(format!(
+                "timed out waiting for broadcast resume after native exit; last status: {}",
+                st.to_json()
+            ));
+        }
+        thread::sleep(Duration::from_millis(40));
+    };
+    let resumed_obj = resumed.as_object().ok_or("resumed not object")?;
+    assert!(
+        resumed_obj
+            .get("generation")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+            > gen_during_native
+    );
+    let (resumed_child_code, _) = http.http_request("GET", "/api/status", None)?;
+    assert_eq!(resumed_child_code, 200);
 
     server.stop();
     Ok(())
