@@ -10,6 +10,12 @@ pub const AUDIO_FRAME_HEADER_LEN: usize = 8;
 /// Maximum PCM frames accepted in a single WS packet (1 second @ 96 kHz).
 const MAX_AUDIO_FRAMES_PER_PACKET: usize = 96_000;
 
+/// Minimum accepted PCM sample rate in Hz (WebAudio `AudioBuffer` lower bound).
+pub const MIN_AUDIO_SAMPLE_RATE_HZ: u32 = 8_000;
+
+/// Maximum accepted PCM sample rate in Hz (WebAudio `AudioBuffer` upper bound).
+pub const MAX_AUDIO_SAMPLE_RATE_HZ: u32 = 192_000;
+
 /// Click-free fade-in ramp length applied on startup, channel switch, sequence
 /// discontinuity, or sample-rate change (~2.9 ms at 22,050 Hz).
 pub const FADE_IN_RAMP_SAMPLES: usize = 64;
@@ -57,6 +63,7 @@ pub struct AudioDecoder {
     sample_rate_hz: u32,
     last_frames: usize,
     discontinuity: bool,
+    needs_fade_in: bool,
     total_frames: u64,
 }
 
@@ -77,6 +84,7 @@ impl AudioDecoder {
             sample_rate_hz: 22_050,
             last_frames: 0,
             discontinuity: true,
+            needs_fade_in: true,
             total_frames: 0,
         }
     }
@@ -96,6 +104,7 @@ impl AudioDecoder {
         self.last_seq = None;
         self.last_frames = 0;
         self.discontinuity = true;
+        self.needs_fade_in = true;
     }
 
     /// Process `input_len` bytes already written into the linear-memory input
@@ -129,7 +138,7 @@ impl AudioDecoder {
             hdr.get(6).copied().unwrap_or(0),
             hdr.get(7).copied().unwrap_or(0),
         ]);
-        if sample_rate_hz == 0 {
+        if !(MIN_AUDIO_SAMPLE_RATE_HZ..=MAX_AUDIO_SAMPLE_RATE_HZ).contains(&sample_rate_hz) {
             return Err(AudioError::InvalidSampleRate);
         }
 
@@ -138,10 +147,11 @@ impl AudioDecoder {
             return Err(AudioError::PacketTooLarge);
         }
 
-        let discontinuity = match self.last_seq {
+        let seq_or_rate_gap = match self.last_seq {
             None => true,
             Some(prev) => seq != prev.wrapping_add(1) || sample_rate_hz != self.sample_rate_hz,
         };
+        let discontinuity = seq_or_rate_gap || self.needs_fade_in;
 
         self.left.resize(frames, 0.0);
         self.right.resize(frames, 0.0);
@@ -179,6 +189,7 @@ impl AudioDecoder {
         self.sample_rate_hz = sample_rate_hz;
         self.last_frames = frames;
         self.discontinuity = discontinuity;
+        self.needs_fade_in = discontinuity && frames == 0;
         self.total_frames = self.total_frames.saturating_add(frames as u64);
 
         Ok(DecodedAudio {
@@ -327,5 +338,108 @@ mod tests {
             dec.decode_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             Err(AudioError::InvalidSampleRate)
         );
+    }
+
+    #[test]
+    fn zero_frame_packet_after_reset_or_gap_preserves_fade_in_for_next_audio_packet(
+    ) -> Result<(), AudioError> {
+        let mut dec = AudioDecoder::new();
+        let samples = vec![(16_384i16, -16_384i16); 80];
+
+        // 1. Fresh decoder receives a valid 0-frame packet: fade-in must remain armed.
+        let empty1 = pack_audio(10, 22_050, &[]);
+        let res_e1 = dec.decode_slice(&empty1)?;
+        assert_eq!(res_e1.frames, 0);
+        assert!(res_e1.discontinuity);
+
+        // Next consecutive seq=11 non-empty packet still applies the 64-sample fade-in.
+        let pkt1 = pack_audio(11, 22_050, &samples);
+        let res1 = dec.decode_slice(&pkt1)?;
+        assert!(res1.discontinuity);
+        assert!((dec.left().first().copied().unwrap_or(0.0) - (0.5 / 64.0)).abs() < 1e-5);
+        assert!((dec.left().get(64).copied().unwrap_or(0.0) - 0.5).abs() < 1e-6);
+
+        // 2. Continuous 0-frame packet does NOT arm fade-in for the next continuous packet.
+        let empty_cont = pack_audio(12, 22_050, &[]);
+        let res_ec = dec.decode_slice(&empty_cont)?;
+        assert!(!res_ec.discontinuity);
+        let pkt_cont = pack_audio(13, 22_050, &[(16_384, -16_384); 4]);
+        let res_cont = dec.decode_slice(&pkt_cont)?;
+        assert!(!res_cont.discontinuity);
+        assert!((dec.left().first().copied().unwrap_or(0.0) - 0.5).abs() < 1e-6);
+
+        // 3. Sequence gap on two consecutive 0-frame packets keeps fade-in armed until audio arrives.
+        let gap_empty1 = pack_audio(50, 22_050, &[]);
+        assert!(dec.decode_slice(&gap_empty1)?.discontinuity);
+        let gap_empty2 = pack_audio(51, 22_050, &[]);
+        assert!(dec.decode_slice(&gap_empty2)?.discontinuity);
+        let after_gap = pack_audio(52, 22_050, &samples);
+        let res_gap = dec.decode_slice(&after_gap)?;
+        assert!(res_gap.discontinuity);
+        assert!((dec.left().first().copied().unwrap_or(0.0) - (0.5 / 64.0)).abs() < 1e-5);
+
+        // 4. `reset()` followed by a 0-frame packet keeps fade-in armed for seq+1.
+        dec.reset();
+        let after_reset_empty = pack_audio(1, 44_100, &[]);
+        assert!(dec.decode_slice(&after_reset_empty)?.discontinuity);
+        let after_reset_audio = pack_audio(2, 44_100, &samples);
+        let res_reset = dec.decode_slice(&after_reset_audio)?;
+        assert!(res_reset.discontinuity);
+        assert!((dec.left().first().copied().unwrap_or(0.0) - (0.5 / 64.0)).abs() < 1e-5);
+
+        // 5. Sample-rate change on a 0-frame packet also arms fade-in for the next non-empty packet.
+        let rate_empty = pack_audio(3, 48_000, &[]);
+        assert!(dec.decode_slice(&rate_empty)?.discontinuity);
+        let rate_audio = pack_audio(4, 48_000, &samples);
+        let res_rate = dec.decode_slice(&rate_audio)?;
+        assert!(res_rate.discontinuity);
+        assert!((dec.left().first().copied().unwrap_or(0.0) - (0.5 / 64.0)).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn validates_sample_rate_bounds_without_mutating_state() -> Result<(), AudioError> {
+        let mut dec = AudioDecoder::new();
+        let seed_pkt1 = pack_audio(5, 22_050, &[(16_384, -16_384); 80]);
+        dec.decode_slice(&seed_pkt1)?;
+        let seed_pkt2 = pack_audio(6, 22_050, &[(8_192, -8_192); 4]);
+        dec.decode_slice(&seed_pkt2)?;
+        assert_eq!(dec.last_seq(), 6);
+        assert_eq!(dec.sample_rate_hz(), 22_050);
+        assert_eq!(dec.last_frames(), 4);
+        assert!(!dec.discontinuity());
+        assert_eq!(dec.total_frames(), 84);
+        let saved_left = dec.left().to_vec();
+        let saved_right = dec.right().to_vec();
+
+        for bad_rate in [
+            0u32,
+            1,
+            MIN_AUDIO_SAMPLE_RATE_HZ - 1,
+            MAX_AUDIO_SAMPLE_RATE_HZ + 1,
+            u32::MAX,
+        ] {
+            let bad = pack_audio(99, bad_rate, &[(16_384, 16_384); 8]);
+            assert_eq!(dec.decode_slice(&bad), Err(AudioError::InvalidSampleRate));
+            assert_eq!(dec.last_seq(), 6);
+            assert_eq!(dec.sample_rate_hz(), 22_050);
+            assert_eq!(dec.last_frames(), 4);
+            assert!(!dec.discontinuity());
+            assert_eq!(dec.total_frames(), 84);
+            assert_eq!(dec.left(), saved_left.as_slice());
+            assert_eq!(dec.right(), saved_right.as_slice());
+        }
+
+        // Exact inclusive bounds are accepted.
+        let low = pack_audio(7, MIN_AUDIO_SAMPLE_RATE_HZ, &[(16_384, -16_384); 4]);
+        let res_low = dec.decode_slice(&low)?;
+        assert_eq!(res_low.sample_rate_hz, MIN_AUDIO_SAMPLE_RATE_HZ);
+        assert!(res_low.discontinuity);
+
+        let high = pack_audio(8, MAX_AUDIO_SAMPLE_RATE_HZ, &[(16_384, -16_384); 4]);
+        let res_high = dec.decode_slice(&high)?;
+        assert_eq!(res_high.sample_rate_hz, MAX_AUDIO_SAMPLE_RATE_HZ);
+        assert!(res_high.discontinuity);
+        Ok(())
     }
 }

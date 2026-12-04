@@ -3,6 +3,15 @@
 One heading per version, newest first. What each part of a crate's version means is in
 [ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
 
+## 0.2.0 — 2026-12-03
+
+Audio, video, and telemetry polish (`#495`):
+
+- Fixed `AudioDecoder` fade-in tracking (`needs_fade_in`) so a valid 0-frame audio packet after `reset()`, a sequence gap, or a sample-rate change keeps the 64-sample click-free fade-in armed until a non-zero-frame packet actually applies it.
+- Validated `/api/audio` `sample_rate_hz` against WebAudio bounds (`8_000..=192_000` Hz) before mutating any decoder state, returning `AudioError::InvalidSampleRate` (`-3`) cleanly on out-of-range rates.
+- Cleared stale pointer (`pointer_x`, `pointer_y`, `pointer_flags`, `pointer_shown`, `cursor_blank`, `cursor_visible`) and telemetry (`fps_x10`, `kbps`, `window_start_ms`, `window_frames`, `window_bytes`) state in `VideoDecoder::reset()`, and cleared stale pointer state in `VideoDecoder::decode_png_raw_input()` so channel switches and `/api/frame.png` fallbacks never leak stale cursors or stats.
+- Fixed `VideoDecoder::record_telemetry` initial-window off-by-one (`window_frames` / `window_bytes` starting at `0` consistently with rolled windows) and switched `window_start_ms` to `Option<f64>` so `now_ms == 0.0` does not repeatedly reset the window.
+
 ## 0.1.0 — 2026-12-01
 
 Initial zero-crate Rust-to-WASM browser media engine for LEGO TV (`tools/tv-wasm`, #462):

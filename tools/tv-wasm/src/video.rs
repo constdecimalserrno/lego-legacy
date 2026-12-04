@@ -400,7 +400,7 @@ pub struct VideoDecoder {
     payload_len: usize,
     pending_width: u32,
     pending_height: u32,
-    window_start_ms: f64,
+    window_start_ms: Option<f64>,
     window_frames: u32,
     window_bytes: u64,
     fps_x10: u32,
@@ -439,7 +439,7 @@ impl VideoDecoder {
             payload_len: 0,
             pending_width: 0,
             pending_height: 0,
-            window_start_ms: 0.0,
+            window_start_ms: None,
             window_frames: 0,
             window_bytes: 0,
             fps_x10: 0,
@@ -478,36 +478,57 @@ impl VideoDecoder {
         Some(self.framebuffer.as_mut_ptr())
     }
 
+    fn clear_pointer_state(&mut self) {
+        self.has_pointer = false;
+        self.pointer_x = 0;
+        self.pointer_y = 0;
+        self.pointer_flags = 0;
+        self.pointer_shown = false;
+        self.cursor_blank = false;
+        self.cursor_visible = true;
+    }
+
     /// Reset decoder synchronization on channel switch or WebSocket reconnect,
     /// retaining linear-memory allocations for zero-GC reuse.
     pub fn reset(&mut self) {
         self.has_keyframe = false;
-        self.has_pointer = false;
+        self.clear_pointer_state();
         self.payload_offset = 0;
         self.payload_len = 0;
         self.pending_width = 0;
         self.pending_height = 0;
+        self.window_start_ms = None;
+        self.window_frames = 0;
+        self.window_bytes = 0;
+        self.fps_x10 = 0;
+        self.kbps = 0;
     }
 
     fn record_telemetry(&mut self, input_len: usize, now_ms: f64) {
         if !now_ms.is_finite() || now_ms < 0.0 {
             return;
         }
-        if self.window_start_ms <= 0.0 || now_ms < self.window_start_ms {
-            self.window_start_ms = now_ms;
-            self.window_frames = 1;
-            self.window_bytes = input_len as u64;
+        let Some(start_ms) = self.window_start_ms else {
+            self.window_start_ms = Some(now_ms);
+            self.window_frames = 0;
+            self.window_bytes = 0;
+            return;
+        };
+        if now_ms < start_ms {
+            self.window_start_ms = Some(now_ms);
+            self.window_frames = 0;
+            self.window_bytes = 0;
             return;
         }
         self.window_frames = self.window_frames.saturating_add(1);
         self.window_bytes = self.window_bytes.saturating_add(input_len as u64);
-        let elapsed_ms = now_ms - self.window_start_ms;
+        let elapsed_ms = now_ms - start_ms;
         if elapsed_ms >= 500.0 {
             let fps_x10 = (f64::from(self.window_frames) * 10_000.0 / elapsed_ms).round();
             let kbps = ((self.window_bytes as f64) * 1000.0 / (elapsed_ms * 1024.0)).round();
             self.fps_x10 = fps_x10.clamp(0.0, f64::from(u32::MAX)) as u32;
             self.kbps = kbps.clamp(0.0, f64::from(u32::MAX)) as u32;
-            self.window_start_ms = now_ms;
+            self.window_start_ms = Some(now_ms);
             self.window_frames = 0;
             self.window_bytes = 0;
         }
@@ -516,8 +537,8 @@ impl VideoDecoder {
     fn apply_header_metadata(&mut self, hdr: &FrameHeader) {
         self.last_flip = hdr.flip;
         self.last_kind = hdr.kind;
-        self.has_pointer = hdr.has_pointer;
         if hdr.has_pointer {
+            self.has_pointer = true;
             self.pointer_x = hdr.pointer_x;
             self.pointer_y = hdr.pointer_y;
             self.pointer_flags = hdr.pointer_flags;
@@ -525,10 +546,7 @@ impl VideoDecoder {
             self.cursor_blank = hdr.cursor_blank;
             self.cursor_visible = hdr.cursor_visible;
         } else {
-            self.pointer_flags = 0;
-            self.pointer_shown = false;
-            self.cursor_blank = false;
-            self.cursor_visible = true;
+            self.clear_pointer_state();
         }
         self.payload_offset = hdr.payload_offset;
         self.payload_len = hdr.payload_len;
@@ -668,6 +686,7 @@ impl VideoDecoder {
         if info.has_alpha {
             normalize_framebuffer_alpha(&mut self.framebuffer);
         }
+        self.clear_pointer_state();
         self.payload_offset = 0;
         self.payload_len = input_len;
         self.width = info.width;
@@ -1311,6 +1330,130 @@ mod tests {
             dec.cursor_visible(),
             cursor_overlay_visible(dec.pointer_shown(), dec.cursor_blank())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reset_clears_stale_pointer_and_telemetry_state() -> Result<(), VideoError> {
+        let mut dec = VideoDecoder::new();
+        let bgra = vec![0x5Au8; 32 * 32 * 4];
+        let png = core_png::encode(32, 32, &bgra);
+        let kf = build_v2_frame(
+            FRAME_KIND_PNG_KEYFRAME,
+            1,
+            32,
+            32,
+            120,
+            240,
+            POINTER_FLAG_SHOWN | POINTER_FLAG_BLANK,
+            &png,
+        );
+        let kf_len = kf.len();
+        assert!(kf_len >= 64);
+
+        // Drive two frames >= 500 ms apart so telemetry populates non-zero fps_x10 and kbps.
+        dec.process_slice(&kf, 1000.0)?;
+        for step in 1u32..=5 {
+            dec.process_slice(&kf, 1000.0 + f64::from(step) * 100.0)?;
+        }
+        assert!(dec.has_pointer());
+        assert!(dec.pointer_shown());
+        assert!(dec.cursor_blank());
+        assert!(!dec.cursor_visible());
+        assert_eq!(dec.fps_x10(), 100);
+        assert!(dec.kbps() > 0);
+
+        dec.reset();
+        assert!(!dec.has_keyframe());
+        assert!(!dec.has_pointer());
+        assert_eq!(dec.pointer_x(), 0);
+        assert_eq!(dec.pointer_y(), 0);
+        assert_eq!(dec.pointer_flags(), 0);
+        assert!(!dec.pointer_shown());
+        assert!(!dec.cursor_blank());
+        assert!(dec.cursor_visible());
+        assert_eq!(dec.fps_x10(), 0);
+        assert_eq!(dec.kbps(), 0);
+
+        // A single frame after reset opens a fresh window and must not compute stale FPS/kbps.
+        dec.process_slice(&kf, 2000.0)?;
+        assert_eq!(dec.fps_x10(), 0);
+        assert_eq!(dec.kbps(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_png_raw_clears_stale_pointer_state() -> Result<(), VideoError> {
+        let mut dec = VideoDecoder::new();
+        let png8 = core_png::encode(8, 8, &[0x42u8; 8 * 8 * 4]);
+        let v2_blank = build_v2_frame(
+            FRAME_KIND_PNG_KEYFRAME,
+            1,
+            8,
+            8,
+            77,
+            88,
+            POINTER_FLAG_SHOWN | POINTER_FLAG_BLANK,
+            &png8,
+        );
+        dec.process_slice(&v2_blank, 10.0)?;
+        assert!(dec.has_pointer());
+        assert!(dec.pointer_shown());
+        assert!(dec.cursor_blank());
+        assert!(!dec.cursor_visible());
+
+        assert_eq!(dec.decode_png_raw_slice(&png8)?, (8, 8));
+        assert!(!dec.has_pointer());
+        assert_eq!(dec.pointer_x(), 0);
+        assert_eq!(dec.pointer_y(), 0);
+        assert_eq!(dec.pointer_flags(), 0);
+        assert!(!dec.pointer_shown());
+        assert!(!dec.cursor_blank());
+        assert!(dec.cursor_visible());
+        assert_eq!(
+            dec.cursor_visible(),
+            cursor_overlay_visible(dec.pointer_shown(), dec.cursor_blank())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn telemetry_window_has_no_initial_off_by_one_and_handles_zero_timestamp(
+    ) -> Result<(), VideoError> {
+        let mut dec = VideoDecoder::new();
+        // Build a 1024-byte-ish frame so kbps is strictly positive and exact.
+        let mut bgra = Vec::with_capacity(32 * 32 * 4);
+        for i in 0..(32 * 32) {
+            bgra.extend_from_slice(&[
+                (i as u8).wrapping_mul(13),
+                (i as u8).wrapping_mul(29),
+                (i as u8).wrapping_mul(47),
+                0xFF,
+            ]);
+        }
+        let png = core_png::encode(32, 32, &bgra);
+        let kf = build_v2_frame(FRAME_KIND_PNG_KEYFRAME, 1, 32, 32, 0, 0, 0, &png);
+
+        // Start at `now_ms = 0.0` (must NOT keep resetting the window on subsequent frames!)
+        // and send frames at exact 100 ms intervals (10.0 FPS = fps_x10 == 100).
+        dec.process_slice(&kf, 0.0)?;
+        assert_eq!(dec.fps_x10(), 0);
+        for step in 1u32..=4 {
+            dec.process_slice(&kf, f64::from(step) * 100.0)?;
+            assert_eq!(dec.fps_x10(), 0);
+        }
+        dec.process_slice(&kf, 500.0)?;
+        let expected_kbps =
+            (((kf.len() as u64) * 5) as f64 * 1000.0 / (500.0 * 1024.0)).round() as u32;
+        assert_eq!(dec.fps_x10(), 100);
+        assert_eq!(dec.kbps(), expected_kbps);
+
+        // Second 500 ms window at the same cadence must report identical FPS and kbps.
+        for step in 6u32..=10 {
+            dec.process_slice(&kf, f64::from(step) * 100.0)?;
+        }
+        assert_eq!(dec.fps_x10(), 100);
+        assert_eq!(dec.kbps(), expected_kbps);
         Ok(())
     }
 }

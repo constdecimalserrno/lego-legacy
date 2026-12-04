@@ -18,6 +18,7 @@ use lego_legacy_core::control::ws;
 use lego_legacy_core::png as core_png;
 use lego_tv_wasm::audio::{
     AudioDecoder, AudioError, DecodedAudio, AUDIO_FRAME_HEADER_LEN, FADE_IN_RAMP_SAMPLES,
+    MAX_AUDIO_SAMPLE_RATE_HZ, MIN_AUDIO_SAMPLE_RATE_HZ,
 };
 use lego_tv_wasm::cursor::{cursor_overlay_visible, should_hide_os_cursor, stage_coords};
 use lego_tv_wasm::video::{
@@ -1564,11 +1565,21 @@ fn run_video_sim(
                     synced = false;
                     if dec.has_keyframe()
                         || dec.has_pointer()
+                        || dec.pointer_x() != 0
+                        || dec.pointer_y() != 0
+                        || dec.pointer_flags() != 0
+                        || dec.pointer_shown()
+                        || dec.cursor_blank()
+                        || !dec.cursor_visible()
                         || dec.payload_len() != 0
                         || dec.pending_width() != 0
                         || dec.pending_height() != 0
+                        || dec.fps_x10() != 0
+                        || dec.kbps() != 0
                     {
-                        return Err(format!("{step_label}: reset() did not clear sync fields"));
+                        return Err(format!(
+                            "{step_label}: reset() did not clear sync, pointer, and telemetry fields"
+                        ));
                     }
                     let before = VideoSnapshot::capture(&dec);
                     let wire = ws::encode_binary_frame(
@@ -1674,9 +1685,15 @@ fn run_video_sim(
                         let raw_dims = dec.decode_png_raw_slice(&v1_png).map_err(|e| {
                             format!("{step_label}: decode_png_raw_slice failed: {e:?}")
                         })?;
-                        if raw_dims != (cur_w, cur_h) || !dec.has_keyframe() {
+                        if raw_dims != (cur_w, cur_h)
+                            || !dec.has_keyframe()
+                            || dec.has_pointer()
+                            || dec.pointer_shown()
+                            || dec.cursor_blank()
+                            || !dec.cursor_visible()
+                        {
                             return Err(format!(
-                                "{step_label}: decode_png_raw_slice returned {raw_dims:?}"
+                                "{step_label}: decode_png_raw_slice returned {raw_dims:?} or left stale pointer state"
                             ));
                         }
                         synced = true;
@@ -1771,6 +1788,7 @@ impl AudioSnapshot {
 struct AudioOracle {
     last_seq: Option<u32>,
     sample_rate_hz: u32,
+    needs_fade_in: bool,
     total_frames: u64,
 }
 
@@ -1779,12 +1797,14 @@ impl AudioOracle {
         Self {
             last_seq: None,
             sample_rate_hz: 22_050,
+            needs_fade_in: true,
             total_frames: 0,
         }
     }
 
     fn reset(&mut self) {
         self.last_seq = None;
+        self.needs_fade_in = true;
     }
 
     fn apply(
@@ -1794,10 +1814,11 @@ impl AudioOracle {
         interleaved: &[i16],
     ) -> (DecodedAudio, Vec<f32>, Vec<f32>) {
         let frames = interleaved.len() / 2;
-        let discontinuity = match self.last_seq {
+        let seq_or_rate_gap = match self.last_seq {
             None => true,
             Some(prev) => seq != prev.wrapping_add(1) || sample_rate_hz != self.sample_rate_hz,
         };
+        let discontinuity = seq_or_rate_gap || self.needs_fade_in;
         let ramp_len = if discontinuity {
             FADE_IN_RAMP_SAMPLES.min(frames)
         } else {
@@ -1818,6 +1839,7 @@ impl AudioOracle {
         }
         self.last_seq = Some(seq);
         self.sample_rate_hz = sample_rate_hz;
+        self.needs_fade_in = discontinuity && frames == 0;
         self.total_frames = self.total_frames.saturating_add(frames as u64);
         (
             DecodedAudio {
@@ -2200,18 +2222,25 @@ fn run_audio_sim(
                 digest.write_u8(0x54);
             }
 
-            // 7: `sample_rate_hz == 0` -> `InvalidSampleRate`.
+            // 7: Out-of-bounds `sample_rate_hz` -> `InvalidSampleRate` without mutating state.
             7 => {
+                let bad_rates = [
+                    0u32,
+                    MIN_AUDIO_SAMPLE_RATE_HZ - 1,
+                    MAX_AUDIO_SAMPLE_RATE_HZ + 1,
+                    u32::MAX,
+                ];
+                let bad_rate = bad_rates[rng.gen_range_usize(0, bad_rates.len())];
                 let frames = rng.gen_range_usize(0, 16);
                 let pcm = gen_interleaved_pcm(frames, rng);
-                let wire = ws::encode_audio_frame(u64::from(seq.wrapping_add(1)), 0, &pcm);
+                let wire = ws::encode_audio_frame(u64::from(seq.wrapping_add(1)), bad_rate, &pcm);
                 let before = AudioSnapshot::capture(&dec);
                 let res = dec.decode_slice(&wire);
                 summary.audio_steps += 1;
                 summary.audio_faults += 1;
                 if res != Err(AudioError::InvalidSampleRate) {
                     return Err(format!(
-                        "{step_label}: rate=0 expected InvalidSampleRate, got {res:?}"
+                        "{step_label}: rate={bad_rate} expected InvalidSampleRate, got {res:?}"
                     ));
                 }
                 if AudioSnapshot::capture(&dec) != before {
@@ -3019,6 +3048,22 @@ fn wasm_c_abi_matches_rust_decoder_and_cursor_oracle() -> Result<(), String> {
             ws::encode_audio_frame(1, 0, &gen_interleaved_pcm(4, &mut rng)),
         ),
         (
+            "audio_low_rate",
+            ws::encode_audio_frame(
+                1,
+                MIN_AUDIO_SAMPLE_RATE_HZ - 1,
+                &gen_interleaved_pcm(4, &mut rng),
+            ),
+        ),
+        (
+            "audio_high_rate",
+            ws::encode_audio_frame(
+                1,
+                MAX_AUDIO_SAMPLE_RATE_HZ + 1,
+                &gen_interleaved_pcm(4, &mut rng),
+            ),
+        ),
+        (
             "audio_rate_switch",
             ws::encode_audio_frame(1, 48_000, &gen_interleaved_pcm(64, &mut rng)),
         ),
@@ -3041,6 +3086,29 @@ fn wasm_c_abi_matches_rust_decoder_and_cursor_oracle() -> Result<(), String> {
     rust_audio.reset();
     lego_tv_wasm::audio_reset();
     assert_audio_abi_matches_rust(&rust_audio, "after_audio_reset")?;
+
+    // 0-frame packet after audio_reset must keep fade-in armed for seq+1 through C ABI too.
+    let post_reset_empty = ws::encode_audio_frame(10, 44_100, &[]);
+    let post_reset_pcm = ws::encode_audio_frame(11, 44_100, &gen_interleaved_pcm(80, &mut rng));
+    for (label, pkt) in [
+        ("post_reset_empty", &post_reset_empty),
+        ("post_reset_fade_in", &post_reset_pcm),
+    ] {
+        let r_code = match rust_audio.decode_slice(pkt) {
+            Ok(d) => i32::try_from(d.frames).unwrap_or(i32::MAX),
+            Err(e) => e.as_code(),
+        };
+        let a_code = abi_audio_process(pkt)?;
+        if a_code != r_code {
+            return Err(format!(
+                "abi audio `{label}` return code mismatch: abi={a_code} rust={r_code}"
+            ));
+        }
+        assert_audio_abi_matches_rust(&rust_audio, label)?;
+    }
+    if lego_tv_wasm::audio_discontinuity() == 0 {
+        return Err("abi post_reset_fade_in lost discontinuity after 0-frame packet".to_owned());
+    }
 
     // 5. Stage coordinate & cursor C-ABI parity.
     let stage_cases: [StageCase; 6] = [
