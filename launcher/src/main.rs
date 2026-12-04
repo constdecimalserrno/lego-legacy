@@ -1,8 +1,9 @@
 //! `lego-legacy`: the one front door.
 //!
-//! Lists the playable titles in `lego_legacy_catalog::TITLES` alongside LEGO TV
-//! (`lego-tv`), shows which discs and audio pressings are ready, resolves full
-//! or unique short title names, and forwards flags to the chosen binary.
+//! Opens LEGO TV (`lego-tv --open`) by default for browser broadcast and
+//! launching, offers an interactive terminal picker via `--tui` / `--pick`,
+//! resolves full or unique short title names from `lego_legacy_catalog::TITLES`,
+//! and forwards flags to the chosen binary.
 
 mod term;
 
@@ -49,6 +50,9 @@ enum TitleError {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
+    DefaultTv {
+        flags: Vec<String>,
+    },
     Tv {
         flags: Vec<String>,
     },
@@ -118,6 +122,17 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
+        Action::DefaultTv { flags } => {
+            if tv_binary_available() {
+                let tv_flags = tv_default_flags(&flags);
+                start(TV_BINARY, &tv_flags)
+            } else {
+                eprintln!(
+                    "lego-legacy: `{TV_BINARY}` not found; falling back to terminal picker (`--tui`)"
+                );
+                pick_and_start(&flags, color)
+            }
+        }
         Action::Tv { flags } => start(TV_BINARY, &flags),
         Action::Launch { key, flags } => start(key, &flags),
         Action::Error(err) => {
@@ -143,17 +158,24 @@ fn main() -> ExitCode {
 }
 
 fn print_help() {
-    println!("usage: lego-legacy [<title>] [flags...]");
-    println!("       lego-legacy [flags...] [<title>] [flags...]");
+    println!("usage: lego-legacy [tv-flags...]");
+    println!("       lego-legacy --tui [flags...]");
+    println!("       lego-legacy [flags...] <title> [flags...]");
     println!("       lego-legacy tv [flags...]");
     println!();
-    println!("with no title, opens the interactive picker (all titles plus LEGO TV via `t`),");
-    println!("forwarding flags to the chosen title unchanged, or to `lego-tv` with `--open`");
-    println!("(and `--audio` translated to `--local-audio`).");
+    println!("with no title, opens LEGO TV (`lego-tv --open`) by default — a browser");
+    println!("broadcast & launcher for all titles (translating `--audio` to `--local-audio`,");
+    println!("and falling back to the terminal picker if `lego-tv` is unavailable).");
+    println!();
+    println!("options:");
+    println!(
+        "  --tui, --pick [flags...]         open the interactive terminal picker (all titles + LEGO TV)"
+    );
+    println!("  -h, --help                       print this help and exit");
     println!();
     println!("subcommands:");
     println!(
-        "  tv, lego-tv [flags...]           start LEGO TV (`lego-tv`) with all flags forwarded"
+        "  tv, lego-tv [flags...]           start LEGO TV (`lego-tv`) with flags forwarded verbatim"
     );
     println!();
     println!("titles (full key or unique short name, e.g. `racers`, `chess`, `hotwheels`):");
@@ -162,8 +184,8 @@ fn print_help() {
     }
 }
 
-/// Mirrors value-taking flags in `core::cli` so leading flags like `--route foo.route`
-/// do not treat their value as a title name.
+/// Mirrors value-taking flags in `core::cli` and `lego-tv` so leading flags like
+/// `--route foo.route` or `--channel shuffle` do not treat their value as a title name.
 fn flag_takes_value(flag: &str) -> bool {
     matches!(
         flag,
@@ -178,24 +200,31 @@ fn flag_takes_value(flag: &str) -> bool {
             | "--token"
             | "--guest-args"
             | "--control-mode"
+            | "--bind"
+            | "--routes-dir"
+            | "--data-dir"
+            | "--title"
+            | "--channel"
+            | "--linger-secs"
+            | "--max-duration"
+            | "--agent-idle-secs"
     )
 }
 
 /// Parse launcher arguments, accepting optional flags before or after a title.
 ///
-/// Once a positional title is resolved, every remaining argument after it is
-/// forwarded verbatim to the title's binary (including `--help`).
+/// With no positional title, opens LEGO TV by default (`Action::DefaultTv`), or
+/// opens the interactive terminal picker (`Action::Pick`) when `--tui` / `--pick`
+/// is passed (consuming those flags without forwarding them to child binaries).
+///
+/// Once a positional title or `tv`/`lego-tv` subcommand is resolved, every
+/// remaining argument after it is forwarded verbatim to the target binary
+/// (including `--help`). Leading `--audio` flags before `tv`/`lego-tv` are
+/// translated to `--local-audio`.
 fn parse_args(args: &[String]) -> Action {
-    if let Some(first) = args.first() {
-        if first.eq_ignore_ascii_case("tv") || first.eq_ignore_ascii_case("lego-tv") {
-            return Action::Tv {
-                flags: args.get(1..).unwrap_or_default().to_vec(),
-            };
-        }
-    }
-
     let mut flags = Vec::new();
     let mut saw_help = false;
+    let mut want_pick = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -206,6 +235,11 @@ fn parse_args(args: &[String]) -> Action {
             }
             saw_help = true;
             flags.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--tui" || arg == "--pick" {
+            want_pick = true;
             i += 1;
             continue;
         }
@@ -224,6 +258,25 @@ fn parse_args(args: &[String]) -> Action {
             continue;
         }
 
+        if arg.eq_ignore_ascii_case("tv") || arg.eq_ignore_ascii_case("lego-tv") {
+            let trailing = &args[i + 1..];
+            let trailing_has_local_audio = trailing.iter().any(|f| f == "--local-audio");
+            let mut tv_flags = Vec::with_capacity(flags.len() + trailing.len());
+            let mut has_local_audio = false;
+            for flag in flags {
+                if flag == "--audio" || flag == "--local-audio" {
+                    if !has_local_audio && !trailing_has_local_audio {
+                        has_local_audio = true;
+                        tv_flags.push("--local-audio".to_owned());
+                    }
+                } else {
+                    tv_flags.push(flag);
+                }
+            }
+            tv_flags.extend_from_slice(trailing);
+            return Action::Tv { flags: tv_flags };
+        }
+
         return match resolve_title(arg) {
             Ok(entry) => {
                 flags.extend_from_slice(&args[i + 1..]);
@@ -238,8 +291,10 @@ fn parse_args(args: &[String]) -> Action {
 
     if saw_help {
         Action::Help
-    } else {
+    } else if want_pick {
         Action::Pick { flags }
+    } else {
+        Action::DefaultTv { flags }
     }
 }
 
@@ -439,25 +494,41 @@ fn probe_tv_status(statuses: &[TitleStatus], binary_available: bool) -> TvStatus
     }
 }
 
-/// Adapt launcher flags for an interactive LEGO TV launch: ensure `--open` is
-/// present and translate `--audio` to `--local-audio` without duplicating either.
-fn tv_interactive_flags(flags: &[String]) -> Vec<String> {
+/// Adapt launcher flags for a default or interactive LEGO TV launch: ensure
+/// `--open` is present and translate `--audio` to `--local-audio` without
+/// duplicating either, forwarding all other TV flags (such as `--bind`,
+/// `--routes-dir`, `--data-dir`, `--title`, `--route`, `--channel`,
+/// `--include-short`, `--linger-secs`, `--max-duration`, `--agent-idle-secs`,
+/// `--no-session-registry`).
+fn tv_default_flags(flags: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(flags.len().checked_add(1).unwrap_or(flags.len()));
     let mut has_open = false;
     let mut has_local_audio = false;
-    for flag in flags {
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = &flags[i];
         if flag == "--open" {
             if !has_open {
                 has_open = true;
                 out.push(flag.clone());
             }
+            i += 1;
         } else if flag == "--audio" || flag == "--local-audio" {
             if !has_local_audio {
                 has_local_audio = true;
                 out.push("--local-audio".to_owned());
             }
+            i += 1;
         } else {
             out.push(flag.clone());
+            if flag_takes_value(flag) {
+                if let Some(val) = flags.get(i + 1) {
+                    out.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
         }
     }
     if !has_open {
@@ -798,7 +869,7 @@ fn run_interactive(
             Some(start(entry.key, flags))
         }
         Outcome::LaunchTv => {
-            let tv_flags = tv_interactive_flags(flags);
+            let tv_flags = tv_default_flags(flags);
             println!(
                 "\n  {bold}Launching {TV_NAME}{rst} {dim}({}){rst}...",
                 tv_flags.join(" ")
@@ -842,7 +913,7 @@ fn run_line_mode(
         }
         Some(MenuChoice::Tv) => match tv.missing_reason() {
             None => {
-                let tv_flags = tv_interactive_flags(flags);
+                let tv_flags = tv_default_flags(flags);
                 start(TV_BINARY, &tv_flags)
             }
             Some(reason) => {
@@ -980,31 +1051,88 @@ mod tests {
 
     #[test]
     fn parses_leading_trailing_and_value_taking_flags() {
-        assert_eq!(parse_args(&s(&[])), Action::Pick { flags: vec![] });
+        assert_eq!(parse_args(&s(&[])), Action::DefaultTv { flags: vec![] });
         assert_eq!(parse_args(&s(&["--help"])), Action::Help);
         assert_eq!(parse_args(&s(&["-h"])), Action::Help);
         assert_eq!(parse_args(&s(&["--audio", "--help"])), Action::Help);
+        assert_eq!(parse_args(&s(&["--tui", "--help"])), Action::Help);
+        assert_eq!(parse_args(&s(&["--tui"])), Action::Pick { flags: vec![] });
+        assert_eq!(parse_args(&s(&["--pick"])), Action::Pick { flags: vec![] });
         assert_eq!(
-            parse_args(&s(&["--audio"])),
-            Action::Pick {
-                flags: s(&["--audio"])
-            }
-        );
-        assert_eq!(
-            parse_args(&s(&["--audio", "--record"])),
+            parse_args(&s(&["--tui", "--audio", "--record"])),
             Action::Pick {
                 flags: s(&["--audio", "--record"])
             }
         );
         assert_eq!(
-            parse_args(&s(&["--route", "foo.route"])),
+            parse_args(&s(&["--audio", "--pick", "--record"])),
             Action::Pick {
+                flags: s(&["--audio", "--record"])
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["--audio"])),
+            Action::DefaultTv {
+                flags: s(&["--audio"])
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["--channel", "shuffle"])),
+            Action::DefaultTv {
+                flags: s(&["--channel", "shuffle"])
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "--bind",
+                "127.0.0.1:8888",
+                "--routes-dir",
+                "routes",
+                "--data-dir",
+                "data",
+                "--title",
+                "racers",
+                "--linger-secs",
+                "3",
+                "--max-duration",
+                "120",
+                "--agent-idle-secs",
+                "60",
+            ])),
+            Action::DefaultTv {
+                flags: s(&[
+                    "--bind",
+                    "127.0.0.1:8888",
+                    "--routes-dir",
+                    "routes",
+                    "--data-dir",
+                    "data",
+                    "--title",
+                    "racers",
+                    "--linger-secs",
+                    "3",
+                    "--max-duration",
+                    "120",
+                    "--agent-idle-secs",
+                    "60",
+                ])
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["--audio", "--record"])),
+            Action::DefaultTv {
+                flags: s(&["--audio", "--record"])
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["--route", "foo.route"])),
+            Action::DefaultTv {
                 flags: s(&["--route", "foo.route"])
             }
         );
         assert_eq!(
             parse_args(&s(&["--control", "127.0.0.1:8080"])),
-            Action::Pick {
+            Action::DefaultTv {
                 flags: s(&["--control", "127.0.0.1:8080"])
             }
         );
@@ -1089,6 +1217,24 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&s(&["--audio", "tv", "--channel", "shuffle"])),
+            Action::Tv {
+                flags: s(&["--local-audio", "--channel", "shuffle"]),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["--audio", "tv", "--local-audio"])),
+            Action::Tv {
+                flags: s(&["--local-audio"]),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["--bind", "127.0.0.1:8888", "lego-tv", "--open"])),
+            Action::Tv {
+                flags: s(&["--bind", "127.0.0.1:8888", "--open"]),
+            }
+        );
+        assert_eq!(
             resolve_title("tv").map(|e| e.key),
             Err(TitleError::Unknown("tv".to_owned()))
         );
@@ -1099,28 +1245,45 @@ mod tests {
     }
 
     #[test]
-    fn tv_interactive_flags_adds_open_and_translates_audio() {
-        assert_eq!(tv_interactive_flags(&s(&[])), s(&["--open"]));
-        assert_eq!(tv_interactive_flags(&s(&["--open"])), s(&["--open"]));
+    fn tv_default_flags_adds_open_and_translates_audio() {
+        assert_eq!(tv_default_flags(&s(&[])), s(&["--open"]));
+        assert_eq!(tv_default_flags(&s(&["--open"])), s(&["--open"]));
         assert_eq!(
-            tv_interactive_flags(&s(&["--audio"])),
+            tv_default_flags(&s(&["--audio"])),
             s(&["--local-audio", "--open"])
         );
         assert_eq!(
-            tv_interactive_flags(&s(&["--audio", "--open"])),
+            tv_default_flags(&s(&["--audio", "--open"])),
             s(&["--local-audio", "--open"])
         );
         assert_eq!(
-            tv_interactive_flags(&s(&["--local-audio", "--audio"])),
+            tv_default_flags(&s(&["--local-audio", "--audio"])),
             s(&["--local-audio", "--open"])
         );
         assert_eq!(
-            tv_interactive_flags(&s(&["--audio", "--local-audio"])),
+            tv_default_flags(&s(&["--audio", "--local-audio"])),
             s(&["--local-audio", "--open"])
         );
         assert_eq!(
-            tv_interactive_flags(&s(&["--channel", "shuffle", "--audio"])),
-            s(&["--channel", "shuffle", "--local-audio", "--open"])
+            tv_default_flags(&s(&[
+                "--bind",
+                "127.0.0.1:8888",
+                "--channel",
+                "shuffle",
+                "--audio",
+                "--include-short",
+                "--no-session-registry",
+            ])),
+            s(&[
+                "--bind",
+                "127.0.0.1:8888",
+                "--channel",
+                "shuffle",
+                "--local-audio",
+                "--include-short",
+                "--no-session-registry",
+                "--open",
+            ])
         );
     }
 

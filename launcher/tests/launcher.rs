@@ -49,83 +49,191 @@ fn help_exits_zero_and_documents_usage() {
         );
         assert!(
             stdout.contains("LEGO TV") && stdout.contains("tv, lego-tv"),
-            "help should mention LEGO TV in the interactive picker and subcommands:\n{stdout}"
+            "help should mention LEGO TV and tv subcommands:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("--tui") && stdout.contains("--pick"),
+            "help should document --tui / --pick for the terminal picker:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("default") && stdout.contains("lego-tv --open"),
+            "help should document LEGO TV as the default:\n{stdout}"
         );
     }
 }
 
 #[test]
-fn no_args_renders_plain_ascii_banner_and_roster_only_when_piped() {
-    let empty = empty_dir("no-args");
-    let out = Command::new(bin())
-        .env("LEGO_LEGACY_GAME_DATA", &empty)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run launcher");
+fn tui_and_pick_flags_render_plain_ascii_banner_and_roster_when_piped() {
+    let empty = empty_dir("tui-flag");
+    for flag in ["--tui", "--pick"] {
+        let out = Command::new(bin())
+            .arg(flag)
+            .env("LEGO_LEGACY_GAME_DATA", &empty)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run launcher with picker flag");
 
-    assert!(!out.status.success(), "no discs should exit failure");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success(),
+            "{flag} with no discs should exit failure"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
 
-    assert!(
-        !stdout.contains('\x1b'),
-        "piped/NO_COLOR output must not contain ANSI escapes:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(".===.") && stdout.contains("+------------------------------+"),
-        "expected LEGO brick ASCII art banner:\n{stdout}"
-    );
-    for expected in [
-        "LEGO Rock Raiders",
-        "Hot Wheels Stunt Track Driver",
-        "LEGO Alpha Team",
-        "LEGO Island",
-        "LEGO Chess",
-        "LEGO Racers",
-        "LEGOLAND",
-        "LEGO Island 2",
-        "LEGO Stunt Rally",
-        "t. LEGO TV",
-        "no discs ripped yet",
-    ] {
         assert!(
-            stdout.contains(expected),
-            "roster title `{expected}` missing from output:\n{stdout}"
+            !stdout.contains('\x1b'),
+            "piped/NO_COLOR output must not contain ANSI escapes:\n{stdout}"
         );
-    }
-    for forbidden in ["lego-ctrl", "lego-mcp"] {
         assert!(
-            !stdout.contains(forbidden),
-            "tool binary `{forbidden}` must never appear:\n{stdout}"
+            stdout.contains(".===.") && stdout.contains("+------------------------------+"),
+            "expected LEGO brick ASCII art banner:\n{stdout}"
         );
+        for expected in [
+            "LEGO Rock Raiders",
+            "Hot Wheels Stunt Track Driver",
+            "LEGO Alpha Team",
+            "LEGO Island",
+            "LEGO Chess",
+            "LEGO Racers",
+            "LEGOLAND",
+            "LEGO Island 2",
+            "LEGO Stunt Rally",
+            "t. LEGO TV",
+            "no discs ripped yet",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "roster title `{expected}` missing from output:\n{stdout}"
+            );
+        }
+        for forbidden in ["lego-ctrl", "lego-mcp"] {
+            assert!(
+                !stdout.contains(forbidden),
+                "tool binary `{forbidden}` must never appear:\n{stdout}"
+            );
+        }
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn leading_flags_without_title_enter_picker_instead_of_unknown_title() {
-    let empty = empty_dir("leading-flags");
-    let out = Command::new(bin())
-        .args(["--audio", "--record"])
+fn default_no_args_launches_lego_tv_with_open_even_without_discs() {
+    let empty = empty_dir("default-tv-empty-data");
+    let (_dir, launcher) = install_stub_dir("default-tv", &["lego-tv"]);
+
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "BIN=lego-tv ARGS=--open"),
+        (
+            &["--channel", "shuffle"],
+            "BIN=lego-tv ARGS=--channel shuffle --open",
+        ),
+        (&["--audio"], "BIN=lego-tv ARGS=--local-audio --open"),
+        (
+            &["--bind", "127.0.0.1:8888", "--audio", "--title", "racers"],
+            "BIN=lego-tv ARGS=--bind 127.0.0.1:8888 --local-audio --title racers --open",
+        ),
+        (&["--open"], "BIN=lego-tv ARGS=--open"),
+    ];
+
+    for (args, expected) in cases {
+        let out = Command::new(&launcher)
+            .args(*args)
+            .env("LEGO_LEGACY_GAME_DATA", &empty)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("run default tv {args:?}: {e}"));
+
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), *expected, "mismatch for args {args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn default_no_args_falls_back_to_terminal_picker_when_lego_tv_binary_absent() {
+    let empty = empty_dir("fallback-picker-empty-data");
+    let (_dir, launcher) = install_stub_dir("fallback-picker", &[]);
+
+    let out = Command::new(&launcher)
         .env("LEGO_LEGACY_GAME_DATA", &empty)
+        .env("PATH", "")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()
-        .expect("run launcher --audio --record");
+        .expect("run launcher without lego-tv binary");
 
+    assert!(
+        !out.status.success(),
+        "no discs in fallback picker should exit failure"
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !stderr.contains("no supported title"),
-        "--audio must not be rejected as an unknown title; stderr:\n{stderr}"
+        stderr.contains("lego-tv") && stderr.contains("--tui"),
+        "fallback should explain missing lego-tv on stderr:\n{stderr}"
     );
     assert!(
-        stdout.contains(".===.") && stdout.contains("LEGO Racers"),
-        "should render picker banner and roster; stdout:\n{stdout}"
+        stdout.contains(".===.") && stdout.contains("LEGO Racers") && stdout.contains("t. LEGO TV"),
+        "fallback should render terminal picker banner and roster:\n{stdout}"
+    );
+
+    let with_tv_flag = Command::new(&launcher)
+        .args(["--channel", "shuffle"])
+        .env("LEGO_LEGACY_GAME_DATA", &empty)
+        .env("PATH", "")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run launcher --channel shuffle without lego-tv binary");
+    let flag_stdout = String::from_utf8_lossy(&with_tv_flag.stdout);
+    let flag_stderr = String::from_utf8_lossy(&with_tv_flag.stderr);
+    assert!(
+        !flag_stderr.contains("no supported title"),
+        "--channel shuffle must not mistake `shuffle` for a title:\n{flag_stderr}"
     );
     assert!(
-        stdout.contains("--audio"),
-        "picker should indicate forwarded flags; stdout:\n{stdout}"
+        flag_stdout.contains("--channel shuffle") && flag_stdout.contains("LEGO Racers"),
+        "fallback should enter picker with forwarded flags:\n{flag_stdout}"
     );
+}
+
+#[test]
+fn leading_flags_with_tui_enter_picker_instead_of_unknown_title() {
+    let empty = empty_dir("leading-flags");
+    for picker_flag in ["--tui", "--pick"] {
+        let out = Command::new(bin())
+            .args([picker_flag, "--audio", "--record"])
+            .env("LEGO_LEGACY_GAME_DATA", &empty)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run launcher picker with flags");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("no supported title"),
+            "--audio must not be rejected as an unknown title; stderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains(".===.") && stdout.contains("LEGO Racers"),
+            "should render picker banner and roster; stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("--audio --record"),
+            "picker should indicate forwarded flags; stdout:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(picker_flag),
+            "picker flag `{picker_flag}` must not appear in forwarded flags; stdout:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -235,6 +343,16 @@ fn short_names_and_leading_or_trailing_flags_forward_to_matching_binary() {
             "lego-tv",
             "--bind 127.0.0.1:7777",
         ),
+        (
+            &["--audio", "tv", "--channel", "shuffle"],
+            "lego-tv",
+            "--local-audio --channel shuffle",
+        ),
+        (
+            &["--bind", "127.0.0.1:8888", "lego-tv", "--open"],
+            "lego-tv",
+            "--bind 127.0.0.1:8888 --open",
+        ),
     ];
 
     for (args, expected_bin, expected_args) in cases {
@@ -285,6 +403,7 @@ fn run_piped_picker(
 
     let (_dir, launcher) = install_stub_dir(name, &[stub_key]);
     let mut child = Command::new(&launcher)
+        .arg("--tui")
         .args(flags)
         .env("LEGO_LEGACY_GAME_DATA", &repo_game_data)
         .env("NO_COLOR", "1")
@@ -463,6 +582,7 @@ fn piped_picker_reports_missing_lego_tv_binary_when_chosen() -> Result<(), Strin
 
     let (_dir, launcher) = install_stub_dir("piped-picker-missing-lego-tv", &[]);
     let mut child = Command::new(&launcher)
+        .arg("--tui")
         .env("LEGO_LEGACY_GAME_DATA", &repo_game_data)
         .env("PATH", "")
         .env("NO_COLOR", "1")

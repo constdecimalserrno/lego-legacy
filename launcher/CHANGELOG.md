@@ -3,6 +3,10 @@
 One heading per version, newest first. What each part of the launcher's version means is in
 [ADR-0007](../docs/adr/0007-every-crate-carries-its-own-version.md).
 
+## 1.4.0 — 2026-12-03
+
+Makes `lego-legacy` with no title argument open LEGO TV (`lego-tv --open`) by default — forwarding TV flags (`--bind`, `--routes-dir`, `--data-dir`, `--title`, `--route`, `--channel`, `--include-short`, `--linger-secs`, `--max-duration`, `--agent-idle-secs`, `--local-audio`, `--no-session-registry`, `--open`) and translating `--audio` to `--local-audio` — even before any discs are ripped, and smoothly falling back to the interactive terminal picker with a diagnostic note if the `lego-tv` binary is absent (#499). Moves the interactive/line-mode terminal picker behind `--tui` / `--pick` (consumed without forwarding to child binaries), supports leading flags before `tv` / `lego-tv` (translating leading `--audio` to `--local-audio`), teaches `flag_takes_value` about `lego-tv`'s value-taking flags so invocations like `lego-legacy --channel shuffle` route to LEGO TV instead of treating `shuffle` as a title name, and updates `--help`.
+
 ## 1.3.0 — 2026-12-01
 
 Makes LEGO TV (`t. LEGO TV`) a first-class interactive menu item in `lego-legacy` (#493): displays live readiness (`[ready]` with runnable title count and browser broadcast summary, or `[missing]` when no discs are ripped or `lego-tv` is absent), navigates cleanly with Up/Down/`j`/`k`, launches instantly via `t`/`T` in raw mode or `t`/`tv`/`lego-tv`/`10` in line mode with `--open` auto-added and `--audio` translated to `--local-audio`, accepts `lego-legacy lego-tv [flags...]` as a direct alias alongside `lego-legacy tv [flags...]`, and updates the interactive footer hint and `--help` output.
