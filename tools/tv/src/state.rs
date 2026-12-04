@@ -1,12 +1,17 @@
 //! 3-mode TV state machine (`Script`, `Agent`, `Human`), shared reactive state
 //! store for SSE/WS notifications, and JSON status/playlist encoders (#461).
 
-use crate::playlist::{resolve_title_key, PlaylistEntry, RunnableTitle};
+use crate::playlist::{
+    attach_roster_route_counts, resolve_title_key, PlaylistEntry, RosterEntry, RunnableTitle,
+};
 use lego_legacy_core::control::json::write_json_str;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum number of recently visited channel indices kept for shuffle `prev` navigation (#496).
+pub const MAX_CHANNEL_HISTORY: usize = 32;
 
 /// Active ownership / playback mode of LEGO TV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +93,10 @@ pub struct TvState {
     pub playlist: Vec<PlaylistEntry>,
     pub runnable_titles: Vec<String>,
     pub runnable_title_info: Vec<RunnableTitle>,
+    pub roster: Vec<RosterEntry>,
+    pub local_audio: bool,
     pub channel_index: usize,
+    pub history: Vec<usize>,
     pub generation: u64,
     pub shuffle: bool,
     pub cycle_paused: bool,
@@ -121,7 +129,10 @@ impl TvState {
             playlist,
             runnable_titles: keys,
             runnable_title_info: runnable_titles,
+            roster: Vec::new(),
+            local_audio: false,
             channel_index: 0,
+            history: Vec::new(),
             generation: 0,
             shuffle,
             cycle_paused: false,
@@ -129,6 +140,21 @@ impl TvState {
             state_version: 1,
             urgent_version: 1,
         }
+    }
+
+    /// Attach full catalog roster entries, syncing `route_count` from `self.playlist`.
+    #[must_use]
+    pub fn with_roster(mut self, mut roster: Vec<RosterEntry>) -> Self {
+        attach_roster_route_counts(&mut roster, &self.playlist);
+        self.roster = roster;
+        self
+    }
+
+    /// Set whether `--local-audio` is enabled on this LEGO TV daemon.
+    #[must_use]
+    pub const fn with_local_audio(mut self, local_audio: bool) -> Self {
+        self.local_audio = local_audio;
+        self
     }
 
     fn bump_urgent(&mut self) {
@@ -320,15 +346,41 @@ impl TvState {
         };
     }
 
-    /// Begin a new playlist segment, incrementing `generation`.
-    pub fn begin_segment(
+    fn push_history(&mut self, index: usize) {
+        if self.history.len() >= MAX_CHANNEL_HISTORY {
+            let excess = self.history.len() + 1 - MAX_CHANNEL_HISTORY;
+            self.history.drain(0..excess);
+        }
+        self.history.push(index);
+    }
+
+    fn pop_prev_history(&mut self) -> Option<usize> {
+        while let Some(idx) = self.history.pop() {
+            if idx < self.playlist.len() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn begin_segment_inner(
         &mut self,
         index: usize,
         entry: &PlaylistEntry,
         child_addr: SocketAddr,
         now_ms: u64,
+        record_history: bool,
     ) {
+        let prev_idx = self.channel_index;
+        let had_active = self.now_playing.is_some();
         self.set_channel_index_clamped(index);
+        if record_history
+            && had_active
+            && prev_idx != self.channel_index
+            && prev_idx < self.playlist.len()
+        {
+            self.push_history(prev_idx);
+        }
         self.generation = self.generation.saturating_add(1);
         self.now_playing = Some(NowPlaying {
             title: entry.title_key.clone(),
@@ -346,6 +398,33 @@ impl TvState {
         self.bump_urgent();
     }
 
+    /// Begin a new playlist segment, incrementing `generation` and recording
+    /// the previous channel index in bounded history.
+    pub fn begin_segment(
+        &mut self,
+        index: usize,
+        entry: &PlaylistEntry,
+        child_addr: SocketAddr,
+        now_ms: u64,
+    ) {
+        self.begin_segment_inner(index, entry, child_addr, now_ms, true);
+    }
+
+    /// Begin a playlist segment navigated to via `POST /api/tv/prev`, popping
+    /// from the shuffle history stack instead of pushing the outgoing index.
+    pub fn begin_prev_segment(
+        &mut self,
+        index: usize,
+        entry: &PlaylistEntry,
+        child_addr: SocketAddr,
+        now_ms: u64,
+    ) {
+        if self.shuffle {
+            let _ = self.pop_prev_history();
+        }
+        self.begin_segment_inner(index, entry, child_addr, now_ms, false);
+    }
+
     /// Begin a free-play / live agent segment with NO `--route`, incrementing `generation`.
     pub fn begin_free_play_segment(
         &mut self,
@@ -356,7 +435,12 @@ impl TvState {
     ) {
         if let Some(idx) = channel_index {
             if idx < self.playlist.len() {
+                let prev_idx = self.channel_index;
+                let had_active = self.now_playing.is_some();
                 self.channel_index = idx;
+                if had_active && prev_idx != idx && prev_idx < self.playlist.len() {
+                    self.push_history(prev_idx);
+                }
             }
         }
         self.generation = self.generation.saturating_add(1);
@@ -424,10 +508,24 @@ impl TvState {
     }
 
     /// Compute the previous playlist index.
+    ///
+    /// When `shuffle` is enabled, walks back through recently visited channel
+    /// indices from `history`, falling back to linear wrap-around once history
+    /// is exhausted (#496).
     #[must_use]
     pub fn prev_index(&self) -> Option<usize> {
         if self.playlist.is_empty() {
             return None;
+        }
+        if self.shuffle {
+            if let Some(&prev) = self
+                .history
+                .iter()
+                .rev()
+                .find(|&&idx| idx < self.playlist.len())
+            {
+                return Some(prev);
+            }
         }
         if self.channel_index == 0 {
             Some(self.playlist.len() - 1)
@@ -515,7 +613,8 @@ impl TvState {
     }
 
     /// Replace playlist after a live disk refresh, preserving the current
-    /// `(title, route)` index if still present.
+    /// `(title, route)` index if still present and refreshing route counts on
+    /// the stored roster.
     pub fn apply_refreshed_playlist(
         &mut self,
         entries: Vec<PlaylistEntry>,
@@ -541,7 +640,22 @@ impl TvState {
         } else if self.channel_index >= self.playlist.len() {
             self.channel_index = 0;
         }
+        let len = self.playlist.len();
+        self.history.retain(|&idx| idx < len);
+        attach_roster_route_counts(&mut self.roster, &self.playlist);
         self.bump_urgent();
+    }
+
+    /// Replace playlist and full 9-title roster after a live disk refresh,
+    /// attaching `route_count` per title from the refreshed playlist (#496).
+    pub fn apply_refreshed_playlist_with_roster(
+        &mut self,
+        entries: Vec<PlaylistEntry>,
+        runnable_titles: Vec<RunnableTitle>,
+        roster: Vec<RosterEntry>,
+    ) {
+        self.roster = roster;
+        self.apply_refreshed_playlist(entries, runnable_titles);
     }
 
     /// Set or toggle `shuffle`.
@@ -613,8 +727,8 @@ impl TvState {
 
         let _ = write!(
             out,
-            ",\"shuffle\":{},\"cycle_paused\":{},\"agent_claimed\":{},\"runnable_titles\":[",
-            self.shuffle, self.cycle_paused, self.agent_claimed
+            ",\"shuffle\":{},\"cycle_paused\":{},\"agent_claimed\":{},\"local_audio\":{},\"runnable_titles\":[",
+            self.shuffle, self.cycle_paused, self.agent_claimed, self.local_audio
         );
         for (i, title) in self.runnable_titles.iter().enumerate() {
             if i > 0 {
@@ -626,10 +740,11 @@ impl TvState {
         out
     }
 
-    /// Serialize `GET /api/tv/playlist` JSON payload.
+    /// Serialize `GET /api/tv/playlist` JSON payload (including full `roster` array).
     #[must_use]
     pub fn playlist_json(&self) -> String {
-        let mut out = String::with_capacity(256 + self.playlist.len() * 128);
+        let mut out =
+            String::with_capacity(256 + self.playlist.len() * 128 + self.roster.len() * 256);
         let _ = write!(
             out,
             "{{\"ok\":true,\"channel_index\":{},\"playlist_len\":{},\"runnable_titles\":[",
@@ -661,9 +776,65 @@ impl TvState {
                 entry.max_flip, entry.events
             );
         }
-        out.push_str("]}");
+        out.push_str("],\"roster\":");
+        write_roster_json_array(&mut out, &self.roster);
+        out.push('}');
         out
     }
+
+    /// Serialize `GET /api/tv/roster` JSON payload (#496).
+    #[must_use]
+    pub fn roster_json(&self) -> String {
+        let ready_titles = self.roster.iter().filter(|r| r.is_ready()).count();
+        let total_titles = self.roster.len();
+        let mut out = String::with_capacity(128 + self.roster.len() * 256);
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"ready_titles\":{ready_titles},\"total_titles\":{total_titles},\"local_audio\":{},\"roster\":",
+            self.local_audio
+        );
+        write_roster_json_array(&mut out, &self.roster);
+        out.push('}');
+        out
+    }
+}
+
+fn write_roster_json_array(out: &mut String, roster: &[RosterEntry]) {
+    out.push('[');
+    for (i, item) in roster.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"index\":{},\"key\":", item.index);
+        write_json_str(out, &item.key);
+        out.push_str(",\"short_key\":");
+        write_json_str(out, &item.short_key);
+        out.push_str(",\"name\":");
+        write_json_str(out, &item.name);
+        out.push_str(",\"pressing\":");
+        write_json_str(out, &item.pressing);
+        out.push_str(",\"expected_path\":");
+        write_json_str(out, &item.expected_path);
+        out.push_str(",\"status\":");
+        write_json_str(out, item.status.as_str());
+        out.push_str(",\"status_detail\":");
+        write_json_str(out, &item.status_detail);
+        let _ = write!(
+            out,
+            ",\"binary_available\":{},\"route_count\":{},\"audio_notes\":[",
+            item.binary_available, item.route_count
+        );
+        for (j, note) in item.audio_notes.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"text\":");
+            write_json_str(out, &note.text);
+            let _ = write!(out, ",\"missing\":{}}}", note.missing);
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
 }
 
 /// Thread-safe shared wrapper around [`TvState`] with `Condvar` change wakeup.
@@ -742,6 +913,11 @@ impl SharedState {
     #[must_use]
     pub fn playlist_json(&self) -> String {
         self.read(TvState::playlist_json)
+    }
+
+    #[must_use]
+    pub fn roster_json(&self) -> String {
+        self.read(TvState::roster_json)
     }
 
     /// Wait up to `timeout` for `state_version` to advance beyond `last_version`.
@@ -1011,6 +1187,188 @@ mod tests {
         assert_eq!(st.last_agent_activity_ms, None);
         st.human_release(6000);
         assert_eq!(st.mode, TvMode::Script);
+        Ok(())
+    }
+
+    #[test]
+    fn roster_json_playlist_roster_and_local_audio_flag_serialize_and_refresh() -> Result<(), String>
+    {
+        use crate::playlist::{roster_from_runnable_override, AudioNote, DiscStatus};
+
+        let mut st = sample_state(300).with_local_audio(true);
+        let mut roster = roster_from_runnable_override(&st.runnable_title_info);
+        if let Some(first) = roster.first_mut() {
+            first.audio_notes.push(AudioNote {
+                text: "music: test Red Book".to_owned(),
+                missing: true,
+            });
+        }
+        st = st.with_roster(roster);
+
+        // `status_json` exposes `local_audio: true`.
+        let status_val = parse_json(&st.status_json(1_000))?;
+        let status_obj = status_val.as_object().ok_or("status not object")?;
+        assert_eq!(
+            status_obj.get("local_audio").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // `playlist_json` exposes 9-title `roster` with attached `route_count`.
+        let playlist_val = parse_json(&st.playlist_json())?;
+        let pobj = playlist_val.as_object().ok_or("playlist not object")?;
+        let proster = pobj
+            .get("roster")
+            .and_then(|v| v.as_array())
+            .ok_or("playlist missing roster")?;
+        assert_eq!(proster.len(), 9);
+
+        // `roster_json` exposes `ready_titles`, `total_titles`, `local_audio`, and `roster`.
+        let roster_val = parse_json(&st.roster_json())?;
+        let robj = roster_val.as_object().ok_or("roster not object")?;
+        assert_eq!(robj.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(robj.get("ready_titles").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(robj.get("total_titles").and_then(|v| v.as_u64()), Some(9));
+        assert_eq!(
+            robj.get("local_audio").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let arr = robj
+            .get("roster")
+            .and_then(|v| v.as_array())
+            .ok_or("missing roster array")?;
+        assert_eq!(arr.len(), 9);
+        let racers = arr
+            .iter()
+            .filter_map(|v| v.as_object())
+            .find(|o| o.get("key").and_then(|k| k.as_str()) == Some("lego-racers"))
+            .ok_or("missing lego-racers")?;
+        assert_eq!(
+            racers.get("short_key").and_then(|v| v.as_str()),
+            Some("racers")
+        );
+        assert_eq!(racers.get("status").and_then(|v| v.as_str()), Some("ready"));
+        assert_eq!(racers.get("route_count").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            racers.get("binary_available").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let first = arr
+            .first()
+            .and_then(|v| v.as_object())
+            .ok_or("missing first roster item")?;
+        let notes = first
+            .get("audio_notes")
+            .and_then(|v| v.as_array())
+            .ok_or("missing audio_notes")?;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes
+                .first()
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.get("missing"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // Refreshing playlist updates both `roster` and `route_count`.
+        let new_titles = vec![RunnableTitle {
+            key: "lego-racers".to_owned(),
+            name: "LEGO Racers".to_owned(),
+        }];
+        let new_entries = vec![
+            st.playlist.first().cloned().ok_or("missing entry")?,
+            PlaylistEntry {
+                title_key: "lego-racers".to_owned(),
+                title_name: "LEGO Racers".to_owned(),
+                route_name: "build-racer".to_owned(),
+                source: RouteSource::Bundled(""),
+                max_flip: 500,
+                events: 10,
+            },
+        ];
+        let new_roster = roster_from_runnable_override(&new_titles);
+        st.apply_refreshed_playlist_with_roster(new_entries, new_titles, new_roster);
+        let racers_entry = st
+            .roster
+            .iter()
+            .find(|r| r.key == "lego-racers")
+            .ok_or("missing racers after refresh")?;
+        assert_eq!(racers_entry.status, DiscStatus::Ready);
+        assert_eq!(racers_entry.route_count, 2);
+        let island_entry = st
+            .roster
+            .iter()
+            .find(|r| r.key == "lego-island")
+            .ok_or("missing island after refresh")?;
+        assert_eq!(island_entry.status, DiscStatus::Missing);
+        assert_eq!(island_entry.route_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shuffle_prev_walks_back_through_bounded_history_and_falls_back_linearly(
+    ) -> Result<(), String> {
+        let entries: Vec<PlaylistEntry> = (0..5)
+            .map(|i| PlaylistEntry {
+                title_key: "lego-racers".to_owned(),
+                title_name: "LEGO Racers".to_owned(),
+                route_name: format!("route-{i}"),
+                source: RouteSource::Bundled(""),
+                max_flip: 100 + i as u64,
+                events: 5,
+            })
+            .collect();
+        let titles = vec![RunnableTitle {
+            key: "lego-racers".to_owned(),
+            name: "LEGO Racers".to_owned(),
+        }];
+        let addr: SocketAddr = "127.0.0.1:41236"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let mut st = TvState::new(entries.clone(), titles, true, 300);
+
+        // Start on channel 0, then shuffle-jump 0 -> 3 -> 1 -> 4.
+        st.begin_segment(0, &entries[0], addr, 1_000);
+        assert!(st.history.is_empty());
+        st.begin_segment(3, &entries[3], addr, 2_000);
+        st.begin_segment(1, &entries[1], addr, 3_000);
+        st.begin_segment(4, &entries[4], addr, 4_000);
+        assert_eq!(st.history, vec![0, 3, 1]);
+
+        // Walking back via `prev_index` + `begin_prev_segment` unwinds 4 -> 1 -> 3 -> 0.
+        assert_eq!(st.prev_index(), Some(1));
+        st.begin_prev_segment(1, &entries[1], addr, 5_000);
+        assert_eq!(st.channel_index, 1);
+        assert_eq!(st.history, vec![0, 3]);
+
+        assert_eq!(st.prev_index(), Some(3));
+        st.begin_prev_segment(3, &entries[3], addr, 6_000);
+        assert_eq!(st.channel_index, 3);
+        assert_eq!(st.history, vec![0]);
+
+        assert_eq!(st.prev_index(), Some(0));
+        st.begin_prev_segment(0, &entries[0], addr, 7_000);
+        assert_eq!(st.channel_index, 0);
+        assert!(st.history.is_empty());
+
+        // Once history is empty, `prev_index` falls back to linear wrap-around (0 -> 4).
+        assert_eq!(st.prev_index(), Some(4));
+
+        // Linear mode (`shuffle == false`) ignores history and decrements linearly.
+        st.begin_segment(3, &entries[3], addr, 8_000);
+        assert_eq!(st.history, vec![0]);
+        st.shuffle = false;
+        assert_eq!(st.prev_index(), Some(2));
+        st.shuffle = true;
+        assert_eq!(st.prev_index(), Some(0));
+
+        // History is bounded to `MAX_CHANNEL_HISTORY`.
+        for step in 0..45usize {
+            let idx = (step + 1) % entries.len();
+            st.begin_segment(idx, &entries[idx], addr, 9_000 + step as u64 * 100);
+        }
+        assert_eq!(st.history.len(), MAX_CHANNEL_HISTORY);
         Ok(())
     }
 }

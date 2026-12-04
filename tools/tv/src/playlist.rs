@@ -3,10 +3,13 @@
 
 use lego_legacy_catalog::{BundledRoute, BUNDLED_ROUTES, TITLES};
 use lego_legacy_core::disc;
+use lego_legacy_core::hash::sha256_hex;
 use lego_legacy_core::roster::{self, Found};
 use lego_legacy_core::route::Route;
+use lego_legacy_core::title::EntryImage;
 use lego_legacy_core::Title;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -126,11 +129,322 @@ impl Default for PlaylistConfig {
     }
 }
 
+/// One audio-asset probe note for a title (Red Book CD audio or General MIDI
+/// bank), matching the `lego-legacy` launcher roster probe (#496).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioNote {
+    pub text: String,
+    pub missing: bool,
+}
+
+/// Disc verification status for one catalog title (#496).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscStatus {
+    Ready,
+    Missing,
+    Wrapped,
+    Mismatch,
+    Error,
+}
+
+impl DiscStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Missing => "missing",
+            Self::Wrapped => "wrapped",
+            Self::Mismatch => "mismatch",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Full probe status for one title in `lego_legacy_catalog::TITLES` (1..=9) (#496).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub index: usize,
+    pub key: String,
+    pub short_key: String,
+    pub name: String,
+    pub pressing: String,
+    pub expected_path: String,
+    pub status: DiscStatus,
+    pub status_detail: String,
+    pub binary_available: bool,
+    pub route_count: usize,
+    pub audio_notes: Vec<AudioNote>,
+}
+
+impl RosterEntry {
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.status, DiscStatus::Ready)
+    }
+}
+
 /// Result of scanning and ranking the playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltPlaylist {
     pub runnable_titles: Vec<RunnableTitle>,
     pub entries: Vec<PlaylistEntry>,
+    pub roster: Vec<RosterEntry>,
+}
+
+/// Map a [`Found`] disc probe outcome to `(DiscStatus, status_detail)`.
+#[must_use]
+pub fn classify_found(found: &Found) -> (DiscStatus, String) {
+    match found {
+        Found::Runnable { pressing } => (DiscStatus::Ready, pressing.clone()),
+        Found::Absent { looked_at } => (DiscStatus::Missing, format!("no rip at {looked_at}")),
+        Found::Wrapped { pressing, scheme } => (
+            DiscStatus::Wrapped,
+            format!("{pressing} is wrapped in {scheme} and will not be run"),
+        ),
+        Found::WrongBytes { pressing, found } => {
+            let prefix: String = found.chars().take(16).collect();
+            (
+                DiscStatus::Mismatch,
+                format!("{pressing} holds different bytes ({prefix}...)"),
+            )
+        }
+        Found::Unreadable { why } => (DiscStatus::Error, why.clone()),
+    }
+}
+
+/// Check whether `key` (with platform executable suffix) exists beside `exe_dir`
+/// or in any directory listed in `path_var` (matching `launcher/src/main.rs`).
+#[must_use]
+pub fn binary_available_in(key: &str, exe_dir: Option<&Path>, path_var: Option<&OsStr>) -> bool {
+    let file_name = format!("{key}{}", std::env::consts::EXE_SUFFIX);
+    if exe_dir.is_some_and(|dir| dir.join(&file_name).is_file()) {
+        return true;
+    }
+    path_var.is_some_and(|paths| {
+        std::env::split_paths(paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| dir.join(&file_name).is_file())
+    })
+}
+
+fn open_red_book_in(disc_dir: &str, pressing: &str, data_dir: Option<&Path>) -> Result<(), String> {
+    let Some(root) = data_dir else {
+        return disc::open_red_book(disc_dir, pressing)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    };
+    let image = root
+        .join(disc_dir)
+        .join(pressing)
+        .join(format!("{pressing}.iso"));
+    let (cue_path, bin) = (image.with_extension("cue"), image.with_extension("bin"));
+    let missing = |path: &Path, e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound => disc::DiscError::Missing(path.to_path_buf()),
+        _ => disc::DiscError::Io(e),
+    };
+    let _cue = std::fs::read_to_string(&cue_path).map_err(|e| missing(&cue_path, e).to_string())?;
+    let _len = std::fs::metadata(&bin)
+        .map_err(|e| missing(&bin, e).to_string())?
+        .len();
+    Ok(())
+}
+
+fn find_bank_in(
+    places: &'static [EntryImage],
+    data_dir: Option<&Path>,
+) -> Result<&'static EntryImage, String> {
+    let Some(root) = data_dir else {
+        return roster::find_bank(places).map(|(place, _)| place);
+    };
+    let mut held = Vec::new();
+    for place in places {
+        let path = root
+            .join(place.disc_dir)
+            .join(place.pressing)
+            .join(format!("{}.iso", place.pressing));
+        let mut iso = match disc::Iso::open(&path) {
+            Ok(iso) => iso,
+            Err(disc::DiscError::Missing(_)) => continue,
+            Err(e) => {
+                held.push(format!("the {} rip will not open: {e}", place.pressing));
+                continue;
+            }
+        };
+        match place.read(&mut iso) {
+            Ok(bytes) => {
+                let got = sha256_hex(&bytes);
+                if got == place.sha256 {
+                    return Ok(place);
+                }
+                let prefix: String = got.chars().take(16).collect();
+                held.push(format!(
+                    "the {} rip holds other bytes at {} ({prefix}…)",
+                    place.pressing, place.path
+                ));
+            }
+            Err(e) => held.push(format!(
+                "the {} rip will not give it up: {e}",
+                place.pressing
+            )),
+        }
+    }
+    if held.is_empty() {
+        return Err(match places {
+            [] => "no bank pressings declared".to_owned(),
+            [only] => format!("no rip of the {} pressing", only.pressing),
+            many => {
+                let pressings: Vec<&str> = many.iter().map(|p| p.pressing).collect();
+                format!("no rip of the {} pressings", pressings.join(", "))
+            }
+        });
+    }
+    Err(held.join("; "))
+}
+
+fn expected_iso_path(title: &Title) -> String {
+    format!(
+        "game-data/{}/{}/{}.iso",
+        title.image.disc_dir, title.image.pressing, title.image.pressing
+    )
+}
+
+/// Probe every title in `titles` (1-based catalog order) using injected disc,
+/// sibling binary, Red Book audio, and General MIDI bank probes (#496).
+#[must_use]
+pub fn discover_roster_with<FFound, FBin, FRedBook, FBank>(
+    titles: &[&Title],
+    mut probe_found: FFound,
+    mut probe_binary: FBin,
+    mut probe_red_book: FRedBook,
+    mut probe_bank: FBank,
+) -> Vec<RosterEntry>
+where
+    FFound: FnMut(&Title) -> Found,
+    FBin: FnMut(&str) -> bool,
+    FRedBook: FnMut(&str, &str) -> Result<(), String>,
+    FBank: FnMut(&'static [EntryImage]) -> Result<&'static EntryImage, String>,
+{
+    titles
+        .iter()
+        .enumerate()
+        .map(|(idx, title)| {
+            let found = probe_found(title);
+            let (status, status_detail) = classify_found(&found);
+            let binary_available = probe_binary(title.key);
+            let mut audio_notes = Vec::new();
+            if let Some(pressing) = title.red_book {
+                match probe_red_book(title.image.disc_dir, pressing) {
+                    Err(e) => audio_notes.push(AudioNote {
+                        text: format!("music: {pressing} Red Book missing ({e})"),
+                        missing: true,
+                    }),
+                    Ok(()) if pressing != title.image.pressing => audio_notes.push(AudioNote {
+                        text: format!("music: {pressing} (Red Book)"),
+                        missing: false,
+                    }),
+                    Ok(()) => {}
+                }
+            }
+            if let Some(first) = title.bank.first() {
+                match probe_bank(title.bank) {
+                    Ok(place) => {
+                        let file = place.path.rsplit('/').next().unwrap_or(place.path);
+                        audio_notes.push(AudioNote {
+                            text: format!("music: {file} from {}", place.pressing),
+                            missing: false,
+                        });
+                    }
+                    Err(why) => {
+                        let file = first.path.rsplit('/').next().unwrap_or(first.path);
+                        audio_notes.push(AudioNote {
+                            text: format!("music: needs {file} ({why})"),
+                            missing: true,
+                        });
+                    }
+                }
+            }
+            let short_key = title
+                .key
+                .strip_prefix("lego-")
+                .unwrap_or(title.key)
+                .to_owned();
+            RosterEntry {
+                index: idx + 1,
+                key: title.key.to_owned(),
+                short_key,
+                name: title.name.to_owned(),
+                pressing: title.image.pressing.to_owned(),
+                expected_path: expected_iso_path(title),
+                status,
+                status_detail,
+                binary_available,
+                route_count: 0,
+                audio_notes,
+            }
+        })
+        .collect()
+}
+
+/// Probe every title in `lego_legacy_catalog::TITLES` (all 9 titles in catalog
+/// order 1..=9) against `data_dir` (or `LEGO_LEGACY_GAME_DATA` / `game-data`)
+/// for disc status, sibling binary availability, and audio assets (#496).
+#[must_use]
+pub fn discover_roster(data_dir: Option<&Path>) -> Vec<RosterEntry> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_var = std::env::var_os("PATH");
+    discover_roster_with(
+        TITLES,
+        |title| look_for_in(title, data_dir),
+        |key| binary_available_in(key, exe_dir.as_deref(), path_var.as_deref()),
+        |disc_dir, pressing| open_red_book_in(disc_dir, pressing, data_dir),
+        |places| find_bank_in(places, data_dir),
+    )
+}
+
+/// Synthesize a deterministic 9-title roster from a test `runnable_override`
+/// without probing host discs or `PATH`.
+#[must_use]
+pub fn roster_from_runnable_override(runnable: &[RunnableTitle]) -> Vec<RosterEntry> {
+    let ready_keys: BTreeSet<&str> = runnable.iter().map(|t| t.key.as_str()).collect();
+    TITLES
+        .iter()
+        .enumerate()
+        .map(|(idx, title)| {
+            let expected_path = expected_iso_path(title);
+            let is_ready = ready_keys.contains(title.key);
+            let (status, status_detail) = if is_ready {
+                (DiscStatus::Ready, title.image.pressing.to_owned())
+            } else {
+                (DiscStatus::Missing, format!("no rip at {expected_path}"))
+            };
+            RosterEntry {
+                index: idx + 1,
+                key: title.key.to_owned(),
+                short_key: title
+                    .key
+                    .strip_prefix("lego-")
+                    .unwrap_or(title.key)
+                    .to_owned(),
+                name: title.name.to_owned(),
+                pressing: title.image.pressing.to_owned(),
+                expected_path,
+                status,
+                status_detail,
+                binary_available: is_ready,
+                route_count: 0,
+                audio_notes: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Attach `route_count` to each roster entry from discovered playlist entries.
+pub fn attach_roster_route_counts(roster: &mut [RosterEntry], entries: &[PlaylistEntry]) {
+    for item in roster.iter_mut() {
+        item.route_count = entries.iter().filter(|e| e.title_key == item.key).count();
+    }
 }
 
 /// Probe `title` against `data_dir` (or `LEGO_LEGACY_GAME_DATA` / `game-data` when `None`).
@@ -243,7 +557,22 @@ pub fn parse_route_stats(text: &str) -> Result<RouteStats, String> {
 #[must_use]
 pub fn discover_runnable_titles(config: &PlaylistConfig) -> Vec<RunnableTitle> {
     if let Some(override_titles) = &config.runnable_override {
-        return override_titles.clone();
+        return override_titles
+            .iter()
+            .map(|t| {
+                if !t.name.is_empty() {
+                    return t.clone();
+                }
+                let catalog_name = TITLES
+                    .iter()
+                    .find(|c| c.key.eq_ignore_ascii_case(&t.key))
+                    .map_or_else(|| t.key.clone(), |c| c.name.to_owned());
+                RunnableTitle {
+                    key: t.key.clone(),
+                    name: catalog_name,
+                }
+            })
+            .collect();
     }
     TITLES
         .iter()
@@ -404,7 +733,22 @@ where
     FRead: FnMut(&Path) -> io::Result<String>,
     FSeed: FnOnce() -> u64,
 {
-    let all_runnable = discover_runnable_titles(config);
+    let (all_runnable, mut roster) = if config.runnable_override.is_some() {
+        let runnable = discover_runnable_titles(config);
+        let roster = roster_from_runnable_override(&runnable);
+        (runnable, roster)
+    } else {
+        let roster = discover_roster(config.data_dir.as_deref());
+        let runnable = roster
+            .iter()
+            .filter(|r| r.is_ready())
+            .map(|r| RunnableTitle {
+                key: r.key.clone(),
+                name: r.name.clone(),
+            })
+            .collect();
+        (runnable, roster)
+    };
 
     // Handle explicit single-route override (`--route <path>`).
     if let Some(route_path) = &config.explicit_route {
@@ -440,9 +784,12 @@ where
             max_flip: stats.max_flip,
             events: stats.events,
         };
+        let entries = vec![entry];
+        attach_roster_route_counts(&mut roster, &entries);
         return Ok(BuiltPlaylist {
             runnable_titles: vec![title],
-            entries: vec![entry],
+            entries,
+            roster,
         });
     }
 
@@ -560,9 +907,12 @@ where
         }
     }
 
+    attach_roster_route_counts(&mut roster, &entries);
+
     Ok(BuiltPlaylist {
         runnable_titles: selected_titles,
         entries,
+        roster,
     })
 }
 
@@ -743,6 +1093,179 @@ mod tests {
         assert_eq!(e.title_key, "lego-island");
         assert_eq!(e.route_name, "custom");
         assert_eq!(e.max_flip, 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn discover_roster_with_probes_all_nine_titles_statuses_binaries_and_audio_notes(
+    ) -> Result<(), String> {
+        let roster = discover_roster_with(
+            TITLES,
+            |title| match title.key {
+                "lego-rock-raiders" => Found::Runnable {
+                    pressing: title.image.pressing.to_owned(),
+                },
+                "hotwheels-stunt-track-driver" => Found::Wrapped {
+                    pressing: title.image.pressing.to_owned(),
+                    scheme: "SafeDisc".to_owned(),
+                },
+                "lego-alpha-team" => Found::WrongBytes {
+                    pressing: title.image.pressing.to_owned(),
+                    found: "0123456789abcdef9999999999999999".to_owned(),
+                },
+                "lego-island" => Found::Unreadable {
+                    why: "corrupt iso".to_owned(),
+                },
+                _ => Found::Absent {
+                    looked_at: expected_iso_path(title),
+                },
+            },
+            |key| key == "lego-rock-raiders" || key == "lego-chess",
+            |_disc_dir, pressing| {
+                if pressing == "original-us" {
+                    Ok(())
+                } else {
+                    Err("no cue sheet".to_owned())
+                }
+            },
+            |places| {
+                if let Some(first) = places.first() {
+                    Ok(first)
+                } else {
+                    Err("empty".to_owned())
+                }
+            },
+        );
+
+        assert_eq!(roster.len(), 9);
+        for (i, entry) in roster.iter().enumerate() {
+            assert_eq!(entry.index, i + 1);
+            assert!(entry.expected_path.starts_with("game-data/"));
+            assert!(entry.expected_path.ends_with(".iso"));
+        }
+
+        let rr = roster.first().ok_or("missing title 1")?;
+        assert_eq!(rr.key, "lego-rock-raiders");
+        assert_eq!(rr.short_key, "rock-raiders");
+        assert_eq!(rr.status, DiscStatus::Ready);
+        assert_eq!(rr.status.as_str(), "ready");
+        assert_eq!(rr.status_detail, rr.pressing);
+        assert!(rr.binary_available);
+
+        let hw = roster.get(1).ok_or("missing title 2")?;
+        assert_eq!(hw.key, "hotwheels-stunt-track-driver");
+        assert_eq!(hw.short_key, "hotwheels-stunt-track-driver");
+        assert_eq!(hw.status, DiscStatus::Wrapped);
+        assert_eq!(hw.status.as_str(), "wrapped");
+        assert!(hw.status_detail.contains("SafeDisc"));
+        assert!(!hw.binary_available);
+
+        let alpha = roster.get(2).ok_or("missing title 3")?;
+        assert_eq!(alpha.status, DiscStatus::Mismatch);
+        assert_eq!(alpha.status.as_str(), "mismatch");
+        assert!(alpha.status_detail.contains("0123456789abcdef"));
+
+        let island = roster.get(3).ok_or("missing title 4")?;
+        assert_eq!(island.status, DiscStatus::Error);
+        assert_eq!(island.status.as_str(), "error");
+        assert_eq!(island.status_detail, "corrupt iso");
+
+        let chess = roster.get(4).ok_or("missing title 5")?;
+        assert_eq!(chess.key, "lego-chess");
+        assert_eq!(chess.short_key, "chess");
+        assert_eq!(chess.status, DiscStatus::Missing);
+        assert_eq!(chess.status.as_str(), "missing");
+        assert!(chess.status_detail.starts_with("no rip at "));
+        assert!(chess.binary_available);
+        // LEGO Chess declares a General MIDI bank (`GM16`), which our probe resolved.
+        assert!(
+            chess
+                .audio_notes
+                .iter()
+                .any(|n| !n.missing && n.text.contains("from")),
+            "expected resolved bank note on lego-chess, got {:?}",
+            chess.audio_notes
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn binary_available_in_checks_exe_dir_and_path() -> Result<(), String> {
+        let dir = test_scratch_dir("bin-avail")?;
+        let exe_dir = dir.join("exe");
+        let path_dir = dir.join("path");
+        std::fs::create_dir_all(&exe_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&path_dir).map_err(|e| e.to_string())?;
+
+        let suffix = std::env::consts::EXE_SUFFIX;
+        std::fs::write(exe_dir.join(format!("lego-racers{suffix}")), b"bin")
+            .map_err(|e| e.to_string())?;
+        std::fs::write(path_dir.join(format!("lego-island{suffix}")), b"bin")
+            .map_err(|e| e.to_string())?;
+        let joined_path = std::env::join_paths([&path_dir]).map_err(|e| e.to_string())?;
+
+        assert!(binary_available_in(
+            "lego-racers",
+            Some(&exe_dir),
+            Some(joined_path.as_os_str())
+        ));
+        assert!(binary_available_in(
+            "lego-island",
+            Some(&exe_dir),
+            Some(joined_path.as_os_str())
+        ));
+        assert!(!binary_available_in(
+            "lego-chess",
+            Some(&exe_dir),
+            Some(joined_path.as_os_str())
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn discover_roster_with_empty_data_dir_and_build_playlist_route_counts() -> Result<(), String> {
+        let dir = test_scratch_dir("roster-empty-data")?;
+        let roster = discover_roster(Some(&dir));
+        assert_eq!(roster.len(), 9);
+        assert!(roster.iter().all(|r| r.status == DiscStatus::Missing));
+        // Titles with declared Red Book or GM bank should report missing audio notes.
+        assert!(roster
+            .iter()
+            .any(|r| r.audio_notes.iter().any(|n| n.missing)));
+
+        let built = build_playlist(&PlaylistConfig {
+            include_default_disk_roots: false,
+            runnable_override: Some(stub_runnable()),
+            bundled_routes: TEST_BUNDLED,
+            ..PlaylistConfig::default()
+        })?;
+        assert_eq!(built.roster.len(), 9);
+        let racers = built
+            .roster
+            .iter()
+            .find(|r| r.key == "lego-racers")
+            .ok_or("missing lego-racers in roster")?;
+        assert_eq!(racers.status, DiscStatus::Ready);
+        assert_eq!(racers.route_count, 1);
+        let island = built
+            .roster
+            .iter()
+            .find(|r| r.key == "lego-island")
+            .ok_or("missing lego-island in roster")?;
+        assert_eq!(island.status, DiscStatus::Ready);
+        assert_eq!(island.route_count, 1);
+        let chess = built
+            .roster
+            .iter()
+            .find(|r| r.key == "lego-chess")
+            .ok_or("missing lego-chess in roster")?;
+        assert_eq!(chess.status, DiscStatus::Missing);
+        assert_eq!(chess.route_count, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -137,12 +137,16 @@ impl TvServer {
             None
         };
 
-        let state = SharedState::new(TvState::new(
-            built.entries,
-            built.runnable_titles,
-            shuffle,
-            config.agent_idle_secs,
-        ));
+        let state = SharedState::new(
+            TvState::new(
+                built.entries,
+                built.runnable_titles,
+                shuffle,
+                config.agent_idle_secs,
+            )
+            .with_roster(built.roster)
+            .with_local_audio(config.runner.local_audio),
+        );
         let stop = Arc::new(AtomicBool::new(false));
 
         let supervisor = SupervisorHandle::spawn(
@@ -521,27 +525,32 @@ where
 }
 
 /// Dispatch one `/api/tv/*` control request using an injected child HTTP
-/// transport, monotonic millisecond timestamp, and supervisor command sender.
-pub fn dispatch_tv_api_with<T, F>(
+/// transport, monotonic millisecond clock callback, and supervisor command
+/// sender. Captures a fresh timestamp AFTER blocking `next`/`prev`/`tune`
+/// supervisor commands so `status_json_at` reflects post-switch time (#496).
+pub fn dispatch_tv_api_with_clock<T, C, F>(
     req: &ParsedRequest,
     state: &SharedState,
     transport: &T,
-    now_ms: u64,
+    mut now_ms_fn: C,
     send_supervisor: F,
 ) -> HttpResponse
 where
     T: ChildHttpTransport + ?Sized,
+    C: FnMut() -> u64,
     F: FnOnce(SupervisorCmd) -> Result<(), HttpResponse>,
 {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/tv/status") => HttpResponse::json(200, state.status_json_at(now_ms)),
+        ("GET", "/api/tv/status") => HttpResponse::json(200, state.status_json_at(now_ms_fn())),
         ("GET", "/api/tv/playlist") => HttpResponse::json(200, state.playlist_json()),
+        ("GET", "/api/tv/roster") => HttpResponse::json(200, state.roster_json()),
         ("POST", "/api/tv/next") => {
             if let Err(resp) =
                 call_supervisor_with(send_supervisor, |reply| SupervisorCmd::Next { reply })
             {
                 return resp;
             }
+            let now_ms = now_ms_fn();
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/prev") => {
@@ -550,6 +559,7 @@ where
             {
                 return resp;
             }
+            let now_ms = now_ms_fn();
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/tune") => {
@@ -594,6 +604,7 @@ where
             }) {
                 return resp;
             }
+            let now_ms = now_ms_fn();
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/takeover") => {
@@ -611,9 +622,11 @@ where
                     np.route_active = false;
                 }
             });
+            let now_ms = now_ms_fn();
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/release") => {
+            let now_ms = now_ms_fn();
             state.write(|s| s.human_release(now_ms));
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
@@ -631,6 +644,7 @@ where
                     }
                 }
             }
+            let now_ms = now_ms_fn();
             state.write(|s| {
                 let _ = s.claim_agent(now_ms);
                 if needs_abort {
@@ -643,7 +657,7 @@ where
         }
         ("POST", "/api/tv/agent/release") => {
             state.write(TvState::release_agent);
-            HttpResponse::json(200, state.status_json_at(now_ms))
+            HttpResponse::json(200, state.status_json_at(now_ms_fn()))
         }
         ("POST", "/api/tv/shuffle") => {
             let obj = match parse_optional_json_object(&req.body) {
@@ -656,7 +670,7 @@ where
                 Some(_) => return HttpResponse::error_json(400, "`enabled` must be a boolean"),
             };
             state.write(|s| s.set_shuffle(enabled));
-            HttpResponse::json(200, state.status_json_at(now_ms))
+            HttpResponse::json(200, state.status_json_at(now_ms_fn()))
         }
         ("POST", "/api/tv/pause-cycle") => {
             let obj = match parse_optional_json_object(&req.body) {
@@ -669,7 +683,7 @@ where
                 Some(_) => return HttpResponse::error_json(400, "`paused` must be a boolean"),
             };
             state.write(|s| s.set_cycle_paused(paused));
-            HttpResponse::json(200, state.status_json_at(now_ms))
+            HttpResponse::json(200, state.status_json_at(now_ms_fn()))
         }
         ("POST", "/api/tv/refresh-playlist") => {
             if let Err(resp) = call_supervisor_with(send_supervisor, |reply| {
@@ -683,12 +697,28 @@ where
     }
 }
 
+/// Dispatch one `/api/tv/*` control request using an injected child HTTP
+/// transport, fixed monotonic millisecond timestamp, and supervisor command sender.
+pub fn dispatch_tv_api_with<T, F>(
+    req: &ParsedRequest,
+    state: &SharedState,
+    transport: &T,
+    now_ms: u64,
+    send_supervisor: F,
+) -> HttpResponse
+where
+    T: ChildHttpTransport + ?Sized,
+    F: FnOnce(SupervisorCmd) -> Result<(), HttpResponse>,
+{
+    dispatch_tv_api_with_clock(req, state, transport, || now_ms, send_supervisor)
+}
+
 fn dispatch_tv_api(req: &ParsedRequest, ctx: &ServerContext) -> HttpResponse {
-    dispatch_tv_api_with(
+    dispatch_tv_api_with_clock(
         req,
         &ctx.state,
         &RealHttpTransport,
-        ctx.state.now_ms(),
+        || ctx.state.now_ms(),
         |cmd| {
             ctx.supervisor_tx
                 .send(cmd)
@@ -1051,6 +1081,238 @@ mod tests {
         let r0 = adec.right().first().copied().unwrap_or(0.0);
         assert!((l0 - 0.5).abs() < 1e-6);
         assert!((r0 - (-0.5)).abs() < 1e-6);
+        Ok(())
+    }
+
+    fn make_req(method: &str, path: &str, body: &[u8]) -> ParsedRequest {
+        ParsedRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            raw_target: path.to_owned(),
+            headers: BTreeMap::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn parse_response_json(resp: HttpResponse) -> Result<(u16, JsonValue), String> {
+        let mut wire = Vec::new();
+        resp.write_to(&mut wire).map_err(|e| e.to_string())?;
+        let sep = wire
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("missing HTTP header terminator")?;
+        let head =
+            std::str::from_utf8(wire.get(..sep).ok_or("head slice")?).map_err(|e| e.to_string())?;
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("missing status code")?;
+        let body = std::str::from_utf8(wire.get(sep + 4..).unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let json = parse_json(body)?;
+        Ok((status, json))
+    }
+
+    #[test]
+    fn dispatch_tv_api_serves_roster_and_local_audio() -> Result<(), String> {
+        use crate::playlist::{
+            roster_from_runnable_override, PlaylistEntry, RouteSource, RunnableTitle,
+        };
+
+        let entries = vec![
+            PlaylistEntry {
+                title_key: "lego-racers".to_owned(),
+                title_name: "LEGO Racers".to_owned(),
+                route_name: "first-race".to_owned(),
+                source: RouteSource::Bundled(""),
+                max_flip: 900,
+                events: 10,
+            },
+            PlaylistEntry {
+                title_key: "lego-island".to_owned(),
+                title_name: "LEGO Island".to_owned(),
+                route_name: "pizza-delivery".to_owned(),
+                source: RouteSource::Bundled(""),
+                max_flip: 500,
+                events: 8,
+            },
+        ];
+        let titles = vec![
+            RunnableTitle {
+                key: "lego-racers".to_owned(),
+                name: "LEGO Racers".to_owned(),
+            },
+            RunnableTitle {
+                key: "lego-island".to_owned(),
+                name: "LEGO Island".to_owned(),
+            },
+        ];
+        let roster = roster_from_runnable_override(&titles);
+        let state = SharedState::new(
+            TvState::new(entries, titles, false, 300)
+                .with_roster(roster)
+                .with_local_audio(true),
+        );
+
+        let (code, roster_val) = parse_response_json(dispatch_tv_api_with(
+            &make_req("GET", "/api/tv/roster", b""),
+            &state,
+            &RealHttpTransport,
+            1_000,
+            |_| Err(HttpResponse::error_json(500, "unexpected supervisor call")),
+        ))?;
+        assert_eq!(code, 200);
+        let robj = roster_val.as_object().ok_or("roster not object")?;
+        assert_eq!(robj.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            robj.get("ready_titles").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            robj.get("total_titles").and_then(JsonValue::as_u64),
+            Some(9)
+        );
+        assert_eq!(
+            robj.get("local_audio").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let arr = robj
+            .get("roster")
+            .and_then(JsonValue::as_array)
+            .ok_or("missing roster array")?;
+        assert_eq!(arr.len(), 9);
+
+        let (status_code, status_val) = parse_response_json(dispatch_tv_api_with(
+            &make_req("GET", "/api/tv/status", b""),
+            &state,
+            &RealHttpTransport,
+            1_000,
+            |_| Err(HttpResponse::error_json(500, "unexpected supervisor call")),
+        ))?;
+        assert_eq!(status_code, 200);
+        assert_eq!(
+            status_val
+                .as_object()
+                .and_then(|o| o.get("local_audio"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let (pl_code, pl_val) = parse_response_json(dispatch_tv_api_with(
+            &make_req("GET", "/api/tv/playlist", b""),
+            &state,
+            &RealHttpTransport,
+            1_000,
+            |_| Err(HttpResponse::error_json(500, "unexpected supervisor call")),
+        ))?;
+        assert_eq!(pl_code, 200);
+        let pl_roster = pl_val
+            .as_object()
+            .and_then(|o| o.get("roster"))
+            .and_then(JsonValue::as_array)
+            .ok_or("playlist missing roster")?;
+        assert_eq!(pl_roster.len(), 9);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_tv_api_captures_fresh_now_ms_after_blocking_next_prev_and_tune(
+    ) -> Result<(), String> {
+        use crate::playlist::{PlaylistEntry, RouteSource, RunnableTitle};
+        use std::sync::atomic::AtomicU64;
+
+        let entries = vec![
+            PlaylistEntry {
+                title_key: "lego-racers".to_owned(),
+                title_name: "LEGO Racers".to_owned(),
+                route_name: "first-race".to_owned(),
+                source: RouteSource::Bundled(""),
+                max_flip: 900,
+                events: 10,
+            },
+            PlaylistEntry {
+                title_key: "lego-island".to_owned(),
+                title_name: "LEGO Island".to_owned(),
+                route_name: "pizza-delivery".to_owned(),
+                source: RouteSource::Bundled(""),
+                max_flip: 500,
+                events: 8,
+            },
+        ];
+        let titles = vec![
+            RunnableTitle {
+                key: "lego-racers".to_owned(),
+                name: "LEGO Racers".to_owned(),
+            },
+            RunnableTitle {
+                key: "lego-island".to_owned(),
+                name: "LEGO Island".to_owned(),
+            },
+        ];
+        let state = SharedState::new(TvState::new(entries.clone(), titles, false, 300));
+        let child_addr: SocketAddr = "127.0.0.1:41240"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let clock_ms = AtomicU64::new(1_000);
+
+        for (path, body, target_idx, started_at, post_now, expected_secs) in [
+            ("/api/tv/next", &b"{}"[..], 1usize, 2_000u64, 6_000u64, 4u64),
+            (
+                "/api/tv/prev",
+                &b"{}"[..],
+                0usize,
+                7_000u64,
+                10_000u64,
+                3u64,
+            ),
+            (
+                "/api/tv/tune",
+                &b"{\"index\":1}"[..],
+                1usize,
+                12_000u64,
+                17_000u64,
+                5u64,
+            ),
+        ] {
+            clock_ms.store(started_at - 1_000, Ordering::Relaxed);
+            let resp = dispatch_tv_api_with_clock(
+                &make_req("POST", path, body),
+                &state,
+                &RealHttpTransport,
+                || clock_ms.load(Ordering::Relaxed),
+                |cmd| {
+                    // Simulate blocking child startup advancing the monotonic clock.
+                    state.write(|s| {
+                        s.begin_segment(target_idx, &entries[target_idx], child_addr, started_at);
+                    });
+                    clock_ms.store(post_now, Ordering::Relaxed);
+                    match cmd {
+                        SupervisorCmd::Next { reply }
+                        | SupervisorCmd::Prev { reply }
+                        | SupervisorCmd::Tune { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        _ => return Err(HttpResponse::error_json(500, "unexpected cmd")),
+                    }
+                    Ok(())
+                },
+            );
+            let (code, val) = parse_response_json(resp)?;
+            assert_eq!(code, 200, "path={path}");
+            let started_secs = val
+                .as_object()
+                .and_then(|o| o.get("now_playing"))
+                .and_then(JsonValue::as_object)
+                .and_then(|np| np.get("started_secs"))
+                .and_then(JsonValue::as_u64);
+            assert_eq!(
+                started_secs,
+                Some(expected_secs),
+                "expected fresh post-command timestamp for {path}"
+            );
+        }
         Ok(())
     }
 }

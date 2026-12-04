@@ -946,6 +946,16 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         post_effect: ChildModeEffect,
         now_ms: u64,
     ) -> Result<(), String> {
+        self.switch_to_index_inner(index, post_effect, now_ms, false)
+    }
+
+    fn switch_to_index_inner(
+        &mut self,
+        index: usize,
+        post_effect: ChildModeEffect,
+        now_ms: u64,
+        from_prev: bool,
+    ) -> Result<(), String> {
         let maybe_entry = self.state.read(|s| s.playlist.get(index).cloned());
         let Some(entry) = maybe_entry else {
             return Err(format!("playlist index {index} unavailable"));
@@ -969,7 +979,11 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         }
 
         self.state.write(|s| {
-            s.begin_segment(index, &entry, addr, now_ms);
+            if from_prev {
+                s.begin_prev_segment(index, &entry, addr, now_ms);
+            } else {
+                s.begin_segment(index, &entry, addr, now_ms);
+            }
             if post_effect != ChildModeEffect::None {
                 if let Some(np) = &mut s.now_playing {
                     np.route_active = false;
@@ -1087,8 +1101,13 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
 
     fn do_refresh_playlist(&mut self) -> Result<(), String> {
         let built = self.backend.refresh_playlist()?;
-        self.state
-            .write(|s| s.apply_refreshed_playlist(built.entries, built.runnable_titles));
+        self.state.write(|s| {
+            s.apply_refreshed_playlist_with_roster(
+                built.entries,
+                built.runnable_titles,
+                built.roster,
+            );
+        });
         Ok(())
     }
 
@@ -1135,7 +1154,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 let res = match self.state.read(|s| s.prev_index()) {
                     Some(prev_idx) => {
                         let effect = self.state.read(|s| s.mode.child_switch_effect());
-                        self.switch_to_index(prev_idx, effect, now_ms)
+                        self.switch_to_index_inner(prev_idx, effect, now_ms, true)
                     }
                     None => Err("playlist is empty".to_owned()),
                 };
