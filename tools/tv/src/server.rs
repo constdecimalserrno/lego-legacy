@@ -778,14 +778,16 @@ where
         }
         ("POST", "/api/tv/takeover") => {
             // Capture generation before blocking child I/O and re-check under lock
-            // so a concurrent channel switch cannot leave the new child un-taken-over.
+            // so a concurrent channel switch or idle/mid-switch state cannot leave
+            // TvState.mode out of sync with the child.
             let (gen_before, maybe_addr) = state.active_child();
-            if let Some(addr) = maybe_addr {
-                if let Err(e) =
-                    apply_child_mode_effect_via(transport, addr, ChildModeEffect::HumanTakeover)
-                {
-                    return HttpResponse::error_json(503, &format!("child takeover failed: {e}"));
-                }
+            let Some(addr) = maybe_addr else {
+                return HttpResponse::error_json(409, "no active game ready for takeover; retry");
+            };
+            if let Err(e) =
+                apply_child_mode_effect_via(transport, addr, ChildModeEffect::HumanTakeover)
+            {
+                return HttpResponse::error_json(503, &format!("child takeover failed: {e}"));
             }
             let committed = state.write(|s| {
                 if s.generation != gen_before {
@@ -816,16 +818,20 @@ where
                     s.now_playing.as_ref().and_then(|np| np.child_addr),
                 )
             });
+            let Some(addr) = maybe_addr else {
+                return HttpResponse::error_json(
+                    409,
+                    "no active game ready for agent claim; retry",
+                );
+            };
             if needs_abort {
-                if let Some(addr) = maybe_addr {
-                    if let Err(e) =
-                        apply_child_mode_effect_via(transport, addr, ChildModeEffect::AbortRoute)
-                    {
-                        return HttpResponse::error_json(
-                            503,
-                            &format!("child agent claim abort_route failed: {e}"),
-                        );
-                    }
+                if let Err(e) =
+                    apply_child_mode_effect_via(transport, addr, ChildModeEffect::AbortRoute)
+                {
+                    return HttpResponse::error_json(
+                        503,
+                        &format!("child agent claim abort_route failed: {e}"),
+                    );
                 }
             }
             let now_ms = now_ms_fn();

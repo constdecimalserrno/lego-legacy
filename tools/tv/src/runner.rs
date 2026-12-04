@@ -992,8 +992,13 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 .spawn_child(&entry.title_key, Some(&entry.source), true, &self.stop)?;
         let addr = child.control_addr();
 
-        if post_effect != ChildModeEffect::None {
-            if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, post_effect) {
+        let effective_post = if post_effect != ChildModeEffect::None {
+            post_effect
+        } else {
+            self.state.read(|s| s.mode.child_switch_effect())
+        };
+        if effective_post != ChildModeEffect::None {
+            if let Err(e) = apply_child_mode_effect_via(&self.backend, addr, effective_post) {
                 eprintln!("lego-tv: warning: failed to apply post-switch mode effect: {e}");
             }
         }
@@ -1004,7 +1009,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
             } else {
                 s.begin_segment(index, &entry, addr, now_ms);
             }
-            if post_effect != ChildModeEffect::None {
+            if effective_post != ChildModeEffect::None {
                 if let Some(np) = &mut s.now_playing {
                     np.route_active = false;
                 }

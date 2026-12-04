@@ -137,7 +137,10 @@ html, body {
   background: rgba(7, 9, 14, 0.75); border: 1px solid var(--border);
   display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0;
 }
-.chip.wasm-ok { color: #93c5fd; border-color: rgba(56, 189, 248, 0.35); }
+.chip.wasm-ok {
+  color: #93c5fd; border-color: rgba(56, 189, 248, 0.35);
+  max-width: 225px; overflow: hidden; text-overflow: ellipsis;
+}
 .chip.host-audio {
   color: #6ee7b7; border-color: rgba(16, 185, 129, 0.55);
   background: rgba(16, 185, 129, 0.12); display: none;
@@ -789,12 +792,19 @@ html, body {
 }
 .toast.show { opacity: 1; }
 
+@media (max-width: 1360px) {
+  .top-bar { gap: 6px; padding: 0 10px; }
+  .top-bar .btn { padding: 4px 7px; font-size: 10.5px; }
+  .vol-slider { width: 48px; }
+}
+@media (max-width: 1220px) {
+  .chip.wasm-ok, .chip.hide-sm { display: none; }
+}
 @media (max-width: 1120px) {
-  .epg-keys, .chip.hide-sm { display: none; }
+  .epg-keys, .vol-slider { display: none; }
 }
 @media (max-width: 900px) {
   .control-deck { flex: 0 0 286px; width: 286px; }
-  .vol-slider { display: none; }
 }
 @media (max-width: 720px) {
   .workspace { flex-direction: column; }
@@ -827,7 +837,7 @@ html, body {
 
     <div class="audio-cluster">
       <span class="chip host-audio" id="hostAudioBadge" title="Host speakers active via --local-audio (browser WebAudio muted to prevent echo)">🔊 Host Audio</span>
-      <button class="btn" id="btnSound" title="Click or press M for sound">🔇 Click / M for Sound</button>
+      <button class="btn" id="btnSound" title="Click or press M for sound">🔇 Sound (M)</button>
       <input class="vol-slider" id="volSlider" type="range" min="0" max="100" value="80" title="Browser WebAudio Volume">
     </div>
 
@@ -1037,17 +1047,17 @@ html, body {
 (() => {
   'use strict';
 
-  // Static 9-title catalog fallback matching crates/catalog/src/lib.rs (order 1..9)
+  // Static 9-title catalog fallback matching crates/catalog/src/lib.rs & titles/*/src/lib.rs (order 1..9)
   const CATALOG_FALLBACK = [
-    { index: 1, key: 'lego-rock-raiders', short_key: 'rock-raiders', name: 'LEGO Rock Raiders', pressing: 'usa-1999', expected_path: 'game-data/rock-raiders/usa-1999/usa-1999.iso' },
-    { index: 2, key: 'hotwheels-stunt-track-driver', short_key: 'hotwheels-stunt-track-driver', name: 'Hot Wheels Stunt Track Driver', pressing: 'usa-1998', expected_path: 'game-data/hotwheels-stunt-track-driver/usa-1998/usa-1998.iso' },
-    { index: 3, key: 'lego-alpha-team', short_key: 'alpha-team', name: 'LEGO Alpha Team', pressing: 'usa-2000', expected_path: 'game-data/alpha-team/usa-2000/usa-2000.iso' },
-    { index: 4, key: 'lego-island', short_key: 'island', name: 'LEGO Island', pressing: 'usa-1.1', expected_path: 'game-data/lego-island/usa-1.1/usa-1.1.iso' },
-    { index: 5, key: 'lego-chess', short_key: 'chess', name: 'LEGO Chess', pressing: 'usa-1998', expected_path: 'game-data/lego-chess/usa-1998/usa-1998.iso' },
-    { index: 6, key: 'lego-racers', short_key: 'racers', name: 'LEGO Racers', pressing: 'usa-1999', expected_path: 'game-data/lego-racers/usa-1999/usa-1999.iso' },
-    { index: 7, key: 'legoland', short_key: 'legoland', name: 'LEGOLAND', pressing: 'usa-2000', expected_path: 'game-data/legoland/usa-2000/usa-2000.iso' },
-    { index: 8, key: 'lego-island-2', short_key: 'island-2', name: 'LEGO Island 2', pressing: 'usa-2001', expected_path: 'game-data/lego-island-2/usa-2001/usa-2001.iso' },
-    { index: 9, key: 'lego-stunt-rally', short_key: 'stunt-rally', name: 'LEGO Stunt Rally', pressing: 'usa-2000', expected_path: 'game-data/lego-stunt-rally/usa-2000/usa-2000.iso' }
+    { index: 1, key: 'lego-rock-raiders', short_key: 'rock-raiders', name: 'LEGO Rock Raiders', pressing: 'masterpiece-rock-raiders', expected_path: 'game-data/rock-raiders/masterpiece-rock-raiders/masterpiece-rock-raiders.iso' },
+    { index: 2, key: 'hotwheels-stunt-track-driver', short_key: 'hotwheels-stunt-track-driver', name: 'Hot Wheels Stunt Track Driver', pressing: 'hotwheels-stunt-track-driver', expected_path: 'game-data/hotwheels-stunt-track-driver/hotwheels-stunt-track-driver/hotwheels-stunt-track-driver.iso' },
+    { index: 3, key: 'lego-alpha-team', short_key: 'alpha-team', name: 'LEGO Alpha Team', pressing: 'alpha-team', expected_path: 'game-data/alpha-team/alpha-team/alpha-team.iso' },
+    { index: 4, key: 'lego-island', short_key: 'island', name: 'LEGO Island', pressing: 'lego-island', expected_path: 'game-data/lego-island/lego-island/lego-island.iso' },
+    { index: 5, key: 'lego-chess', short_key: 'chess', name: 'LEGO Chess', pressing: 'masterpiece-chess', expected_path: 'game-data/chess/masterpiece-chess/masterpiece-chess.iso' },
+    { index: 6, key: 'lego-racers', short_key: 'racers', name: 'LEGO Racers', pressing: 'masterpiece-racers', expected_path: 'game-data/racers/masterpiece-racers/masterpiece-racers.iso' },
+    { index: 7, key: 'legoland', short_key: 'legoland', name: 'LEGOLAND', pressing: 'masterpiece-legoland', expected_path: 'game-data/legoland/masterpiece-legoland/masterpiece-legoland.iso' },
+    { index: 8, key: 'lego-island-2', short_key: 'island-2', name: 'LEGO Island 2', pressing: 'original', expected_path: 'game-data/lego-island-2/original/original.iso' },
+    { index: 9, key: 'lego-stunt-rally', short_key: 'stunt-rally', name: 'LEGO Stunt Rally', pressing: 'stunt-rally', expected_path: 'game-data/stunt-rally/stunt-rally/stunt-rally.iso' }
   ];
 
   // DirectInput scancode -> compact keycap label
@@ -1752,16 +1762,16 @@ html, body {
       btnSound.classList.add('green');
       btnSound.classList.remove('amber');
     } else if (serverLocalAudio) {
-      btnSound.textContent = '🔇 WebAudio OFF';
+      btnSound.textContent = '🔇 WebAudio';
       btnSound.title = 'Host Audio active (--local-audio). Click or press M to also stream in browser.';
       btnSound.classList.remove('green', 'amber');
     } else if (!userTouchedSound) {
-      btnSound.textContent = '🔇 Click / M for Sound';
+      btnSound.textContent = '🔇 Sound (M)';
       btnSound.title = 'Click or press M for sound';
       btnSound.classList.remove('green');
       btnSound.classList.add('amber');
     } else {
-      btnSound.textContent = '🔇 Sound OFF';
+      btnSound.textContent = '🔇 Muted';
       btnSound.title = 'Click or press M for sound';
       btnSound.classList.remove('green', 'amber');
     }
@@ -1939,9 +1949,12 @@ html, body {
   }
   btnSound.onclick = () => setSoundEnabled(!soundEnabled, true);
 
-  function maybeAutoUnlockSound() {
+  function maybeAutoUnlockSound(ev) {
     if (!receivedStatusOnce || serverLocalAudio || userTouchedSound || soundEnabled) return;
     if (!(window.AudioContext || window.webkitAudioContext)) return;
+    if (ev && ev.target && (ev.target === btnSound || (typeof btnSound.contains === 'function' && btnSound.contains(ev.target)))) {
+      return;
+    }
     userTouchedSound = true;
     setSoundEnabled(true, false);
   }
@@ -2173,7 +2186,11 @@ html, body {
   }
 
   // Bottom Horizontal EPG Channel Rail (CH 00 LEGO TV + CH 01..CH 09)
-  function renderEpgRail() {
+  let playlistRevision = 0;
+  let lastEpgRenderKey = '';
+  let lastGuideRenderKey = '';
+
+  function renderEpgRail(force) {
     if (!epgRail) return;
     const roster = buildEffectiveRoster();
     const entries = tvPlaylist && Array.isArray(tvPlaylist.entries) ? tvPlaylist.entries : [];
@@ -2184,6 +2201,10 @@ html, body {
     if (epgSummary) {
       epgSummary.textContent = readyCount + '/' + totalCount + ' titles · ' + entries.length + ' routes';
     }
+
+    const epgKey = [playlistRevision, activeTitle, tvMode, inspectedTitleKey || '', readyCount, totalCount, entries.length].join('|');
+    if (!force && epgKey === lastEpgRenderKey) return;
+    lastEpgRenderKey = epgKey;
 
     epgRail.textContent = '';
 
@@ -2228,10 +2249,15 @@ html, body {
       inspectedTitleKey = null;
       updateSignalCard();
       renderDeckInspector();
-      renderEpgRail();
+      renderEpgRail(true);
       if (tvMode === 'human') {
         await releaseTakeover();
-      } else if (tvStatus && tvStatus.cycle_paused) {
+      }
+      if (tvMode === 'agent' || agentClaimed) {
+        const rel = await apiPost('/api/tv/agent/release', {});
+        if (rel && rel.ok) applyTvStatus(rel);
+      }
+      if (tvStatus && tvStatus.cycle_paused) {
         const res = await apiPost('/api/tv/pause-cycle', { paused: false });
         if (res && res.ok) applyTvStatus(res);
       }
@@ -2362,9 +2388,10 @@ html, body {
       if (Array.isArray(tvPlaylist.roster) && tvPlaylist.roster.length > 0) {
         tvRoster = tvPlaylist.roster;
       }
-      renderChannelGuide();
+      playlistRevision++;
+      renderChannelGuide(true);
       renderDeckInspector();
-      renderEpgRail();
+      renderEpgRail(true);
       updateSignalCard();
     } catch (_) {}
   }
@@ -2448,10 +2475,13 @@ html, body {
       resetChildMetaDefaults();
       if (st.now_playing) fetchChildMeta(0);
 
-      // Clear inspected ready-title pin when broadcast switches automatically
+      // Clear inspected ready-title pin only when broadcast automatically moves to a different title
       if (inspectedTitleKey) {
         const curInsp = findRosterItem(inspectedTitleKey);
-        if (curInsp && curInsp.status === 'ready') inspectedTitleKey = null;
+        const nowKey = st.now_playing ? st.now_playing.title : '';
+        if (curInsp && curInsp.status === 'ready' && nowKey && nowKey !== inspectedTitleKey) {
+          inspectedTitleKey = null;
+        }
       }
 
       if (isInitialGeneration) {
@@ -2494,6 +2524,7 @@ html, body {
     humanStrip.classList.toggle('visible', tvMode === 'human');
     btnTakeover.textContent = tvMode === 'human' ? 'Release (Esc)' : 'Take Over';
     btnTakeover.classList.toggle('release', tvMode === 'human');
+    btnTakeover.disabled = tvMode !== 'human' && !st.now_playing;
     btnReleaseAgent.style.display = (tvMode === 'agent' || agentClaimed) ? 'inline-block' : 'none';
     if (tabLiveAgent) tabLiveAgent.classList.toggle('has-agent', tvMode === 'agent' || agentClaimed);
     syncCursorVisibility();
@@ -2542,10 +2573,16 @@ html, body {
   }
 
   // Route Reel & Ready Titles rendering
-  function renderChannelGuide() {
+  function renderChannelGuide(force) {
     if (!tvPlaylist) return;
     const runnable = Array.isArray(tvPlaylist.runnable_titles) ? tvPlaylist.runnable_titles : [];
     const entries = Array.isArray(tvPlaylist.entries) ? tvPlaylist.entries : [];
+    const activeTitle = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.title : '';
+    const activeRoute = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.route : '';
+    const guideKey = [playlistRevision, activeTitle, activeRoute, inspectedTitleKey || '', routeFilterScope, runnable.length, entries.length].join('|');
+    if (!force && guideKey === lastGuideRenderKey) return;
+    lastGuideRenderKey = guideKey;
+
     const nameMap = buildTitleNameMap();
 
     document.getElementById('runnableCount').textContent = runnable.length + ' ready';
@@ -2593,8 +2630,6 @@ html, body {
 
     const listEl = document.getElementById('routeList');
     listEl.textContent = '';
-    const activeTitle = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.title : '';
-    const activeRoute = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.route : '';
     const filterKey = routeFilterScope === 'title' ? (inspectedTitleKey || activeTitle) : null;
     const visibleEntries = filterKey ? entries.filter(e => e.title === filterKey) : entries;
 
@@ -2649,15 +2684,20 @@ html, body {
   }
 
   function renderInputStrip() {
-    const caps = [];
+    inputStrip.textContent = '';
     for (const code of heldKeys) {
-      const name = DIK_NAMES[code] || ('0x' + code.toString(16).toUpperCase());
-      caps.push('<span class="keycap">[' + name + ']</span>');
+      if (typeof code !== 'number') continue;
+      const cap = document.createElement('span');
+      cap.className = 'keycap';
+      cap.textContent = '[' + (DIK_NAMES[code] || ('0x' + code.toString(16).toUpperCase())) + ']';
+      inputStrip.appendChild(cap);
     }
     if (localMouseBtn) {
-      caps.push('<span class="keycap mouse">[' + localMouseBtn + ']</span>');
+      const cap = document.createElement('span');
+      cap.className = 'keycap mouse';
+      cap.textContent = '[' + String(localMouseBtn) + ']';
+      inputStrip.appendChild(cap);
     }
-    inputStrip.innerHTML = caps.join('');
   }
 
   function applyChildStatus(st) {
@@ -3029,7 +3069,7 @@ html, body {
   // Keyboard handling (EPG channel surf in non-human mode, macOS-safe Human forwarding)
   let lastKeySendMs = 0;
   window.addEventListener('keydown', ev => {
-    maybeAutoUnlockSound();
+    if (ev.code !== 'KeyM') maybeAutoUnlockSound(ev);
     const tag = document.activeElement && document.activeElement.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
@@ -3048,22 +3088,23 @@ html, body {
         if (item) {
           inspectedTitleKey = item.key;
           setDeckTab('play');
+          updateSignalCard();
+          renderDeckInspector();
+          renderChannelGuide();
+          renderEpgRail();
+          if (epgRail && typeof epgRail.querySelector === 'function') {
+            const tile = epgRail.querySelector('[data-ch="' + idx + '"]');
+            if (tile && typeof tile.scrollIntoView === 'function') {
+              tile.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+            }
+          }
           if (item.status === 'ready') {
-            updateSignalCard();
-            renderDeckInspector();
-            renderChannelGuide();
-            renderEpgRail();
             apiPost('/api/tv/tune', { title: item.key, human: false, agent: false }).then(res => {
               if (res && res.ok) {
                 applyTvStatus(res);
                 showToast('Tuned CH ' + padCh(item.index) + ' · ' + item.name);
               }
             });
-          } else {
-            updateSignalCard();
-            renderDeckInspector();
-            renderChannelGuide();
-            renderEpgRail();
           }
         }
         return;
@@ -3177,9 +3218,10 @@ html, body {
     if (res && res.ok) {
       tvPlaylist = res;
       if (Array.isArray(res.roster) && res.roster.length > 0) tvRoster = res.roster;
-      renderChannelGuide();
+      playlistRevision++;
+      renderChannelGuide(true);
       renderDeckInspector();
-      renderEpgRail();
+      renderEpgRail(true);
       updateSignalCard();
       showToast('Refreshed routes (' + (res.playlist_len || 0) + ' entries)');
     }
