@@ -747,6 +747,18 @@ fn tv_html_removes_decode_canvas_and_uses_webgpu_sync_wasm_path() {
             "tv.html must contain WebGPU / synchronous WASM symbol `{required}`"
         );
     }
+    // Variant A ASCII 4-stud LEGO brick + LEGACY block logo must be present (zero generic flat bars).
+    assert!(
+        TV_HTML.contains("ascii-logo")
+            && TV_HTML.contains("▄▄  ▄▄  ▄▄  ▄▄")
+            && TV_HTML.contains("LEGO")
+            && TV_HTML.contains("logo-legacy"),
+        "tv.html must include Variant A's ASCII 4-stud LEGO brick + LEGACY logo"
+    );
+    assert!(
+        !TV_HTML.contains("brand-bricks"),
+        "tv.html must not contain generic flat .brand-bricks bars"
+    );
 }
 
 #[test]
@@ -979,6 +991,7 @@ function makeClassList(initial) {
 function makeMockElement(id, tag, initialClasses) {
   const listeners = new Map();
   const children = [];
+  let textContentVal = '';
   let lockedContextKind = null;
   let lastPutImageData = null;
   const el = {
@@ -989,7 +1002,8 @@ function makeMockElement(id, tag, initialClasses) {
     clientWidth: 800,
     clientHeight: 600,
     value: '80',
-    textContent: '',
+    get textContent() { return textContentVal; },
+    set textContent(v) { textContentVal = String(v == null ? '' : v); children.length = 0; },
     innerHTML: '',
     title: '',
     tabIndex: 0,
@@ -998,9 +1012,13 @@ function makeMockElement(id, tag, initialClasses) {
     parentNode: null,
     className: (initialClasses || []).join(' '),
     classList: makeClassList(initialClasses),
+    children,
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
+    },
+    dispatch(type, ev) {
+      for (const fn of (listeners.get(type) || [])) fn(ev);
     },
     getBoundingClientRect() { return { left: 0, top: 0, width: el.width, height: el.height }; },
     focus() {},
@@ -1052,9 +1070,11 @@ function createBrowserEnv(opts) {
   const wsSockets = [];
   const sseSources = [];
   const fetchCalls = [];
+  const windowListeners = new Map();
   let createdWebGpu = null;
   let resolveDeviceLost = null;
   let adapterAvailable = Boolean(opts.webgpu);
+  let throwOnWriteTexture = Boolean(opts.throwOnWriteTexture);
 
   const ids = [
     ['tvRoot', 'DIV', []], ['stageArea', 'MAIN', []], ['viewport', 'DIV', ['viewport']],
@@ -1069,7 +1089,7 @@ function createBrowserEnv(opts) {
     ['btnPinShow', 'BUTTON', []], ['btnSound', 'BUTTON', []], ['volSlider', 'INPUT', []],
     ['btnTakeover', 'BUTTON', []], ['btnGuide', 'BUTTON', []], ['btnAgentPanel', 'BUTTON', []],
     ['btnReticle', 'BUTTON', []], ['btnPinHud', 'BUTTON', []], ['btnFullscreen', 'BUTTON', []],
-    ['guideDrawer', 'ASIDE', []], ['agentDrawer', 'ASIDE', []], ['humanStrip', 'DIV', []],
+    ['guideDrawer', 'SECTION', ['deck-pane', 'open']], ['agentDrawer', 'SECTION', ['deck-pane']], ['humanStrip', 'DIV', []],
     ['btnPauseResume', 'BUTTON', []], ['btnSendEsc', 'BUTTON', []], ['coordReadout', 'SPAN', []],
     ['btnReleaseAgent', 'BUTTON', []], ['toast', 'DIV', []], ['btnCloseGuide', 'BUTTON', []],
     ['btnRefreshPlaylist', 'BUTTON', []], ['btnCloseAgent', 'BUTTON', []],
@@ -1077,7 +1097,16 @@ function createBrowserEnv(opts) {
     ['runnableCount', 'SPAN', []], ['routeCount', 'SPAN', []], ['titleLaunchList', 'DIV', []],
     ['routeList', 'UL', []], ['agentOwnerBadge', 'SPAN', []], ['agentQueued', 'SPAN', []],
     ['goalText', 'DIV', []], ['subgoalList', 'UL', []], ['thoughtBox', 'DIV', []],
-    ['commentaryBox', 'DIV', []], ['activeHint', 'DIV', []], ['actionFeed', 'UL', []]
+    ['commentaryBox', 'DIV', []], ['activeHint', 'DIV', []], ['actionFeed', 'UL', []],
+    // Docked Broadcast Deck & EPG interactive elements (#498)
+    ['controlDeck', 'ASIDE', []], ['tabPlayRoutes', 'BUTTON', []], ['tabLiveAgent', 'BUTTON', []],
+    ['epgBar', 'FOOTER', []], ['epgRail', 'DIV', []], ['epgSummary', 'SPAN', []],
+    ['btnCrt', 'BUTTON', []], ['hostAudioBadge', 'SPAN', []], ['btnPlayFree', 'BUTTON', []],
+    ['btnAgentStage', 'BUTTON', []], ['btnRouteScope', 'BUTTON', []], ['deckChannelBadge', 'SPAN', []],
+    ['deckStatusTag', 'SPAN', []], ['deckPressing', 'SPAN', []], ['deckAudioNotes', 'DIV', []],
+    ['deckDiagBox', 'DIV', []], ['signalCard', 'DIV', []], ['signalTag', 'SPAN', []],
+    ['signalTitle', 'DIV', []], ['signalReason', 'DIV', []], ['signalPath', 'DIV', []],
+    ['signalActionBtn', 'BUTTON', []]
   ];
   for (const [id, tag, cls] of ids) {
     const el = makeMockElement(id, tag, cls);
@@ -1163,6 +1192,7 @@ function createBrowserEnv(opts) {
             },
             queue: {
               writeTexture(dst, data, layout, size) {
+                if (throwOnWriteTexture) throw new Error('simulated transient WebGPU upload error');
                 const copy = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
                 writes.push({ dst, layout, size, bytes: copy });
               },
@@ -1179,19 +1209,32 @@ function createBrowserEnv(opts) {
   const mockFetch = async url => {
     fetchCalls.push(url);
     if (url === '/tv.wasm') {
-      const ab = WASM_BYTES.buffer.slice(WASM_BYTES.byteOffset, WASM_BYTES.byteOffset + WASM_BYTES.byteLength);
-      return { ok: true, arrayBuffer: async () => ab };
+      if (opts.failWasmStatus) {
+        return { ok: false, status: opts.failWasmStatus, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      const makeWasmRes = () => {
+        const ab = WASM_BYTES.buffer.slice(WASM_BYTES.byteOffset, WASM_BYTES.byteOffset + WASM_BYTES.byteLength);
+        return {
+          ok: true,
+          status: 200,
+          clone: makeWasmRes,
+          arrayBuffer: async () => ab
+        };
+      };
+      return makeWasmRes();
     }
     if (url === '/api/tv/status') {
       if (opts.failInitialStatus) return { ok: false, json: async () => ({}) };
-      return { ok: true, json: async () => ({ ok: true, generation: 1, mode: 'script', now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: 'intro', flips: 1, max_flip: 100, declared_ms: 100 } }) };
+      if (opts.statusPayload) return { ok: true, json: async () => opts.statusPayload };
+      return { ok: true, json: async () => ({ ok: true, generation: 1, mode: 'script', local_audio: Boolean(opts.localAudio), now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: 'intro', flips: 1, max_flip: 100, declared_ms: 100 } }) };
     }
     if (url === '/api/frame.png') {
       const ab = KF_PNG.buffer.slice(KF_PNG.byteOffset, KF_PNG.byteOffset + KF_PNG.byteLength);
       return { ok: true, arrayBuffer: async () => ab };
     }
     if (url === '/api/tv/playlist') {
-      return { ok: true, json: async () => ({ runnable_titles: [], entries: [] }) };
+      if (opts.playlistPayload) return { ok: true, json: async () => opts.playlistPayload };
+      return { ok: true, json: async () => ({ runnable_titles: [], entries: [], roster: [] }) };
     }
     if (url === '/api/meta') {
       return { ok: true, json: async () => ({ guide: {} }) };
@@ -1211,7 +1254,12 @@ function createBrowserEnv(opts) {
       querySelectorAll() { return []; },
       addEventListener() {}
     },
-    window: { addEventListener() {} },
+    window: {
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+      }
+    },
     location: { protocol: 'http:', host: '127.0.0.1:8080' },
     navigator: { gpu: gpuMock },
     GPUTextureUsage: { COPY_DST: 0x02, TEXTURE_BINDING: 0x04 },
@@ -1236,6 +1284,9 @@ function createBrowserEnv(opts) {
     EventSource: MockEventSource,
     ImageData: MockImageData,
     WebAssembly: {
+      instantiateStreaming: opts.failStreamingWasm
+        ? () => Promise.reject(new Error('bad wasm mime type'))
+        : undefined,
       instantiate(bytes, imports) {
         const mod = new WebAssembly.Module(new Uint8Array(bytes));
         const instance = new WebAssembly.Instance(mod, imports || {});
@@ -1249,6 +1300,10 @@ function createBrowserEnv(opts) {
     getGpu() { return createdWebGpu; },
     getFetchCalls() { return fetchCalls; },
     disableAdapterForRetry() { adapterAvailable = false; },
+    setThrowOnWriteTexture(flag) { throwOnWriteTexture = Boolean(flag); },
+    dispatchWindowEvent(type, ev) {
+      for (const fn of (windowListeners.get(type) || [])) fn(ev);
+    },
     triggerDeviceLost(reason) { if (resolveDeviceLost) resolveDeviceLost({ reason: reason || 'unknown' }); },
     advanceTime(ms) {
       const target = nowMs + ms;
@@ -1393,6 +1448,87 @@ async function runTests() {
   ws2d.onmessage({ data: DELTA_WIRE.buffer.slice(DELTA_WIRE.byteOffset, DELTA_WIRE.byteOffset + DELTA_WIRE.byteLength) });
   const img2 = env2d.getElement('stage').getLastPutImageData();
   assertFull640x480(img2.data, RGBA2, '2D fallback delta');
+
+  // === Scenario 3: /tv.wasm loader checks res.ok and does NOT double-fetch on streaming fallback ===
+  const envWasm500 = createBrowserEnv({ webgpu: false, failWasmStatus: 500 });
+  runTvScriptInEnv(envWasm500);
+  await flushMicrotasks();
+  assertEq(envWasm500.getElement('wasmChip').textContent, 'WASM ERR', 'HTTP 500 on /tv.wasm reports WASM ERR');
+  assertEq(envWasm500.getFetchCalls().filter(u => u === '/tv.wasm').length, 1, 'HTTP 500 fetches /tv.wasm once');
+
+  const envStreamFallback = createBrowserEnv({ webgpu: false, failStreamingWasm: true });
+  runTvScriptInEnv(envStreamFallback);
+  await flushMicrotasks();
+  assertEq(envStreamFallback.getFetchCalls().filter(u => u === '/tv.wasm').length, 1, 'instantiateStreaming fallback uses res.clone() without double-fetching /tv.wasm');
+  assertTrue(envStreamFallback.getElement('wasmChip').textContent.includes('WASM • 2D'), 'instantiateStreaming fallback still boots WASM cleanly');
+
+  // === Scenario 4: WebGPU transient writeTexture error immediately falls back to 2D without stalling ===
+  const envTransient = createBrowserEnv({ webgpu: true, throwOnWriteTexture: true });
+  runTvScriptInEnv(envTransient);
+  await flushMicrotasks();
+  assertEq(envTransient.getElement('stage').getLockedContextKind(), 'webgpu', 'transient test starts on WebGPU');
+  const wsTrans = envTransient.getVideoWs();
+  wsTrans.onmessage({ data: KF_WIRE.buffer.slice(KF_WIRE.byteOffset, KF_WIRE.byteOffset + KF_WIRE.byteLength) });
+  assertEq(envTransient.getElement('stage').getLockedContextKind(), '2d', 'transient WebGPU upload error falls back to 2D canvas');
+  assertTrue(!envTransient.getElement('tuningOverlay').classList.contains('visible'), 'transient WebGPU fallback clears tuningOverlay instead of stalling');
+  const transImg = envTransient.getElement('stage').getLastPutImageData();
+  assertTrue(transImg !== null, 'transient WebGPU fallback renders frame via 2D putImageData');
+  assertFull640x480(transImg.data, RGBA1, 'transient WebGPU fallback frame pixels');
+
+  // === Scenario 5: EPG renders CH 00 LEGO TV + all 9 roster titles, local_audio badge, & Cmd+R pass-through in Human mode ===
+  const sampleRoster = [
+    { index: 1, key: 'lego-rock-raiders', short_key: 'rock-raiders', name: 'LEGO Rock Raiders', pressing: 'usa-1999', expected_path: 'game-data/rock-raiders/usa-1999/usa-1999.iso', status: 'ready', status_detail: 'usa-1999', binary_available: true, route_count: 1, audio_notes: [] },
+    { index: 2, key: 'hotwheels-stunt-track-driver', short_key: 'hotwheels-stunt-track-driver', name: 'Hot Wheels Stunt Track Driver', pressing: 'usa-1998', expected_path: 'game-data/hotwheels-stunt-track-driver/usa-1998/usa-1998.iso', status: 'missing', status_detail: 'no rip', binary_available: true, route_count: 0, audio_notes: [] },
+    { index: 3, key: 'lego-alpha-team', short_key: 'alpha-team', name: 'LEGO Alpha Team', pressing: 'usa-2000', expected_path: 'game-data/alpha-team/usa-2000/usa-2000.iso', status: 'ready', status_detail: 'usa-2000', binary_available: true, route_count: 0, audio_notes: [] },
+    { index: 4, key: 'lego-island', short_key: 'island', name: 'LEGO Island', pressing: 'usa-1.1', expected_path: 'game-data/lego-island/usa-1.1/usa-1.1.iso', status: 'missing', status_detail: 'no rip', binary_available: true, route_count: 0, audio_notes: [] },
+    { index: 5, key: 'lego-chess', short_key: 'chess', name: 'LEGO Chess', pressing: 'usa-1998', expected_path: 'game-data/lego-chess/usa-1998/usa-1998.iso', status: 'wrapped', status_detail: 'SafeDisc detected', binary_available: true, route_count: 0, audio_notes: [{ text: 'music: needs GM16.DLS', missing: true }] },
+    { index: 6, key: 'lego-racers', short_key: 'racers', name: 'LEGO Racers', pressing: 'usa-1999', expected_path: 'game-data/lego-racers/usa-1999/usa-1999.iso', status: 'ready', status_detail: 'usa-1999', binary_available: true, route_count: 2, audio_notes: [] },
+    { index: 7, key: 'legoland', short_key: 'legoland', name: 'LEGOLAND', pressing: 'usa-2000', expected_path: 'game-data/legoland/usa-2000/usa-2000.iso', status: 'ready', status_detail: 'usa-2000', binary_available: true, route_count: 1, audio_notes: [] },
+    { index: 8, key: 'lego-island-2', short_key: 'island-2', name: 'LEGO Island 2', pressing: 'usa-2001', expected_path: 'game-data/lego-island-2/usa-2001/usa-2001.iso', status: 'missing', status_detail: 'no rip', binary_available: true, route_count: 0, audio_notes: [] },
+    { index: 9, key: 'lego-stunt-rally', short_key: 'stunt-rally', name: 'LEGO Stunt Rally', pressing: 'usa-2000', expected_path: 'game-data/lego-stunt-rally/usa-2000/usa-2000.iso', status: 'mismatch', status_detail: 'different bytes', binary_available: true, route_count: 0, audio_notes: [] }
+  ];
+  const envDeck = createBrowserEnv({
+    webgpu: false,
+    localAudio: true,
+    playlistPayload: {
+      ok: true,
+      playlist_len: 1,
+      runnable_titles: ['lego-rock-raiders', 'lego-alpha-team', 'lego-racers', 'legoland'],
+      entries: [{ index: 0, title: 'legoland', title_name: 'LEGOLAND', route: 'intro', source: 'bundled', max_flip: 100, events: 5 }],
+      roster: sampleRoster
+    }
+  });
+  runTvScriptInEnv(envDeck);
+  await flushMicrotasks();
+
+  const rail = envDeck.getElement('epgRail');
+  assertEq(rail.children.length, 10, 'EPG rail renders CH 00 LEGO TV + 9 roster titles');
+  assertEq(rail.children[0].id, 'epgCh00', 'first EPG tile is CH 00 LEGO TV');
+  assertEq(rail.children[1].dataset.key, 'lego-rock-raiders', 'CH 01 is LEGO Rock Raiders');
+  assertEq(rail.children[9].dataset.key, 'lego-stunt-rally', 'CH 09 is LEGO Stunt Rally');
+  assertTrue(envDeck.getElement('hostAudioBadge').classList.contains('visible'), 'local_audio=true shows Host Audio badge');
+
+  // Switch into Human mode via SSE and verify Cmd+R (metaKey: true) is NOT prevented while plain KeyW IS prevented.
+  envDeck.getSse().emit('tv', {
+    ok: true,
+    generation: 1,
+    mode: 'human',
+    local_audio: true,
+    now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: '', flips: 10, max_flip: 0, declared_ms: 500 }
+  });
+  let cmdRPrevented = false;
+  envDeck.dispatchWindowEvent('keydown', {
+    code: 'KeyR', metaKey: true, ctrlKey: false, altKey: false, repeat: false,
+    preventDefault() { cmdRPrevented = true; }
+  });
+  assertTrue(!cmdRPrevented, 'Cmd+R must NOT be prevented in Human mode');
+
+  let plainWPrevented = false;
+  envDeck.dispatchWindowEvent('keydown', {
+    code: 'KeyW', metaKey: false, ctrlKey: false, altKey: false, repeat: false,
+    preventDefault() { plainWPrevented = true; }
+  });
+  assertTrue(plainWPrevented, 'normal gameplay KeyW must be prevented and forwarded in Human mode');
 }
 
 let testErr = null;

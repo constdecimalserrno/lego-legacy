@@ -3,19 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LEGO TV // Broadcast</title>
+<title>LEGO LEGACY // Broadcast Deck</title>
 <style>
 :root {
   --bg: #07090e;
-  --glass: rgba(12, 16, 25, 0.86);
-  --glass-strong: rgba(14, 19, 30, 0.95);
-  --panel: #111622;
-  --panel2: #171e2e;
+  --surface: #0f1420;
+  --surface-2: #151c2c;
+  --surface-hi: #1c2538;
+  --glass: rgba(10, 14, 22, 0.94);
   --border: rgba(148, 163, 184, 0.18);
   --border-hi: rgba(148, 163, 184, 0.34);
   --text: #eef2f8;
   --muted: #8b98b0;
+  --dim: #5e6b84;
   --lego-red: #e3000b;
+  --lego-red-dark: #b30008;
   --lego-yellow: #f5c518;
   --lego-blue: #0077cc;
   --lego-green: #10b981;
@@ -23,50 +25,202 @@
   --violet: #a78bfa;
   --amber: #f59e0b;
   --crimson: #f43f5e;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body {
   width: 100%; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text);
-  font-family: var(--sans); font-size: 13px;
+  font-family: var(--sans); font-size: 13px; line-height: 1.4;
   -webkit-font-smoothing: antialiased;
 }
 
-/* Main broadcast layout */
+/* ── Root Docked Broadcast Deck Grid ────────────────────────────── */
 .tv-root {
-  position: relative; width: 100vw; height: 100vh; overflow: hidden;
-  background: radial-gradient(circle at 50% 45%, #111726 0%, #07090e 72%);
+  position: relative;
+  width: 100vw; height: 100vh;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  background: radial-gradient(circle at 38% 36%, #111829 0%, #07090e 72%);
 }
 
-/* Full-bleed stage container */
+/* ── Top Broadcast Header (~54px) ───────────────────────────────── */
+.top-bar {
+  flex: 0 0 54px; height: 54px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 14px;
+  background: var(--glass);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  z-index: 20;
+  min-width: 0;
+}
+
+/* Variant A Iconic Monospace ASCII 4-Stud LEGO Brick + LEGACY Logo */
+.brand {
+  display: inline-flex; align-items: center; gap: 8px;
+  user-select: none; flex-shrink: 0;
+}
+.ascii-logo {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1.08;
+  letter-spacing: 0;
+  white-space: pre;
+  display: block;
+}
+.logo-stud {
+  color: var(--lego-red);
+  text-shadow: 0 -1px 0 rgba(255, 110, 116, 0.35);
+}
+.logo-brick-face {
+  background: var(--lego-red);
+  color: var(--lego-red);
+  border-radius: 1px;
+}
+.logo-lego {
+  color: #ffffff;
+  font-weight: 900;
+  letter-spacing: 0;
+}
+.logo-brick-rim {
+  color: var(--lego-red-dark);
+}
+.logo-legacy {
+  color: var(--lego-yellow);
+  font-weight: 800;
+}
+.tv-bug {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 6px; border-radius: 4px;
+  font-family: var(--mono); font-size: 10px; font-weight: 800; letter-spacing: 0.06em;
+  background: rgba(227, 0, 11, 0.16);
+  border: 1px solid rgba(227, 0, 11, 0.58);
+  color: #ff7b82;
+}
+.tv-bug-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--lego-red);
+  box-shadow: 0 0 8px var(--lego-red);
+  display: inline-block;
+  animation: blink 1.3s ease-in-out infinite;
+}
+
+/* Mode Pill */
+.mode-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px;
+  font-family: var(--mono); font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em;
+  border: 1px solid transparent; white-space: nowrap; flex-shrink: 0;
+}
+.mode-pill .dot { width: 7px; height: 7px; border-radius: 50%; }
+.mode-pill.mode-script {
+  background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.55); color: #34d399;
+}
+.mode-pill.mode-script .dot { background: #34d399; box-shadow: 0 0 8px #34d399; }
+.mode-pill.mode-agent {
+  background: rgba(167, 139, 250, 0.18); border-color: rgba(167, 139, 250, 0.7); color: #c4b5fd;
+}
+.mode-pill.mode-agent .dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); animation: blink 1.1s infinite; }
+.mode-pill.mode-human {
+  background: rgba(244, 63, 94, 0.18); border-color: rgba(245, 197, 24, 0.8); color: var(--lego-yellow);
+}
+.mode-pill.mode-human .dot { background: var(--crimson); box-shadow: 0 0 8px var(--crimson); }
+@keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+/* Telemetry & connection chips */
+.chip {
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+  padding: 3px 8px; border-radius: 999px;
+  background: rgba(7, 9, 14, 0.75); border: 1px solid var(--border);
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0;
+}
+.chip.wasm-ok { color: #93c5fd; border-color: rgba(56, 189, 248, 0.35); }
+.chip.host-audio {
+  color: #6ee7b7; border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.12); display: none;
+}
+.chip.host-audio.visible { display: inline-flex; }
+.chip .sdot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.chip.ok .sdot { background: #34d399; }
+.chip.warn .sdot { background: var(--amber); }
+.chip.err .sdot { background: var(--crimson); }
+
+.spacer { flex: 1 1 auto; min-width: 4px; }
+
+.top-controls {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+}
+.audio-cluster {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+}
+.vol-slider {
+  width: 62px; accent-color: var(--lego-yellow); cursor: pointer;
+}
+
+/* Buttons */
+.btn {
+  font-family: var(--mono); font-size: 11px; font-weight: 600;
+  padding: 5px 9px; border-radius: 6px;
+  border: 1px solid var(--border-hi); background: rgba(23, 30, 46, 0.92); color: var(--text);
+  cursor: pointer; user-select: none; white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.08s;
+}
+.btn:hover:not(:disabled) { background: #232d44; border-color: rgba(148, 163, 184, 0.55); }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.btn.active { background: rgba(56, 189, 248, 0.16); border-color: var(--cyan); color: var(--cyan); }
+.btn.green { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.6); color: #34d399; }
+.btn.violet { background: rgba(167, 139, 250, 0.15); border-color: rgba(167, 139, 250, 0.6); color: #c4b5fd; }
+.btn.amber { background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.55); color: #fcd34d; }
+.btn.danger { background: rgba(244, 63, 94, 0.16); border-color: rgba(244, 63, 94, 0.6); color: #fda4af; }
+.btn.takeover {
+  background: linear-gradient(180deg, #f8d24c 0%, #e5ac0e 100%);
+  border-color: #fde047; color: #090c12; font-weight: 800;
+  box-shadow: 0 3px 14px rgba(245, 197, 24, 0.24);
+}
+.btn.takeover:hover:not(:disabled) { filter: brightness(1.06); }
+.btn.takeover.release {
+  background: linear-gradient(180deg, #f43f5e 0%, #be123c 100%);
+  border-color: #fb7185; color: #fff;
+  box-shadow: 0 3px 14px rgba(244, 63, 94, 0.35);
+}
+.btn.sm { padding: 3px 7px; font-size: 10.5px; }
+.btn.xs { padding: 2px 6px; font-size: 10px; }
+
+/* ── Center Workspace (Stage + Docked Right Control Deck) ───────── */
+.workspace {
+  flex: 1 1 auto; min-height: 0;
+  display: flex; align-items: stretch; overflow: hidden;
+}
+
 .stage-area {
-  position: absolute; inset: 0;
+  flex: 1 1 auto; min-width: 0; min-height: 0;
+  position: relative;
   display: flex; align-items: center; justify-content: center;
-  padding: 58px 16px 76px;
-  transition: padding 0.25s ease;
+  padding: 14px 18px;
+  background: radial-gradient(ellipse at 50% 48%, rgba(23, 33, 54, 0.42) 0%, rgba(7, 9, 14, 0.18) 72%);
 }
-.tv-root.hud-hidden .stage-area {
-  padding: 8px;
-}
+
 .viewport {
   box-sizing: content-box;
   position: relative;
   background: #000;
   border-radius: 8px;
-  border: 1.5px solid rgba(148, 163, 184, 0.22);
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  border: 2px solid rgba(148, 163, 184, 0.24);
+  box-shadow: 0 22px 64px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.05);
   overflow: hidden;
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 .viewport.mode-agent {
-  border-color: rgba(167, 139, 250, 0.65);
-  box-shadow: 0 0 0 2px rgba(167, 139, 250, 0.18), 0 20px 60px rgba(0, 0, 0, 0.85);
+  border-color: rgba(167, 139, 250, 0.68);
+  box-shadow: 0 0 0 2px rgba(167, 139, 250, 0.2), 0 22px 64px rgba(0, 0, 0, 0.85);
 }
 .viewport.mode-human {
-  border-color: rgba(245, 197, 24, 0.85);
-  box-shadow: 0 0 0 2px rgba(245, 197, 24, 0.25), 0 20px 60px rgba(0, 0, 0, 0.85);
+  border-color: rgba(245, 197, 24, 0.88);
+  box-shadow: 0 0 0 2px rgba(245, 197, 24, 0.28), 0 22px 64px rgba(0, 0, 0, 0.85);
 }
 .viewport.hide-cursor #stage { cursor: none; }
 .viewport canvas {
@@ -74,7 +228,24 @@ html, body {
   image-rendering: pixelated; image-rendering: crisp-edges;
 }
 #stage { outline: none; }
-#overlay { pointer-events: none; }
+#overlay { pointer-events: none; z-index: 4; }
+
+/* Optional CRT aperture grille + scanlines */
+.crt-layer {
+  position: absolute; inset: 0; pointer-events: none; z-index: 5;
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(0, 0, 0, 0.24) 0px,
+      rgba(0, 0, 0, 0.24) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    radial-gradient(ellipse at center, transparent 58%, rgba(0, 0, 0, 0.42) 100%);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.viewport.crt-on .crt-layer { opacity: 1; }
 
 /* Live input strip (bottom-left of stage) */
 .input-strip {
@@ -101,7 +272,7 @@ html, body {
 }
 .viewport.mode-human .stage-banner { display: block; }
 
-/* Subtle channel-switch interstitial (only while awaiting first frame of new channel) */
+/* Subtle channel-switch interstitial */
 .tuning-overlay {
   position: absolute; inset: 0; z-index: 8;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
@@ -111,9 +282,7 @@ html, body {
   opacity: 0; transition: opacity 0.18s ease;
 }
 .tuning-overlay.visible { opacity: 1; }
-.tuning-bars {
-  display: flex; gap: 4px; align-items: center;
-}
+.tuning-bars { display: flex; gap: 4px; align-items: center; }
 .tuning-bars span {
   width: 14px; height: 6px; border-radius: 2px;
   animation: brickPulse 1.1s ease-in-out infinite;
@@ -134,121 +303,153 @@ html, body {
   font-family: var(--mono); font-size: 11px; color: var(--muted);
 }
 
-/* Auto-hiding Top & Bottom Broadcast HUD Bars */
-.hud-bar {
-  position: absolute; left: 0; right: 0; z-index: 20;
-  display: flex; align-items: center; gap: 10px;
-  background: var(--glass); backdrop-filter: blur(12px);
-  border-color: var(--border);
-  transition: transform 0.25s ease, opacity 0.25s ease;
+/* SMPTE Disc Diagnostic / Empty Playlist Signal Card */
+.signal-card {
+  position: absolute; inset: 0; z-index: 9;
+  display: none; flex-direction: column; align-items: center; justify-content: center;
+  background: radial-gradient(circle at 50% 42%, rgba(16, 22, 35, 0.94) 0%, rgba(7, 9, 14, 0.98) 76%);
+  padding: 20px;
 }
-.top-bar {
-  top: 0; height: 48px; padding: 0 14px; border-bottom: 1px solid var(--border);
+.signal-card.visible { display: flex; }
+.signal-panel {
+  width: 100%; max-width: 470px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hi);
+  background: rgba(15, 20, 32, 0.96);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.78);
+  overflow: hidden;
+  display: flex; flex-direction: column;
 }
-.bottom-bar {
-  bottom: 0; min-height: 60px; padding: 8px 14px; border-top: 1px solid var(--border);
-  flex-wrap: wrap;
+.smpte-strip {
+  display: grid; grid-template-columns: repeat(7, 1fr); height: 7px;
 }
-.tv-root.hud-hidden .top-bar { transform: translateY(-100%); opacity: 0; pointer-events: none; }
-.tv-root.hud-hidden .bottom-bar { transform: translateY(100%); opacity: 0; pointer-events: none; }
+.smpte-strip i:nth-child(1) { background: #cbd5e1; }
+.smpte-strip i:nth-child(2) { background: var(--lego-yellow); }
+.smpte-strip i:nth-child(3) { background: var(--cyan); }
+.smpte-strip i:nth-child(4) { background: var(--lego-green); }
+.smpte-strip i:nth-child(5) { background: var(--violet); }
+.smpte-strip i:nth-child(6) { background: var(--lego-red); }
+.smpte-strip i:nth-child(7) { background: var(--lego-blue); }
+.signal-body {
+  padding: 16px 18px 18px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.signal-tag {
+  align-self: flex-start;
+  font-family: var(--mono); font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em;
+  padding: 2px 8px; border-radius: 4px;
+  background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.55); color: #fcd34d;
+}
+.signal-tag.err {
+  background: rgba(227, 0, 11, 0.16); border-color: rgba(227, 0, 11, 0.6); color: #fca5a5;
+}
+.signal-title {
+  font-size: 18px; font-weight: 800; letter-spacing: -0.01em; color: #fff;
+}
+.signal-reason {
+  font-size: 12.5px; color: #cbd5e1; line-height: 1.48;
+}
+.signal-path {
+  font-family: var(--mono); font-size: 11px; color: var(--cyan);
+  background: rgba(7, 9, 14, 0.88); border: 1px solid var(--border);
+  border-radius: 6px; padding: 8px 10px; word-break: break-all; user-select: text;
+}
+.signal-actions {
+  display: flex; align-items: center; gap: 8px; margin-top: 2px;
+}
 
-/* Brand mark */
-.brand {
-  display: flex; align-items: center; gap: 8px;
-  font-family: var(--mono); font-weight: 800; font-size: 13px; letter-spacing: 0.08em;
-  color: var(--text); user-select: none; white-space: nowrap;
+/* ── Docked Right Control Deck (~336px) ─────────────────────────── */
+.control-deck {
+  flex: 0 0 336px; width: 336px;
+  display: flex; flex-direction: column;
+  background: rgba(15, 20, 32, 0.96);
+  border-left: 1px solid var(--border);
+  min-height: 0; overflow: hidden;
 }
-.brand-bricks { display: flex; gap: 2px; }
-.brand-bricks i {
-  display: block; width: 6px; height: 12px; border-radius: 1.5px;
+.tv-root.theater-mode .control-deck,
+.tv-root.theater-mode .epg-bar {
+  display: none;
 }
-.brand-bricks i:nth-child(1) { background: var(--lego-red); }
-.brand-bricks i:nth-child(2) { background: var(--lego-yellow); }
-.brand-bricks i:nth-child(3) { background: var(--lego-blue); }
 
-/* Mode Pill */
-.mode-pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 10px; border-radius: 999px;
-  font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: 0.06em;
-  border: 1px solid transparent; white-space: nowrap;
+.deck-tabs {
+  flex: 0 0 38px; height: 38px;
+  display: grid; grid-template-columns: 1fr 1fr;
+  background: rgba(10, 14, 22, 0.92);
+  border-bottom: 1px solid var(--border);
 }
-.mode-pill .dot {
-  width: 7px; height: 7px; border-radius: 50%;
+.deck-tab {
+  appearance: none; border: none; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--muted);
+  font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+  text-transform: uppercase; cursor: pointer;
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
 }
-.mode-pill.mode-script {
-  background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.55); color: #34d399;
+.deck-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.02); }
+.deck-tab.active {
+  color: var(--lego-yellow);
+  border-bottom-color: var(--lego-yellow);
+  background: rgba(245, 197, 24, 0.05);
 }
-.mode-pill.mode-script .dot { background: #34d399; box-shadow: 0 0 8px #34d399; }
-.mode-pill.mode-agent {
-  background: rgba(167, 139, 250, 0.18); border-color: rgba(167, 139, 250, 0.7); color: #c4b5fd;
+.deck-tab.active.agent-tab {
+  color: #d8cbff;
+  border-bottom-color: var(--violet);
+  background: rgba(167, 139, 250, 0.07);
 }
-.mode-pill.mode-agent .dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); animation: blink 1.1s infinite; }
-.mode-pill.mode-human {
-  background: rgba(244, 63, 94, 0.18); border-color: rgba(245, 197, 24, 0.8); color: var(--lego-yellow);
+.agent-tab-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--violet); display: none;
 }
-.mode-pill.mode-human .dot { background: var(--crimson); box-shadow: 0 0 8px var(--crimson); }
-@keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.deck-tab.has-agent .agent-tab-dot {
+  display: inline-block; box-shadow: 0 0 7px var(--violet); animation: blink 1.1s infinite;
+}
 
-/* Telemetry & connection chips */
-.chip {
+.deck-pane {
+  flex: 1 1 auto; min-height: 0;
+  display: none; flex-direction: column; overflow: hidden;
+}
+.deck-pane.open { display: flex; }
+
+.deck-scroll {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto;
+  padding: 12px 13px;
+  display: flex; flex-direction: column; gap: 11px;
+}
+.deck-scroll::-webkit-scrollbar { width: 6px; }
+.deck-scroll::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 3px; }
+
+.deck-kicker {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
   font-family: var(--mono); font-size: 10.5px; color: var(--muted);
-  padding: 3px 8px; border-radius: 999px;
-  background: rgba(7, 9, 14, 0.7); border: 1px solid var(--border);
-  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
 }
-.chip.wasm-ok { color: #93c5fd; border-color: rgba(56, 189, 248, 0.35); }
-.chip .sdot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-.chip.ok .sdot { background: #34d399; }
-.chip.warn .sdot { background: var(--amber); }
-.chip.err .sdot { background: var(--crimson); }
+.status-tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; border-radius: 999px;
+  font-family: var(--mono); font-size: 10px; font-weight: 700;
+  border: 1px solid var(--border); color: var(--muted);
+}
+.status-tag.ready { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.5); color: #34d399; }
+.status-tag.tv { background: rgba(167, 139, 250, 0.16); border-color: rgba(167, 139, 250, 0.55); color: #d8cbff; }
+.status-tag.missing { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+.status-tag.error { background: rgba(227, 0, 11, 0.16); border-color: rgba(227, 0, 11, 0.55); color: #fca5a5; }
 
-.spacer { flex: 1; }
-
-/* Buttons */
-.btn {
-  font-family: var(--mono); font-size: 11px; font-weight: 600;
-  padding: 5px 10px; border-radius: 6px;
-  border: 1px solid var(--border-hi); background: rgba(23, 30, 46, 0.9); color: var(--text);
-  cursor: pointer; user-select: none; white-space: nowrap;
-  transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.08s;
-}
-.btn:hover { background: #232d44; border-color: rgba(148, 163, 184, 0.52); }
-.btn:active { transform: translateY(1px); }
-.btn.active { background: rgba(56, 189, 248, 0.16); border-color: var(--cyan); color: var(--cyan); }
-.btn.green { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.6); color: #34d399; }
-.btn.violet { background: rgba(167, 139, 250, 0.15); border-color: rgba(167, 139, 250, 0.6); color: #c4b5fd; }
-.btn.danger { background: rgba(244, 63, 94, 0.16); border-color: rgba(244, 63, 94, 0.6); color: #fda4af; }
-.btn.takeover {
-  background: linear-gradient(180deg, #f7d046 0%, #e5ad0f 100%);
-  border-color: #fde047; color: #0b0e14; font-weight: 800;
-  box-shadow: 0 2px 12px rgba(245, 197, 24, 0.25);
-}
-.btn.takeover:hover { filter: brightness(1.06); }
-.btn.takeover.release {
-  background: linear-gradient(180deg, #f43f5e 0%, #be123c 100%);
-  border-color: #fb7185; color: #fff;
-  box-shadow: 0 2px 14px rgba(244, 63, 94, 0.35);
-}
-.btn.sm { padding: 3px 7px; font-size: 10.5px; }
-
-/* Now Playing & Up Next */
-.now-playing {
-  display: flex; flex-direction: column; gap: 3px; min-width: 190px; max-width: 340px;
-}
-.np-top {
-  display: flex; align-items: baseline; gap: 7px; overflow: hidden;
+/* Now Playing Card inside Play & Routes */
+.np-card {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 11px; border-radius: 8px;
+  background: rgba(7, 9, 14, 0.68); border: 1px solid var(--border);
 }
 .np-title {
-  font-size: 13.5px; font-weight: 700; color: var(--text);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 17px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.18;
+  color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .np-route {
   font-family: var(--mono); font-size: 11px; color: var(--cyan);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .np-meta {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
   font-family: var(--mono); font-size: 10.5px; color: var(--muted);
 }
 .progress-track {
@@ -258,140 +459,156 @@ html, body {
   height: 100%; width: 0%; background: linear-gradient(90deg, var(--lego-blue), var(--cyan));
   transition: width 0.25s linear;
 }
+.deck-meta-box {
+  display: flex; flex-direction: column; gap: 4px;
+  padding-top: 4px; border-top: 1px solid rgba(148, 163, 184, 0.12);
+  font-size: 11px;
+}
+.meta-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+}
+.meta-k { color: var(--dim); font-family: var(--mono); font-size: 10px; text-transform: uppercase; flex-shrink: 0; }
+.meta-v { color: var(--text); font-family: var(--mono); font-size: 10.5px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audio-notes { display: flex; flex-direction: column; gap: 2px; }
+.audio-note {
+  font-family: var(--mono); font-size: 10.5px; line-height: 1.35; word-break: break-word;
+}
+.audio-note.ok { color: #7dd3fc; }
+.audio-note.warn { color: var(--amber); font-weight: 600; }
+.deck-diag {
+  display: none;
+  padding: 7px 9px; border-radius: 6px;
+  background: rgba(227, 0, 11, 0.1); border: 1px solid rgba(227, 0, 11, 0.4);
+  font-size: 11px; color: #fecaca; line-height: 1.4; word-break: break-word;
+}
+.deck-diag.missing {
+  background: rgba(245, 158, 11, 0.09); border-color: rgba(245, 158, 11, 0.42); color: #fde68a;
+}
+.deck-diag.visible { display: block; }
 
 .up-next {
-  display: flex; flex-direction: column; gap: 1px;
-  padding: 4px 9px; border-radius: 6px;
-  background: rgba(7, 9, 14, 0.65); border: 1px solid var(--border);
-  max-width: 220px; cursor: pointer;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 8px; border-radius: 6px;
+  background: rgba(15, 20, 32, 0.85); border: 1px solid var(--border);
+  cursor: pointer;
 }
 .up-next:hover { border-color: var(--border-hi); }
 .up-next-lbl {
   font-family: var(--mono); font-size: 9.5px; font-weight: 700;
-  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+  letter-spacing: 0.06em; text-transform: uppercase; color: var(--dim); flex-shrink: 0;
 }
 .up-next-val {
-  font-family: var(--mono); font-size: 11px; color: var(--text);
+  font-family: var(--mono); font-size: 10.5px; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
-.controls-cluster {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+/* Primary Action Stack */
+.action-stack {
+  display: flex; flex-direction: column; gap: 7px;
 }
-.audio-cluster {
-  display: flex; align-items: center; gap: 6px;
+.btn-play-free {
+  width: 100%; padding: 10px 12px; border-radius: 7px;
+  font-family: var(--sans); font-size: 13.5px; font-weight: 800;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
-.vol-slider {
-  width: 68px; accent-color: var(--lego-yellow); cursor: pointer;
+.btn-play-hint {
+  font-family: var(--mono); font-size: 10px; font-weight: 700;
+  padding: 2px 6px; border-radius: 4px; background: rgba(7, 9, 14, 0.22);
+}
+.action-row-2 {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
 }
 
-/* Human Controls Strip (floating above bottom bar during Human Takeover) */
+/* Inline Docked Human Controls (zero overlap!) */
 .human-strip {
-  position: absolute; left: 50%; bottom: 68px; transform: translateX(-50%); z-index: 21;
-  display: none; align-items: center; gap: 6px; flex-wrap: wrap;
-  padding: 6px 10px; border-radius: 999px;
-  background: var(--glass-strong); border: 1px solid rgba(245, 197, 24, 0.55);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.65); backdrop-filter: blur(10px);
+  display: none; flex-direction: column; gap: 6px;
+  padding: 8px 9px; border-radius: 7px;
+  background: rgba(245, 197, 24, 0.08);
+  border: 1px solid rgba(245, 197, 24, 0.5);
 }
 .human-strip.visible { display: flex; }
-.human-strip .sep { width: 1px; height: 16px; background: var(--border-hi); }
+.human-strip-row {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.human-strip .sep { width: 1px; height: 14px; background: var(--border-hi); }
 .coord-chip {
-  font-family: var(--mono); font-size: 10.5px; color: var(--muted); padding: 0 4px;
+  font-family: var(--mono); font-size: 10px; color: var(--muted); margin-left: auto;
 }
 
-/* Slide-over Drawers (Left = Channel Guide, Right = Live Agent Panel) */
-.drawer {
-  position: absolute; top: 48px; bottom: 60px; z-index: 25;
-  width: 350px; max-width: 92vw;
-  background: var(--glass-strong); backdrop-filter: blur(14px);
-  display: flex; flex-direction: column;
-  transition: transform 0.22s ease;
-  box-shadow: 0 12px 44px rgba(0, 0, 0, 0.75);
-}
-.drawer-left {
-  left: 0; border-right: 1px solid var(--border-hi);
-  transform: translateX(-104%);
-}
-.drawer-left.open { transform: translateX(0); }
-.drawer-right {
-  right: 0; border-left: 1px solid var(--border-hi);
-  transform: translateX(104%);
-}
-.drawer-right.open { transform: translateX(0); }
-
-.drawer-hdr {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 10px 12px; border-bottom: 1px solid var(--border);
-  font-family: var(--mono); font-size: 11.5px; font-weight: 800;
-  letter-spacing: 0.06em; text-transform: uppercase; color: var(--text);
-}
-.drawer-body {
-  flex: 1; overflow-y: auto; padding: 10px 12px;
-  display: flex; flex-direction: column; gap: 10px;
-}
-
-/* Guide cards */
+/* Section Labels & Route Reel */
 .section-lbl {
   font-family: var(--mono); font-size: 10px; font-weight: 700;
   letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
-  display: flex; align-items: center; justify-content: space-between;
-}
-.title-launch-list { display: flex; flex-direction: column; gap: 6px; }
-.title-row {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  padding: 7px 9px; border-radius: 6px;
-  background: rgba(23, 30, 46, 0.72); border: 1px solid var(--border);
 }
-.title-row-name {
-  font-weight: 600; font-size: 12px; color: var(--text);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.title-row-btns { display: flex; gap: 4px; flex: none; }
+.section-actions { display: flex; align-items: center; gap: 5px; }
 
-.route-list { list-style: none; display: flex; flex-direction: column; gap: 5px; }
+.route-list {
+  list-style: none; display: flex; flex-direction: column; gap: 5px;
+}
 .route-item {
   display: flex; flex-direction: column; gap: 3px;
-  padding: 8px 10px; border-radius: 6px; cursor: pointer;
-  background: rgba(17, 22, 34, 0.78); border: 1px solid var(--border);
+  padding: 7px 9px; border-radius: 6px; cursor: pointer;
+  background: rgba(7, 9, 14, 0.58); border: 1px solid var(--border);
   transition: border-color 0.12s, background 0.12s;
 }
-.route-item:hover { background: rgba(30, 41, 63, 0.9); border-color: var(--border-hi); }
+.route-item:hover { background: rgba(28, 37, 56, 0.85); border-color: var(--border-hi); }
 .route-item.playing {
-  background: rgba(0, 119, 204, 0.18); border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(0, 119, 204, 0.18); border-color: rgba(56, 189, 248, 0.72);
 }
 .route-item-top {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
 }
-.route-item-title { font-weight: 700; font-size: 12px; color: var(--text); }
+.route-item-title {
+  font-weight: 700; font-size: 11.5px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .route-item-sub {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+  font-family: var(--mono); font-size: 10px; color: var(--muted);
 }
 .badge {
   font-family: var(--mono); font-size: 9.5px; font-weight: 700; text-transform: uppercase;
-  padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border);
+  padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); flex-shrink: 0;
 }
 .badge.disk { color: var(--lego-yellow); border-color: rgba(245, 197, 24, 0.5); background: rgba(245, 197, 24, 0.1); }
 .badge.bundled { color: var(--cyan); border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.1); }
 .badge.live { color: #34d399; border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.12); }
 
-/* Agent Panel cards */
+.title-launch-list { display: flex; flex-direction: column; gap: 5px; }
+.title-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 8px; border-radius: 6px;
+  background: rgba(7, 9, 14, 0.52); border: 1px solid var(--border);
+}
+.title-row-name {
+  font-weight: 600; font-size: 11.5px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.title-row-btns { display: flex; gap: 4px; flex: none; }
+
+/* Live Agent Cards inside Docked Deck */
+.agent-hdr {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  font-family: var(--mono); font-size: 11px; font-weight: 700; text-transform: uppercase;
+}
 .agent-card {
-  background: rgba(17, 22, 34, 0.85); border: 1px solid var(--border); border-radius: 6px;
+  background: rgba(7, 9, 14, 0.65); border: 1px solid var(--border); border-radius: 7px;
   padding: 9px 10px; display: flex; flex-direction: column; gap: 6px;
 }
 .goal-text { font-size: 12.5px; font-weight: 600; color: var(--text); line-height: 1.35; }
 .subgoals { list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .subgoals li {
   font-size: 11.5px; color: #cbd5e1; display: flex; gap: 6px;
-  padding: 3px 6px; border-radius: 4px; background: rgba(7, 9, 14, 0.5);
+  padding: 3px 6px; border-radius: 4px; background: rgba(15, 20, 32, 0.72);
 }
 .subgoals li.done { color: var(--muted); text-decoration: line-through; }
 .subgoals .chk { font-family: var(--mono); color: #34d399; }
 .subgoals .todo { font-family: var(--mono); color: var(--lego-yellow); }
 .thought-box {
   font-size: 11.5px; line-height: 1.45; color: #dbe4f3; white-space: pre-wrap; word-break: break-word;
-  background: rgba(7, 9, 14, 0.6); border-left: 2px solid var(--violet);
+  background: rgba(15, 20, 32, 0.78); border-left: 2px solid var(--violet);
   padding: 6px 8px; border-radius: 0 4px 4px 0; max-height: 120px; overflow-y: auto;
 }
 .commentary-box {
@@ -412,11 +629,11 @@ html, body {
 }
 .feed {
   list-style: none; display: flex; flex-direction: column; gap: 3px;
-  max-height: 200px; overflow-y: auto; font-family: var(--mono); font-size: 10.5px;
+  max-height: 185px; overflow-y: auto; font-family: var(--mono); font-size: 10.5px;
 }
 .feed li {
   display: flex; gap: 6px; padding: 3px 6px; border-radius: 3px;
-  background: rgba(7, 9, 14, 0.55); align-items: baseline;
+  background: rgba(15, 20, 32, 0.72); align-items: baseline;
 }
 .feed .f-flip { color: var(--muted); flex: none; }
 .feed .f-src { font-weight: 700; flex: none; }
@@ -425,12 +642,146 @@ html, body {
 .feed .src-control { color: var(--lego-yellow); }
 .feed .src-pipe { color: var(--violet); }
 .feed .f-sum { color: var(--text); word-break: break-word; }
-
 .muted { color: var(--muted); }
+
+/* ── Bottom Horizontal EPG Channel Rail (~124px) ────────────────── */
+.epg-bar {
+  flex: 0 0 124px; height: 124px;
+  display: flex; flex-direction: column;
+  background: rgba(10, 14, 22, 0.96);
+  border-top: 1px solid var(--border);
+  padding: 6px 14px 8px;
+  gap: 6px;
+  z-index: 15;
+}
+.epg-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: 24px;
+}
+.epg-left {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+.epg-heading {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 800;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--text);
+}
+.epg-summary {
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted); white-space: nowrap;
+}
+.epg-transport {
+  display: flex; align-items: center; gap: 5px; flex-shrink: 0;
+}
+.epg-keys {
+  font-family: var(--mono); font-size: 10px; color: var(--dim);
+  display: flex; align-items: center; gap: 8px; white-space: nowrap;
+}
+.epg-keys kbd {
+  font-family: var(--mono); font-size: 9.5px;
+  padding: 1px 4px; border-radius: 3px;
+  background: rgba(23, 30, 46, 0.95); border: 1px solid var(--border-hi); color: var(--text);
+}
+
+.epg-rail {
+  flex: 1 1 auto; min-height: 0;
+  display: flex; align-items: stretch; gap: 8px;
+  overflow-x: auto; overflow-y: hidden;
+  padding-bottom: 2px;
+}
+.epg-rail::-webkit-scrollbar { height: 5px; }
+.epg-rail::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 3px; }
+
+.ch-tile {
+  flex: 0 0 158px; width: 158px;
+  position: relative;
+  display: flex; flex-direction: column; justify-content: space-between;
+  padding: 7px 9px 6px; border-radius: 7px;
+  border: 1px solid var(--border);
+  background: rgba(15, 20, 32, 0.88);
+  color: var(--text);
+  cursor: pointer; user-select: none; overflow: hidden;
+  transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+}
+.ch-tile:hover { background: rgba(24, 32, 50, 0.96); border-color: var(--border-hi); }
+.ch-tile.is-tv {
+  flex: 0 0 172px; width: 172px;
+  background: linear-gradient(135deg, rgba(28, 22, 48, 0.95) 0%, rgba(15, 20, 32, 0.95) 100%);
+  border-color: rgba(167, 139, 250, 0.4);
+}
+.ch-tile.on-air {
+  border-color: rgba(16, 185, 129, 0.85);
+  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.35), 0 0 16px rgba(16, 185, 129, 0.16);
+}
+.ch-tile.selected {
+  background: rgba(26, 36, 56, 0.98);
+  border-color: var(--lego-yellow);
+  box-shadow: inset 0 0 0 1px rgba(245, 197, 24, 0.38), 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+.ch-tile.is-tv.selected {
+  border-color: var(--violet);
+  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.42), 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+.ch-tile.is-unavail { opacity: 0.72; }
+.ch-tile.is-unavail.selected { opacity: 1; }
+
+.ch-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 5px;
+}
+.ch-num {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 800; color: var(--muted);
+}
+.ch-tile.selected .ch-num { color: var(--lego-yellow); }
+.ch-tile.is-tv .ch-num { color: var(--violet); }
+.ch-pip {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-family: var(--mono); font-size: 9.5px; font-weight: 700; color: var(--muted);
+}
+.ch-pip-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--dim); display: inline-block;
+}
+.ch-pip.live { color: #34d399; }
+.ch-pip.live .ch-pip-dot { background: #34d399; box-shadow: 0 0 6px #34d399; animation: blink 1.2s infinite; }
+.ch-pip.tv-live { color: #ff7b82; }
+.ch-pip.tv-live .ch-pip-dot { background: var(--lego-red); box-shadow: 0 0 6px var(--lego-red); animation: blink 1.2s infinite; }
+.ch-pip.ready { color: #6ee7b7; }
+.ch-pip.ready .ch-pip-dot { background: var(--lego-green); }
+.ch-pip.missing { color: #fcd34d; }
+.ch-pip.missing .ch-pip-dot { background: var(--amber); }
+.ch-pip.error { color: #fca5a5; }
+.ch-pip.error .ch-pip-dot { background: var(--lego-red); }
+
+.ch-name {
+  font-size: 12px; font-weight: 700; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  margin-top: 2px;
+}
+.ch-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  font-family: var(--mono); font-size: 9.5px; color: var(--muted);
+  margin-top: 2px;
+}
+.ch-foot-right { display: inline-flex; align-items: center; gap: 4px; }
+.ch-audio-warn { color: var(--amber); font-weight: 800; }
+.ch-play-mini {
+  appearance: none; border: 1px solid rgba(245, 197, 24, 0.55);
+  background: rgba(245, 197, 24, 0.14); color: var(--lego-yellow);
+  font-family: var(--mono); font-size: 9px; font-weight: 800;
+  padding: 0 5px; border-radius: 3px; cursor: pointer; line-height: 15px;
+}
+.ch-play-mini:hover { background: var(--lego-yellow); color: #090c12; }
+
+.ch-bar {
+  height: 3px; border-radius: 2px; background: rgba(148, 163, 184, 0.14);
+  overflow: hidden; margin-top: 4px;
+}
+.ch-bar-fill { height: 100%; border-radius: 2px; width: 100%; }
+.ch-bar-fill.ready { background: var(--lego-green); }
+.ch-bar-fill.missing { background: var(--amber); width: 35%; }
+.ch-bar-fill.error { background: var(--lego-red); }
+.ch-bar-fill.tv { background: linear-gradient(90deg, var(--lego-red), var(--lego-yellow), var(--violet)); }
 
 /* Toast */
 .toast {
-  position: fixed; top: 58px; left: 50%; transform: translateX(-50%);
+  position: fixed; top: 62px; left: 50%; transform: translateX(-50%);
   background: #1a2234; border: 1px solid var(--lego-yellow); color: var(--text);
   font-family: var(--mono); font-size: 11.5px; padding: 6px 13px; border-radius: 6px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
@@ -438,153 +789,246 @@ html, body {
 }
 .toast.show { opacity: 1; }
 
-@media (max-width: 820px) {
-  .up-next, .chip.hide-sm { display: none; }
-  .stage-area { padding: 52px 8px 92px; }
+@media (max-width: 1120px) {
+  .epg-keys, .chip.hide-sm { display: none; }
+}
+@media (max-width: 900px) {
+  .control-deck { flex: 0 0 286px; width: 286px; }
+  .vol-slider { display: none; }
+}
+@media (max-width: 720px) {
+  .workspace { flex-direction: column; }
+  .control-deck {
+    width: 100%; flex: 0 0 230px;
+    border-left: none; border-top: 1px solid var(--border);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tv-bug-dot, .mode-pill .dot, .ch-pip-dot { animation: none; }
 }
 </style>
 </head>
 <body>
 <div class="tv-root" id="tvRoot">
   <!-- Top Broadcast Bar -->
-  <header class="hud-bar top-bar" id="topBar">
-    <div class="brand">
-      <span class="brand-bricks"><i></i><i></i><i></i></span>
-      <span>LEGO TV</span>
+  <header class="top-bar" id="topBar">
+    <div class="brand" id="brandLogo" aria-label="LEGO LEGACY TV">
+      <pre class="ascii-logo"><span class="logo-stud"> ▄▄  ▄▄  ▄▄  ▄▄ </span>  <span class="logo-legacy">█   █▀▀ █▀▀ ▄▀█ █▀▀ █ █</span>
+<span class="logo-brick-face">█     <span class="logo-lego">LEGO</span>     █</span>  <span class="logo-legacy">█   █▀▀ █ █ █▀█ █   ▀█▀</span>
+<span class="logo-brick-rim">▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀</span>  <span class="logo-legacy">▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀ ▀▀▀  ▀ </span></pre>
+      <span class="tv-bug" title="LEGO TV Live Broadcast"><i class="tv-bug-dot"></i>TV</span>
     </div>
+
     <span class="mode-pill mode-script" id="modePill"><span class="dot"></span><span id="modeLabel">SCRIPT</span></span>
     <span class="chip wasm-ok" id="wasmChip" title="Rust-to-WASM decoder telemetry">WASM • boot…</span>
     <span class="chip warn hide-sm" id="streamChip"><span class="sdot"></span><span id="streamLabel">STREAM</span></span>
-    <div class="spacer"></div>
-    <button class="btn" id="btnGuide" title="Toggle Channel Guide (G)">Guide</button>
-    <button class="btn" id="btnAgentPanel" title="Toggle Live Agent Panel (A)">Agent</button>
-    <button class="btn active" id="btnReticle" title="Toggle Pointer Reticle">Reticle</button>
-    <button class="btn" id="btnPinHud" title="Pin Broadcast HUD visible">Pin HUD</button>
-    <button class="btn" id="btnFullscreen" title="Toggle Fullscreen (F)">Fullscreen</button>
-  </header>
-
-  <!-- Main Stage -->
-  <main class="stage-area" id="stageArea">
-    <div class="viewport" id="viewport">
-      <canvas id="stage" width="640" height="480" tabindex="0"></canvas>
-      <canvas id="overlay" width="640" height="480"></canvas>
-      <div class="stage-banner" id="stageBanner">HUMAN CONTROL — Click or type on stage · Esc to release · Ctrl+Esc sends Esc to game</div>
-      <div class="input-strip" id="inputStrip"></div>
-      <div class="tuning-overlay visible" id="tuningOverlay">
-        <div class="tuning-bars"><span></span><span></span><span></span><span></span></div>
-        <div class="tuning-title" id="tuningTitle">TUNING LEGO TV…</div>
-        <div class="tuning-sub" id="tuningSub">Waiting for video keyframe</div>
-      </div>
-    </div>
-  </main>
-
-  <!-- Human Mode Compact Controls Strip -->
-  <div class="human-strip" id="humanStrip">
-    <button class="btn sm green" id="btnPauseResume">Pause</button>
-    <div class="sep"></div>
-    <button class="btn sm pace-btn" data-pace="0.5">0.5×</button>
-    <button class="btn sm pace-btn" data-pace="1">1×</button>
-    <button class="btn sm pace-btn" data-pace="2">2×</button>
-    <div class="sep"></div>
-    <button class="btn sm" id="btnSendEsc" title="Send Escape key to guest game (Ctrl+Esc)">Send Esc</button>
-    <span class="coord-chip" id="coordReadout">640×480</span>
-  </div>
-
-  <!-- Left Drawer: Channel Guide -->
-  <aside class="drawer drawer-left" id="guideDrawer">
-    <div class="drawer-hdr">
-      <span>Channel Guide</span>
-      <div style="display:flex;gap:5px">
-        <button class="btn sm" id="btnRefreshPlaylist" title="Scan disk for newly added routes">Refresh Routes</button>
-        <button class="btn sm" id="btnCloseGuide">✕</button>
-      </div>
-    </div>
-    <div class="drawer-body">
-      <div class="section-lbl"><span>Launch Direct (No Script)</span><span id="runnableCount">0 titles</span></div>
-      <div class="title-launch-list" id="titleLaunchList"></div>
-
-      <div class="section-lbl" style="margin-top:4px"><span>Discovered Routes (Longest First)</span><span id="routeCount">0 routes</span></div>
-      <ul class="route-list" id="routeList"></ul>
-    </div>
-  </aside>
-
-  <!-- Right Drawer: Live Agent Panel -->
-  <aside class="drawer drawer-right" id="agentDrawer">
-    <div class="drawer-hdr">
-      <span>Live Agent</span>
-      <div style="display:flex;gap:5px">
-        <button class="btn sm danger" id="btnReleaseAgent" style="display:none">Release Agent</button>
-        <button class="btn sm" id="btnCloseAgent">✕</button>
-      </div>
-    </div>
-    <div class="drawer-body">
-      <div class="agent-card">
-        <div class="section-lbl"><span>Goal &amp; Subgoals</span><span id="agentOwnerBadge">idle</span></div>
-        <div class="goal-text" id="goalText"><span class="muted">No active agent goal reported.</span></div>
-        <ul class="subgoals" id="subgoalList"></ul>
-      </div>
-
-      <div class="agent-card">
-        <div class="section-lbl"><span>Thought &amp; Commentary</span></div>
-        <div class="thought-box" id="thoughtBox"><span class="muted">Waiting for live agent telemetry…</span></div>
-        <div class="commentary-box" id="commentaryBox"></div>
-      </div>
-
-      <div class="agent-card">
-        <div class="section-lbl">
-          <span>Coach Hint</span>
-          <button class="btn sm" id="btnClearHint">Clear</button>
-        </div>
-        <form class="hint-form" id="hintForm">
-          <input class="hint-input" id="hintInput" type="text" placeholder="Nudge the live agent (posts user_hint)…" autocomplete="off">
-          <button class="btn sm active" type="submit">Send</button>
-        </form>
-        <div class="hint-active" id="activeHint"></div>
-      </div>
-
-      <div class="agent-card">
-        <div class="section-lbl"><span>Action Feed</span><span id="agentQueued">queued: 0</span></div>
-        <ul class="feed" id="actionFeed"></ul>
-      </div>
-    </div>
-  </aside>
-
-  <!-- Bottom Broadcast Bar -->
-  <footer class="hud-bar bottom-bar" id="bottomBar">
-    <div class="now-playing">
-      <div class="np-top">
-        <span class="np-title" id="npTitle">Connecting…</span>
-        <span class="np-route" id="npRoute"></span>
-      </div>
-      <div class="np-meta">
-        <span id="npFlip">flip —</span>
-        <span id="npClock">00:00</span>
-        <span id="npPace">1.0×</span>
-        <span id="npSource"></span>
-      </div>
-      <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
-    </div>
-
-    <div class="up-next" id="upNextBox" title="Click to advance to Up Next">
-      <span class="up-next-lbl">Up Next</span>
-      <span class="up-next-val" id="upNextVal">—</span>
-    </div>
-
-    <div class="controls-cluster">
-      <button class="btn" id="btnPrev" title="Previous Channel">◀ Prev</button>
-      <button class="btn" id="btnNext" title="Next Channel">Next ▶</button>
-      <button class="btn" id="btnShuffle" title="Toggle Shuffle">Shuffle</button>
-      <button class="btn" id="btnPinShow" title="Pin current show (pause channel cycling)">Pin Show</button>
-    </div>
 
     <div class="spacer"></div>
 
     <div class="audio-cluster">
-      <button class="btn" id="btnSound" title="Toggle Live PCM Audio (/api/audio)">🔇 Sound OFF</button>
-      <input class="vol-slider" id="volSlider" type="range" min="0" max="100" value="80" title="Volume">
+      <span class="chip host-audio" id="hostAudioBadge" title="Host speakers active via --local-audio (browser WebAudio muted to prevent echo)">🔊 Host Audio</span>
+      <button class="btn" id="btnSound" title="Click or press M for sound">🔇 Click / M for Sound</button>
+      <input class="vol-slider" id="volSlider" type="range" min="0" max="100" value="80" title="Browser WebAudio Volume">
     </div>
 
-    <button class="btn takeover" id="btnTakeover">Take Over</button>
+    <div class="top-controls">
+      <button class="btn" id="btnGuide" title="Play &amp; Routes Deck (G)">Guide</button>
+      <button class="btn" id="btnAgentPanel" title="Live Agent Tab (A)">Agent</button>
+      <button class="btn" id="btnCrt" title="Toggle CRT Scanlines">CRT</button>
+      <button class="btn active" id="btnReticle" title="Toggle Pointer Reticle">Reticle</button>
+      <button class="btn" id="btnPinHud" title="Toggle Theater Mode (hide/show side &amp; channel docks)">Dock</button>
+      <button class="btn" id="btnFullscreen" title="Toggle Fullscreen (F)">Fullscreen</button>
+    </div>
+  </header>
+
+  <!-- Center Workspace: 4:3 Theater Stage + Docked Right Control Deck -->
+  <div class="workspace">
+    <main class="stage-area" id="stageArea">
+      <div class="viewport" id="viewport">
+        <canvas id="stage" width="640" height="480" tabindex="0"></canvas>
+        <canvas id="overlay" width="640" height="480"></canvas>
+        <div class="crt-layer" id="crtLayer"></div>
+        <div class="stage-banner" id="stageBanner">HUMAN CONTROL — Click or type on stage · Esc to release · Ctrl+Esc sends Esc to game</div>
+        <div class="input-strip" id="inputStrip"></div>
+        <div class="tuning-overlay visible" id="tuningOverlay">
+          <div class="tuning-bars"><span></span><span></span><span></span><span></span></div>
+          <div class="tuning-title" id="tuningTitle">TUNING LEGO TV…</div>
+          <div class="tuning-sub" id="tuningSub">Waiting for video keyframe</div>
+        </div>
+        <div class="signal-card" id="signalCard">
+          <div class="signal-panel">
+            <div class="smpte-strip"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="signal-body">
+              <span class="signal-tag" id="signalTag">NO SIGNAL</span>
+              <div class="signal-title" id="signalTitle">No discs ripped yet — bring your own disc</div>
+              <div class="signal-reason" id="signalReason">Place your retail CD-ROM .iso images under game-data/ to start playing.</div>
+              <div class="signal-path" id="signalPath">game-data/&lt;disc&gt;/&lt;pressing&gt;/&lt;pressing&gt;.iso</div>
+              <div class="signal-actions">
+                <button class="btn active" id="signalActionBtn">↻ Rescan Discs</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Docked Right Control Deck -->
+    <aside class="control-deck" id="controlDeck">
+      <div class="deck-tabs">
+        <button class="deck-tab active" id="tabPlayRoutes">Play &amp; Routes</button>
+        <button class="deck-tab agent-tab" id="tabLiveAgent"><span class="agent-tab-dot"></span>Live Agent</button>
+      </div>
+
+      <!-- Tab 1: Play & Routes (preserves #guideDrawer) -->
+      <section class="deck-pane open" id="guideDrawer">
+        <div class="deck-scroll">
+          <div class="deck-kicker">
+            <span id="deckChannelBadge">CH 00 · LEGO TV</span>
+            <div style="display:flex;align-items:center;gap:5px">
+              <span class="status-tag tv" id="deckStatusTag">LIVE</span>
+              <button class="btn xs" id="btnCloseGuide" title="Toggle Theater Mode">✕</button>
+            </div>
+          </div>
+
+          <div class="np-card">
+            <span class="np-title" id="npTitle">Connecting…</span>
+            <span class="np-route" id="npRoute"></span>
+            <div class="np-meta">
+              <span id="npFlip">flip —</span>
+              <span id="npClock">00:00</span>
+              <span id="npPace">1.0×</span>
+              <span id="npSource"></span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+
+            <div class="deck-meta-box" id="deckMetaBox">
+              <div class="meta-row">
+                <span class="meta-k">Pressing</span>
+                <span class="meta-v" id="deckPressing">—</span>
+              </div>
+              <div class="audio-notes" id="deckAudioNotes"></div>
+              <div class="deck-diag" id="deckDiagBox"></div>
+            </div>
+
+            <div class="up-next" id="upNextBox" title="Click to advance to Up Next">
+              <span class="up-next-lbl">Up Next</span>
+              <span class="up-next-val" id="upNextVal">—</span>
+            </div>
+          </div>
+
+          <!-- Primary Action Stack -->
+          <div class="action-stack">
+            <button class="btn takeover btn-play-free" id="btnPlayFree" title="Launch fresh in Human Free Play with persistent saves">
+              <span>▶ Play Now (Free Play)</span>
+              <span class="btn-play-hint">SAVES ON</span>
+            </button>
+            <div class="action-row-2">
+              <button class="btn takeover" id="btnTakeover">Take Over</button>
+              <button class="btn violet" id="btnAgentStage" title="Boot selected title on Live Agent Stage">Agent Stage</button>
+            </div>
+
+            <!-- Inline Docked Human Controls -->
+            <div class="human-strip" id="humanStrip">
+              <div class="human-strip-row">
+                <button class="btn sm green" id="btnPauseResume">Pause</button>
+                <div class="sep"></div>
+                <button class="btn sm pace-btn" data-pace="0.5">0.5×</button>
+                <button class="btn sm pace-btn" data-pace="1">1×</button>
+                <button class="btn sm pace-btn" data-pace="2">2×</button>
+              </div>
+              <div class="human-strip-row">
+                <button class="btn sm" id="btnSendEsc" title="Send Escape key to guest game (Ctrl+Esc)">Send Esc</button>
+                <span class="coord-chip" id="coordReadout">640×480</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Route Reel -->
+          <div class="section-lbl">
+            <span>Routes (<span id="routeCount">0 routes</span>)</span>
+            <div class="section-actions">
+              <button class="btn xs" id="btnRouteScope" title="Toggle routes for selected title vs all titles">All</button>
+              <button class="btn xs" id="btnRefreshPlaylist" title="Scan disk for newly added routes">↻ Refresh</button>
+            </div>
+          </div>
+          <ul class="route-list" id="routeList"></ul>
+
+          <!-- Quick Launch Roster -->
+          <div class="section-lbl" style="margin-top:2px">
+            <span>Ready Titles</span>
+            <span id="runnableCount">0 ready</span>
+          </div>
+          <div class="title-launch-list" id="titleLaunchList"></div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Live Agent (preserves #agentDrawer) -->
+      <section class="deck-pane" id="agentDrawer">
+        <div class="agent-hdr">
+          <span>Live Agent</span>
+          <div style="display:flex;gap:5px">
+            <button class="btn sm danger" id="btnReleaseAgent" style="display:none">Release Agent</button>
+            <button class="btn xs" id="btnCloseAgent" title="Back to Play &amp; Routes">✕</button>
+          </div>
+        </div>
+        <div class="deck-scroll">
+          <div class="agent-card">
+            <div class="section-lbl"><span>Goal &amp; Subgoals</span><span id="agentOwnerBadge">idle</span></div>
+            <div class="goal-text" id="goalText"><span class="muted">No active agent goal reported.</span></div>
+            <ul class="subgoals" id="subgoalList"></ul>
+          </div>
+
+          <div class="agent-card">
+            <div class="section-lbl"><span>Thought &amp; Commentary</span></div>
+            <div class="thought-box" id="thoughtBox"><span class="muted">Waiting for live agent telemetry…</span></div>
+            <div class="commentary-box" id="commentaryBox"></div>
+          </div>
+
+          <div class="agent-card">
+            <div class="section-lbl">
+              <span>Coach Hint</span>
+              <button class="btn sm" id="btnClearHint">Clear</button>
+            </div>
+            <form class="hint-form" id="hintForm">
+              <input class="hint-input" id="hintInput" type="text" placeholder="Nudge the live agent (posts user_hint)…" autocomplete="off">
+              <button class="btn sm active" type="submit">Send</button>
+            </form>
+            <div class="hint-active" id="activeHint"></div>
+          </div>
+
+          <div class="agent-card">
+            <div class="section-lbl"><span>Action Feed</span><span id="agentQueued">queued: 0</span></div>
+            <ul class="feed" id="actionFeed"></ul>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Bottom Horizontal EPG Channel Rail -->
+  <footer class="epg-bar" id="epgBar">
+    <div class="epg-header">
+      <div class="epg-left">
+        <span class="epg-heading">EPG Channels</span>
+        <span class="epg-summary" id="epgSummary">0/9 titles · 0 routes</span>
+      </div>
+      <div class="epg-transport">
+        <button class="btn xs" id="btnPrev" title="Previous Route ([ or Left)">◀ Prev</button>
+        <button class="btn xs" id="btnNext" title="Next Route (] or Right)">Next ▶</button>
+        <button class="btn xs" id="btnShuffle" title="Toggle Shuffle">Shuffle</button>
+        <button class="btn xs" id="btnPinShow" title="Pin current show (pause channel cycling)">Pin Show</button>
+      </div>
+      <div class="epg-keys">
+        <span><kbd>0</kbd> TV</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Tune</span>
+        <span><kbd>[</kbd><kbd>]</kbd> Route</span>
+        <span><kbd>G</kbd> Guide</span>
+        <span><kbd>A</kbd> Agent</span>
+        <span><kbd>M</kbd> Sound</span>
+        <span><kbd>F</kbd> Full</span>
+      </div>
+    </div>
+    <div class="epg-rail" id="epgRail"></div>
   </footer>
 </div>
 <div class="toast" id="toast"></div>
@@ -592,6 +1036,19 @@ html, body {
 <script>
 (() => {
   'use strict';
+
+  // Static 9-title catalog fallback matching crates/catalog/src/lib.rs (order 1..9)
+  const CATALOG_FALLBACK = [
+    { index: 1, key: 'lego-rock-raiders', short_key: 'rock-raiders', name: 'LEGO Rock Raiders', pressing: 'usa-1999', expected_path: 'game-data/rock-raiders/usa-1999/usa-1999.iso' },
+    { index: 2, key: 'hotwheels-stunt-track-driver', short_key: 'hotwheels-stunt-track-driver', name: 'Hot Wheels Stunt Track Driver', pressing: 'usa-1998', expected_path: 'game-data/hotwheels-stunt-track-driver/usa-1998/usa-1998.iso' },
+    { index: 3, key: 'lego-alpha-team', short_key: 'alpha-team', name: 'LEGO Alpha Team', pressing: 'usa-2000', expected_path: 'game-data/alpha-team/usa-2000/usa-2000.iso' },
+    { index: 4, key: 'lego-island', short_key: 'island', name: 'LEGO Island', pressing: 'usa-1.1', expected_path: 'game-data/lego-island/usa-1.1/usa-1.1.iso' },
+    { index: 5, key: 'lego-chess', short_key: 'chess', name: 'LEGO Chess', pressing: 'usa-1998', expected_path: 'game-data/lego-chess/usa-1998/usa-1998.iso' },
+    { index: 6, key: 'lego-racers', short_key: 'racers', name: 'LEGO Racers', pressing: 'usa-1999', expected_path: 'game-data/lego-racers/usa-1999/usa-1999.iso' },
+    { index: 7, key: 'legoland', short_key: 'legoland', name: 'LEGOLAND', pressing: 'usa-2000', expected_path: 'game-data/legoland/usa-2000/usa-2000.iso' },
+    { index: 8, key: 'lego-island-2', short_key: 'island-2', name: 'LEGO Island 2', pressing: 'usa-2001', expected_path: 'game-data/lego-island-2/usa-2001/usa-2001.iso' },
+    { index: 9, key: 'lego-stunt-rally', short_key: 'stunt-rally', name: 'LEGO Stunt Rally', pressing: 'usa-2000', expected_path: 'game-data/lego-stunt-rally/usa-2000/usa-2000.iso' }
+  ];
 
   // DirectInput scancode -> compact keycap label
   const DIK_NAMES = {
@@ -629,7 +1086,14 @@ html, body {
   }
   for (let f = 1; f <= 12; f++) CODE_TO_ROUTE_KEY['F' + f] = 'F' + f;
 
-  // DOM refs
+  function safeStorageGet(key) {
+    try { return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null; } catch (_) { return null; }
+  }
+  function safeStorageSet(key, val) {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem(key, val); } catch (_) {}
+  }
+
+  // DOM refs (all 61 legacy IDs + docked deck & EPG IDs)
   const tvRoot = document.getElementById('tvRoot');
   const stageArea = document.getElementById('stageArea');
   const viewport = document.getElementById('viewport');
@@ -675,6 +1139,28 @@ html, body {
   const coordReadout = document.getElementById('coordReadout');
   const btnReleaseAgent = document.getElementById('btnReleaseAgent');
   const toastEl = document.getElementById('toast');
+
+  // Docked Broadcast Deck & EPG refs (null-guarded everywhere)
+  const btnCrt = document.getElementById('btnCrt');
+  const hostAudioBadge = document.getElementById('hostAudioBadge');
+  const tabPlayRoutes = document.getElementById('tabPlayRoutes');
+  const tabLiveAgent = document.getElementById('tabLiveAgent');
+  const deckChannelBadge = document.getElementById('deckChannelBadge');
+  const deckStatusTag = document.getElementById('deckStatusTag');
+  const deckPressing = document.getElementById('deckPressing');
+  const deckAudioNotes = document.getElementById('deckAudioNotes');
+  const deckDiagBox = document.getElementById('deckDiagBox');
+  const btnPlayFree = document.getElementById('btnPlayFree');
+  const btnAgentStage = document.getElementById('btnAgentStage');
+  const btnRouteScope = document.getElementById('btnRouteScope');
+  const epgSummary = document.getElementById('epgSummary');
+  const epgRail = document.getElementById('epgRail');
+  const signalCard = document.getElementById('signalCard');
+  const signalTag = document.getElementById('signalTag');
+  const signalTitle = document.getElementById('signalTitle');
+  const signalReason = document.getElementById('signalReason');
+  const signalPath = document.getElementById('signalPath');
+  const signalActionBtn = document.getElementById('signalActionBtn');
 
   // WASM exports, WebGPU primary renderer, and 2D Canvas zero-copy ImageData fallback
   let wasm = null;
@@ -723,14 +1209,20 @@ html, body {
     '}'
   ].join('\n');
 
-  // TV & child state
+  // TV, Deck, EPG & Child state
   let tvStatus = null;
   let tvPlaylist = null;
+  let tvRoster = [];
   let childStatus = null;
   let currentGeneration = -1;
   let tvMode = 'script'; // 'script' | 'agent' | 'human'
   let agentClaimed = false;
   let agentDismissedGen = -1;
+  let activeDeckTab = 'play'; // 'play' | 'agent'
+  let theaterMode = false;
+  let crtEnabled = safeStorageGet('ll_tv_crt') === '1';
+  let routeFilterScope = 'all'; // 'all' | 'title'
+  let inspectedTitleKey = null; // null = follow active/CH 00; string = inspected catalog key
   let frameW = 640;
   let frameH = 480;
   let pointerPos = [320, 240];
@@ -738,8 +1230,6 @@ html, body {
   let cursorVisible = true;
   let wsPointerLocked = false;
   let showReticle = true;
-  let hudPinned = false;
-  let hudIdleTimer = null;
   let mouseMode = { is_relative: false, click_requires_poll_release: false };
   let escapeQuits = false;
   let heldKeys = [];
@@ -748,8 +1238,11 @@ html, body {
   let lastMoveSent = 0;
   let moveTimer = null;
   let pendingMove = null;
-  let actQueue = Promise.resolve();
+  let metaRetryTimer = null;
+  const pendingActs = [];
+  let actInFlight = false;
   let ripples = [];
+  let overlayRafId = 0;
   let lastFeedSeq = 0;
 
   // Toast helper
@@ -766,6 +1259,10 @@ html, body {
     const m = Math.floor(totalSec / 60);
     const s = totalSec % 60;
     return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
+
+  function padCh(n) {
+    return n < 10 ? ('0' + n) : String(n);
   }
 
   async function apiPost(path, body) {
@@ -803,29 +1300,46 @@ html, body {
     new ResizeObserver(fitViewport).observe(stageArea);
   }
   window.addEventListener('resize', fitViewport);
+  document.addEventListener('fullscreenchange', fitViewport);
 
-  // Ambient HUD auto-hide logic
-  function shouldKeepHudVisible() {
-    return hudPinned
-      || tvMode !== 'script'
-      || guideDrawer.classList.contains('open')
-      || agentDrawer.classList.contains('open');
+  // CRT toggle initialization
+  function syncCrtUi() {
+    viewport.classList.toggle('crt-on', crtEnabled);
+    if (btnCrt) btnCrt.classList.toggle('active', crtEnabled);
   }
-  function wakeHud() {
-    tvRoot.classList.remove('hud-hidden');
-    clearTimeout(hudIdleTimer);
-    if (!shouldKeepHudVisible()) {
-      hudIdleTimer = setTimeout(() => {
-        if (!shouldKeepHudVisible()) {
-          tvRoot.classList.add('hud-hidden');
-          fitViewport();
-        }
-      }, 3500);
-    }
+  syncCrtUi();
+  if (btnCrt) {
+    btnCrt.onclick = () => {
+      crtEnabled = !crtEnabled;
+      safeStorageSet('ll_tv_crt', crtEnabled ? '1' : '0');
+      syncCrtUi();
+    };
+  }
+
+  // Docked Right Control Deck tab switching
+  function setDeckTab(tab) {
+    activeDeckTab = tab === 'agent' ? 'agent' : 'play';
+    const isAgent = activeDeckTab === 'agent';
+    guideDrawer.classList.toggle('open', !isAgent);
+    agentDrawer.classList.toggle('open', isAgent);
+    if (tabPlayRoutes) tabPlayRoutes.classList.toggle('active', !isAgent);
+    if (tabLiveAgent) tabLiveAgent.classList.toggle('active', isAgent);
+    btnGuide.classList.toggle('active', !theaterMode && !isAgent);
+    btnAgentPanel.classList.toggle('active', !theaterMode && isAgent);
+    if (isAgent) pollChildDetails();
+  }
+
+  function setTheaterMode(on) {
+    theaterMode = Boolean(on);
+    tvRoot.classList.toggle('theater-mode', theaterMode);
+    btnPinHud.classList.toggle('active', !theaterMode);
+    btnPinHud.textContent = theaterMode ? 'Show Dock' : 'Dock';
+    btnGuide.classList.toggle('active', !theaterMode && activeDeckTab === 'play');
+    btnAgentPanel.classList.toggle('active', !theaterMode && activeDeckTab === 'agent');
     fitViewport();
   }
-  window.addEventListener('pointermove', wakeHud, { passive: true });
-  window.addEventListener('pointerdown', wakeHud, { passive: true });
+  setTheaterMode(false);
+  setDeckTab('play');
 
   // Zero-copy ImageData view bound directly to WASM linear memory
   function getWasmImageData(w, h) {
@@ -865,6 +1379,7 @@ html, body {
       overlay.width = w;
       overlay.height = h;
       fitViewport();
+      scheduleOverlayDraw();
     }
   }
 
@@ -974,7 +1489,7 @@ html, body {
         enable2dFallback();
       }
       updateWasmChipTelemetry();
-      if (wasm && hasRenderedFrame) {
+      if (wasm) {
         const w = wasm.video_frame_width();
         const h = wasm.video_frame_height();
         if (w > 0 && h > 0) presentWasmFrame(w, h);
@@ -1048,7 +1563,13 @@ html, body {
   function presentWasmFrame(w, h) {
     ensureCanvasSize(w, h);
     if (renderBackend === 'webgpu') {
-      if (!renderFrameWebGpu(w, h)) return false;
+      if (!renderFrameWebGpu(w, h)) {
+        // Recover immediately to 2D canvas so a transient WebGPU upload/draw error never freezes behind Tuning...
+        enable2dFallback();
+        updateWasmChipTelemetry();
+        if (!stageCtx) return false;
+        stageCtx.putImageData(getWasmImageData(w, h), 0, 0);
+      }
     } else if (stageCtx) {
       stageCtx.putImageData(getWasmImageData(w, h), 0, 0);
     } else {
@@ -1089,6 +1610,7 @@ html, body {
       cursorVisible = wasm.video_cursor_visible() !== 0;
       wsPointerLocked = true;
       syncCursorVisibility();
+      scheduleOverlayDraw();
     }
     updateWasmChipTelemetry();
   }
@@ -1110,9 +1632,24 @@ html, body {
     }
   }
 
+  function isZeroDiscState() {
+    if (tvStatus && tvStatus.now_playing) return false;
+    const hasRunnableStatus = tvStatus && Array.isArray(tvStatus.runnable_titles) && tvStatus.runnable_titles.length > 0;
+    const hasPlaylistStatus = tvStatus && typeof tvStatus.playlist_len === 'number' && tvStatus.playlist_len > 0;
+    const hasRunnablePl = tvPlaylist && Array.isArray(tvPlaylist.runnable_titles) && tvPlaylist.runnable_titles.length > 0;
+    const hasPlaylistPl = tvPlaylist && Array.isArray(tvPlaylist.entries) && tvPlaylist.entries.length > 0;
+    const hasReadyRoster = tvRoster.some(r => r.status === 'ready');
+    if (hasRunnableStatus || hasPlaylistStatus || hasRunnablePl || hasPlaylistPl || hasReadyRoster) return false;
+    return Boolean(
+      (tvStatus && Array.isArray(tvStatus.runnable_titles) && tvStatus.playlist_len === 0) ||
+      (tvPlaylist && Array.isArray(tvPlaylist.runnable_titles) && tvPlaylist.runnable_titles.length === 0 && tvPlaylist.entries.length === 0)
+    );
+  }
+
   // Snapshot fallback for paused Agent Stage / static title screens when no WS frame arrives
   function scheduleFallbackFrameFetch(epoch) {
     clearFallbackFrameTimer();
+    if (isZeroDiscState()) return;
     fallbackFrameTimer = setTimeout(() => {
       fallbackFrameTimer = null;
       fetchFallbackFrame(epoch);
@@ -1120,7 +1657,7 @@ html, body {
   }
 
   async function fetchFallbackFrame(epoch) {
-    if (epoch !== videoEpoch || !wasm || !tuningOverlay.classList.contains('visible')) return;
+    if (epoch !== videoEpoch || !wasm || !tuningOverlay.classList.contains('visible') || isZeroDiscState()) return;
     try {
       const res = await fetch('/api/frame.png', { cache: 'no-store' });
       if (epoch !== videoEpoch || !tuningOverlay.classList.contains('visible')) return;
@@ -1144,7 +1681,7 @@ html, body {
     } catch (_) {
       // Child may still be starting; retry below while overlay remains visible.
     }
-    if (epoch === videoEpoch && tuningOverlay.classList.contains('visible')) {
+    if (epoch === videoEpoch && tuningOverlay.classList.contains('visible') && !isZeroDiscState()) {
       scheduleFallbackFrameFetch(epoch);
     }
   }
@@ -1178,7 +1715,7 @@ html, body {
       videoEpoch++;
       wsPointerLocked = false;
       if (wasm) wasm.video_reset();
-      if (tuningOverlay.classList.contains('visible')) {
+      if (tuningOverlay.classList.contains('visible') && !isZeroDiscState()) {
         scheduleFallbackFrameFetch(videoEpoch);
       }
       setStreamChip('err', 'RETRY…');
@@ -1188,6 +1725,9 @@ html, body {
 
   // Persistent Audio WebSocket + WebAudio Scheduler (/api/audio)
   let soundEnabled = false;
+  let serverLocalAudio = false;
+  let receivedStatusOnce = false;
+  let userTouchedSound = safeStorageGet('ll_tv_muted') === '1';
   let audioCtx = null;
   let gainNode = null;
   let audioWs = null;
@@ -1195,32 +1735,94 @@ html, body {
   let nextAudioTime = 0;
   const activeAudioSources = new Set();
 
-  const savedVol = localStorage.getItem('ll_tv_vol');
+  const savedVol = safeStorageGet('ll_tv_vol');
   if (savedVol !== null) volSlider.value = savedVol;
 
   function getSliderVolume() {
     return Math.max(0, Math.min(1, (parseFloat(volSlider.value) || 0) / 100));
   }
 
+  function updateSoundUi() {
+    if (hostAudioBadge) {
+      hostAudioBadge.classList.toggle('visible', serverLocalAudio);
+    }
+    if (soundEnabled) {
+      btnSound.textContent = '🔊 Sound ON';
+      btnSound.title = 'Mute browser WebAudio (M)';
+      btnSound.classList.add('green');
+      btnSound.classList.remove('amber');
+    } else if (serverLocalAudio) {
+      btnSound.textContent = '🔇 WebAudio OFF';
+      btnSound.title = 'Host Audio active (--local-audio). Click or press M to also stream in browser.';
+      btnSound.classList.remove('green', 'amber');
+    } else if (!userTouchedSound) {
+      btnSound.textContent = '🔇 Click / M for Sound';
+      btnSound.title = 'Click or press M for sound';
+      btnSound.classList.remove('green');
+      btnSound.classList.add('amber');
+    } else {
+      btnSound.textContent = '🔇 Sound OFF';
+      btnSound.title = 'Click or press M for sound';
+      btnSound.classList.remove('green', 'amber');
+    }
+  }
+  updateSoundUi();
+
   function applyVolume() {
     if (!soundEnabled || !gainNode || !audioCtx) return;
-    gainNode.gain.setTargetAtTime(getSliderVolume(), audioCtx.currentTime, 0.015);
+    try {
+      gainNode.gain.setTargetAtTime(getSliderVolume(), audioCtx.currentTime, 0.015);
+    } catch (_) {
+      try { gainNode.gain.value = getSliderVolume(); } catch (_) {}
+    }
   }
   volSlider.addEventListener('input', () => {
-    localStorage.setItem('ll_tv_vol', volSlider.value);
+    safeStorageSet('ll_tv_vol', volSlider.value);
     applyVolume();
   });
 
-  function stopActiveAudioSources() {
-    for (const src of activeAudioSources) {
+  function stopActiveAudioSources(restoreGainAfterRamp) {
+    const sources = Array.from(activeAudioSources);
+    activeAudioSources.clear();
+    if (sources.length === 0) return;
+
+    const canRamp = Boolean(
+      gainNode && audioCtx && gainNode.gain &&
+      typeof gainNode.gain.linearRampToValueAtTime === 'function' &&
+      typeof gainNode.gain.setValueAtTime === 'function'
+    );
+    if (canRamp) {
+      const now = audioCtx.currentTime || 0;
+      const rampEnd = now + 0.008;
+      try {
+        if (typeof gainNode.gain.cancelScheduledValues === 'function') {
+          gainNode.gain.cancelScheduledValues(now);
+        }
+        const curVal = typeof gainNode.gain.value === 'number' ? gainNode.gain.value : getSliderVolume();
+        gainNode.gain.setValueAtTime(curVal, now);
+        gainNode.gain.linearRampToValueAtTime(0.0001, rampEnd);
+        if (restoreGainAfterRamp && soundEnabled) {
+          gainNode.gain.setValueAtTime(0.0001, rampEnd + 0.002);
+          gainNode.gain.linearRampToValueAtTime(getSliderVolume(), rampEnd + 0.012);
+        }
+      } catch (_) {}
+      for (const src of sources) {
+        try { src.onended = () => { try { src.disconnect(); } catch (_) {} }; src.stop(rampEnd + 0.001); } catch (_) {
+          try { src.stop(); } catch (_) {}
+          try { src.disconnect(); } catch (_) {}
+        }
+      }
+      return;
+    }
+
+    for (const src of sources) {
       try { src.onended = null; src.stop(); } catch (_) {}
       try { src.disconnect(); } catch (_) {}
     }
-    activeAudioSources.clear();
   }
 
-  function resetAudioPlayback() {
-    stopActiveAudioSources();
+  function resetAudioPlayback(restoreGain) {
+    stopActiveAudioSources(Boolean(restoreGain));
     if (wasm) wasm.audio_reset();
     nextAudioTime = 0;
   }
@@ -1254,7 +1856,7 @@ html, body {
     const TARGET_LEAD = 0.06;
     const MAX_LEAD = 0.28;
     if (discontinuity || nextAudioTime > now + MAX_LEAD) {
-      stopActiveAudioSources();
+      stopActiveAudioSources(true);
       nextAudioTime = now + TARGET_LEAD;
     } else if (nextAudioTime < now + 0.005) {
       nextAudioTime = now + TARGET_LEAD;
@@ -1293,22 +1895,25 @@ html, body {
     ws.onclose = () => {
       if (audioWs !== ws) return;
       audioWs = null;
+      resetAudioPlayback(true);
       if (soundEnabled) audioRetryTimer = setTimeout(connectAudioWs, 1000);
     };
   }
 
-  async function setSoundEnabled(enable) {
+  async function setSoundEnabled(enable, isUserExplicit) {
+    if (isUserExplicit) {
+      userTouchedSound = true;
+      safeStorageSet('ll_tv_muted', enable ? '0' : '1');
+    }
     soundEnabled = enable;
-    btnSound.textContent = enable ? '🔊 Sound ON' : '🔇 Sound OFF';
-    btnSound.classList.toggle('green', enable);
+    updateSoundUi();
     if (enable) {
       if (!audioCtx) {
         const Ctx = window.AudioContext || window.webkitAudioContext;
         if (!Ctx) {
-          showToast('WebAudio unsupported in this browser');
+          if (isUserExplicit) showToast('WebAudio unsupported in this browser');
           soundEnabled = false;
-          btnSound.textContent = '🔇 Sound OFF';
-          btnSound.classList.remove('green');
+          updateSoundUi();
           return;
         }
         audioCtx = new Ctx();
@@ -1316,36 +1921,428 @@ html, body {
         gainNode.gain.value = getSliderVolume();
         gainNode.connect(audioCtx.destination);
       } else {
-        gainNode.gain.cancelScheduledValues(audioCtx.currentTime);
-        gainNode.gain.setValueAtTime(getSliderVolume(), audioCtx.currentTime);
+        try {
+          gainNode.gain.cancelScheduledValues(audioCtx.currentTime);
+          gainNode.gain.setValueAtTime(getSliderVolume(), audioCtx.currentTime);
+        } catch (_) {}
       }
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume().catch(() => {});
       }
       if (!soundEnabled) return;
-      resetAudioPlayback();
+      resetAudioPlayback(true);
       connectAudioWs();
     } else {
       disconnectAudioWs();
-      resetAudioPlayback();
-      if (gainNode && audioCtx) {
-        gainNode.gain.cancelScheduledValues(audioCtx.currentTime);
-        gainNode.gain.value = 0;
-      }
+      resetAudioPlayback(false);
     }
   }
-  btnSound.onclick = () => setSoundEnabled(!soundEnabled);
+  btnSound.onclick = () => setSoundEnabled(!soundEnabled, true);
+
+  function maybeAutoUnlockSound() {
+    if (!receivedStatusOnce || serverLocalAudio || userTouchedSound || soundEnabled) return;
+    if (!(window.AudioContext || window.webkitAudioContext)) return;
+    userTouchedSound = true;
+    setSoundEnabled(true, false);
+  }
+  window.addEventListener('pointerdown', maybeAutoUnlockSound, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && soundEnabled) {
-      resetAudioPlayback();
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
+    if (!document.hidden) {
+      scheduleOverlayDraw();
+      if (soundEnabled) {
+        resetAudioPlayback(true);
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
       }
     }
   });
 
-  // SSE /api/tv/events + Playlist & Child Status Synchronization
+  // Roster & Title Name helpers (never show raw slugs!)
+  function buildEffectiveRoster() {
+    if (Array.isArray(tvRoster) && tvRoster.length > 0) return tvRoster;
+    const runnableSet = new Set(
+      (tvPlaylist && Array.isArray(tvPlaylist.runnable_titles) ? tvPlaylist.runnable_titles : [])
+        .concat(tvStatus && Array.isArray(tvStatus.runnable_titles) ? tvStatus.runnable_titles : [])
+    );
+    const entries = tvPlaylist && Array.isArray(tvPlaylist.entries) ? tvPlaylist.entries : [];
+    return CATALOG_FALLBACK.map(base => {
+      const ready = runnableSet.has(base.key);
+      const count = entries.filter(e => e.title === base.key).length;
+      return {
+        index: base.index,
+        key: base.key,
+        short_key: base.short_key,
+        name: base.name,
+        pressing: base.pressing,
+        expected_path: base.expected_path,
+        status: ready ? 'ready' : 'missing',
+        status_detail: ready ? base.pressing : ('no rip at ' + base.expected_path),
+        binary_available: ready,
+        route_count: count,
+        audio_notes: []
+      };
+    });
+  }
+
+  function buildTitleNameMap() {
+    const map = {};
+    for (const c of CATALOG_FALLBACK) map[c.key] = c.name;
+    for (const r of tvRoster) {
+      if (r && r.key && r.name) map[r.key] = r.name;
+    }
+    if (tvPlaylist && Array.isArray(tvPlaylist.entries)) {
+      for (const e of tvPlaylist.entries) {
+        if (e.title && e.title_name) map[e.title] = e.title_name;
+      }
+    }
+    return map;
+  }
+
+  function findRosterItem(key) {
+    if (!key) return null;
+    const list = buildEffectiveRoster();
+    return list.find(r => r.key === key) || null;
+  }
+
+  function getSelectedOrActiveTitleKey() {
+    if (inspectedTitleKey) return inspectedTitleKey;
+    if (tvStatus && tvStatus.now_playing && tvStatus.now_playing.title) return tvStatus.now_playing.title;
+    const ready = buildEffectiveRoster().find(r => r.status === 'ready');
+    return ready ? ready.key : null;
+  }
+
+  // Disc Diagnostic / 0-Disc SMPTE Signal Card
+  function updateSignalCard() {
+    if (!signalCard) return;
+    const inspected = inspectedTitleKey ? findRosterItem(inspectedTitleKey) : null;
+    const hasLiveShow = Boolean(tvStatus && tvStatus.now_playing);
+
+    if (inspected && inspected.status !== 'ready') {
+      const isErr = inspected.status === 'wrapped' || inspected.status === 'mismatch' || inspected.status === 'error';
+      if (signalTag) {
+        signalTag.className = 'signal-tag' + (isErr ? ' err' : '');
+        signalTag.textContent =
+          inspected.status === 'wrapped' ? 'DRM REFUSED · SAFEDISC'
+          : inspected.status === 'mismatch' ? 'CHECKSUM MISMATCH'
+          : inspected.status === 'error' ? 'UNREADABLE DISC'
+          : 'DISC NOT RIPPED · CH ' + padCh(inspected.index);
+      }
+      if (signalTitle) signalTitle.textContent = inspected.name;
+      if (signalReason) {
+        if (inspected.status === 'missing') {
+          signalReason.textContent = 'Bring your own retail CD-ROM: rip your disc image to the path below, then click Refresh to enable playback.';
+        } else if (inspected.status === 'wrapped') {
+          signalReason.textContent = inspected.status_detail || 'Copy-protection wrapper detected. Provide an unwrapped verified retail pressing.';
+        } else {
+          signalReason.textContent = inspected.status_detail || 'Disc image could not be verified.';
+        }
+      }
+      if (signalPath) signalPath.textContent = inspected.expected_path || '';
+      if (signalActionBtn) {
+        signalActionBtn.textContent = hasLiveShow ? '◀ Return to Live Broadcast' : '↻ Rescan Discs';
+        signalActionBtn.onclick = () => {
+          if (hasLiveShow) {
+            inspectedTitleKey = null;
+            updateSignalCard();
+            renderDeckInspector();
+            renderEpgRail();
+          } else {
+            document.getElementById('btnRefreshPlaylist').click();
+          }
+        };
+      }
+      signalCard.classList.add('visible');
+      return;
+    }
+
+    if (isZeroDiscState()) {
+      clearFallbackFrameTimer();
+      tuningOverlay.classList.remove('visible');
+      if (signalTag) {
+        signalTag.className = 'signal-tag';
+        signalTag.textContent = 'NO SIGNAL · 0/9 DISCS';
+      }
+      if (signalTitle) signalTitle.textContent = 'No discs ripped yet — bring your own disc';
+      if (signalReason) {
+        signalReason.textContent = 'Select any channel CH 01–CH 09 below to view its exact game-data/ path and audio notes, rip your retail CD-ROMs, then rescan.';
+      }
+      if (signalPath) signalPath.textContent = 'game-data/<disc>/<pressing>/<pressing>.iso';
+      if (signalActionBtn) {
+        signalActionBtn.textContent = '↻ Rescan Discs';
+        signalActionBtn.onclick = () => document.getElementById('btnRefreshPlaylist').click();
+      }
+      signalCard.classList.add('visible');
+      return;
+    }
+
+    signalCard.classList.remove('visible');
+  }
+
+  // Right Control Deck Inspector (Pressing, Audio Notes, Primary Actions)
+  function renderDeckInspector() {
+    const activeNp = tvStatus && tvStatus.now_playing ? tvStatus.now_playing : null;
+    const inspected = inspectedTitleKey ? findRosterItem(inspectedTitleKey) : null;
+    const activeItem = activeNp ? findRosterItem(activeNp.title) : null;
+    const focusItem = inspected || activeItem;
+
+    if (deckChannelBadge) {
+      if (inspected) {
+        const isLive = activeNp && activeNp.title === inspected.key;
+        deckChannelBadge.textContent = 'CH ' + padCh(inspected.index) + (isLive ? ' · ON AIR' : ' · INSPECT');
+      } else if (activeItem) {
+        deckChannelBadge.textContent = 'CH ' + padCh(activeItem.index) + ' · ON AIR';
+      } else {
+        deckChannelBadge.textContent = 'CH 00 · LEGO TV';
+      }
+    }
+
+    if (deckStatusTag) {
+      if (!focusItem) {
+        deckStatusTag.className = 'status-tag ' + (isZeroDiscState() ? 'missing' : 'tv');
+        deckStatusTag.textContent = isZeroDiscState() ? '0/9 READY' : 'BROADCAST';
+      } else if (focusItem.status === 'ready') {
+        deckStatusTag.className = 'status-tag ready';
+        deckStatusTag.textContent = 'READY';
+      } else if (focusItem.status === 'missing') {
+        deckStatusTag.className = 'status-tag missing';
+        deckStatusTag.textContent = 'MISSING';
+      } else {
+        deckStatusTag.className = 'status-tag error';
+        deckStatusTag.textContent = focusItem.status.toUpperCase();
+      }
+    }
+
+    if (inspected && (!activeNp || activeNp.title !== inspected.key)) {
+      npTitle.textContent = inspected.name;
+      npRoute.textContent = inspected.status === 'ready'
+        ? (inspected.route_count + ' route' + (inspected.route_count === 1 ? '' : 's') + ' · Ready to tune')
+        : inspected.status.toUpperCase();
+    } else if (activeNp) {
+      const nameMap = buildTitleNameMap();
+      npTitle.textContent = activeNp.title_name || nameMap[activeNp.title] || activeNp.title;
+      npRoute.textContent = activeNp.route
+        ? activeNp.route
+        : (tvMode === 'agent' ? 'Agent Live' : 'Free Play');
+    } else if (isZeroDiscState()) {
+      npTitle.textContent = 'No Discs Ready';
+      npRoute.textContent = 'Rip a retail disc under game-data/';
+    } else {
+      npTitle.textContent = 'Starting…';
+      npRoute.textContent = '';
+    }
+
+    if (deckPressing) {
+      deckPressing.textContent = focusItem ? (focusItem.pressing || '—') : '—';
+    }
+
+    if (deckAudioNotes) {
+      deckAudioNotes.textContent = '';
+      const notes = focusItem && Array.isArray(focusItem.audio_notes) ? focusItem.audio_notes : [];
+      for (const note of notes) {
+        const div = document.createElement('div');
+        div.className = 'audio-note ' + (note.missing ? 'warn' : 'ok');
+        div.textContent = (note.missing ? '♪! ' : '♪ ') + note.text;
+        deckAudioNotes.appendChild(div);
+      }
+    }
+
+    if (deckDiagBox) {
+      if (focusItem && focusItem.status !== 'ready') {
+        deckDiagBox.className = 'deck-diag visible' + (focusItem.status === 'missing' ? ' missing' : '');
+        deckDiagBox.textContent = focusItem.status === 'missing'
+          ? ('Expected: ' + focusItem.expected_path)
+          : (focusItem.status_detail || ('Status: ' + focusItem.status));
+      } else {
+        deckDiagBox.className = 'deck-diag';
+        deckDiagBox.textContent = '';
+      }
+    }
+
+    const canLaunchFocus = Boolean(focusItem && focusItem.status === 'ready');
+    if (btnPlayFree) {
+      btnPlayFree.disabled = !canLaunchFocus;
+      btnPlayFree.title = canLaunchFocus
+        ? ('Launch ' + focusItem.name + ' in Human Free Play with persistent saves')
+        : 'Select a ready title to Play Now';
+    }
+    if (btnAgentStage) {
+      btnAgentStage.disabled = !canLaunchFocus;
+    }
+  }
+
+  // Bottom Horizontal EPG Channel Rail (CH 00 LEGO TV + CH 01..CH 09)
+  function renderEpgRail() {
+    if (!epgRail) return;
+    const roster = buildEffectiveRoster();
+    const entries = tvPlaylist && Array.isArray(tvPlaylist.entries) ? tvPlaylist.entries : [];
+    const readyCount = roster.filter(r => r.status === 'ready').length;
+    const totalCount = roster.length || 9;
+    const activeTitle = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.title : '';
+
+    if (epgSummary) {
+      epgSummary.textContent = readyCount + '/' + totalCount + ' titles · ' + entries.length + ' routes';
+    }
+
+    epgRail.textContent = '';
+
+    // CH 00 · LEGO TV pinned first
+    const tvTile = document.createElement('div');
+    const tvSelected = inspectedTitleKey === null;
+    tvTile.id = 'epgCh00';
+    tvTile.className = 'ch-tile is-tv' + (tvSelected ? ' selected' : '') + (activeTitle && tvMode === 'script' ? ' on-air' : '');
+
+    const tvTop = document.createElement('div');
+    tvTop.className = 'ch-top';
+    const tvNum = document.createElement('span');
+    tvNum.className = 'ch-num';
+    tvNum.textContent = 'CH 00';
+    const tvPip = document.createElement('span');
+    tvPip.className = 'ch-pip ' + (readyCount > 0 ? 'tv-live' : 'missing');
+    const tvDot = document.createElement('span');
+    tvDot.className = 'ch-pip-dot';
+    const tvPipTxt = document.createElement('span');
+    tvPipTxt.textContent = readyCount > 0 ? (tvMode === 'script' ? 'AUTO' : tvMode.toUpperCase()) : 'IDLE';
+    tvPip.append(tvDot, tvPipTxt);
+    tvTop.append(tvNum, tvPip);
+
+    const tvName = document.createElement('div');
+    tvName.className = 'ch-name';
+    tvName.textContent = 'LEGO TV';
+
+    const tvFoot = document.createElement('div');
+    tvFoot.className = 'ch-foot';
+    const tvMeta = document.createElement('span');
+    tvMeta.textContent = readyCount + '/' + totalCount + ' titles · ' + entries.length + 'r';
+    tvFoot.appendChild(tvMeta);
+
+    const tvBar = document.createElement('div');
+    tvBar.className = 'ch-bar';
+    const tvBarFill = document.createElement('div');
+    tvBarFill.className = 'ch-bar-fill tv';
+    tvBar.appendChild(tvBarFill);
+
+    tvTile.append(tvTop, tvName, tvFoot, tvBar);
+    tvTile.onclick = async () => {
+      inspectedTitleKey = null;
+      updateSignalCard();
+      renderDeckInspector();
+      renderEpgRail();
+      if (tvMode === 'human') {
+        await releaseTakeover();
+      } else if (tvStatus && tvStatus.cycle_paused) {
+        const res = await apiPost('/api/tv/pause-cycle', { paused: false });
+        if (res && res.ok) applyTvStatus(res);
+      }
+      showToast('CH 00 · LEGO TV Auto-Cycle');
+    };
+    epgRail.appendChild(tvTile);
+
+    // CH 01 .. CH 09 Catalog Titles
+    for (const item of roster) {
+      const tile = document.createElement('div');
+      const isPlaying = item.key === activeTitle;
+      const isSelected = inspectedTitleKey === item.key;
+      const isReady = item.status === 'ready';
+      const isErr = item.status === 'wrapped' || item.status === 'mismatch' || item.status === 'error';
+      const missingAudio = Array.isArray(item.audio_notes) && item.audio_notes.some(n => n.missing);
+
+      tile.className = 'ch-tile'
+        + (isPlaying ? ' on-air' : '')
+        + (isSelected ? ' selected' : '')
+        + (!isReady ? ' is-unavail' : '');
+      tile.dataset.ch = String(item.index);
+      tile.dataset.key = item.key;
+
+      const top = document.createElement('div');
+      top.className = 'ch-top';
+      const num = document.createElement('span');
+      num.className = 'ch-num';
+      num.textContent = 'CH ' + padCh(item.index);
+
+      const pip = document.createElement('span');
+      const pipCls = isPlaying ? 'live' : (isReady ? 'ready' : (isErr ? 'error' : 'missing'));
+      pip.className = 'ch-pip ' + pipCls;
+      const dot = document.createElement('span');
+      dot.className = 'ch-pip-dot';
+      const pipLbl = document.createElement('span');
+      pipLbl.textContent = isPlaying ? 'ON AIR' : (isReady ? 'READY' : item.status.toUpperCase());
+      pip.append(dot, pipLbl);
+      top.append(num, pip);
+
+      const name = document.createElement('div');
+      name.className = 'ch-name';
+      name.textContent = item.name;
+      name.title = item.name;
+
+      const foot = document.createElement('div');
+      foot.className = 'ch-foot';
+      const routeTxt = document.createElement('span');
+      routeTxt.textContent = isReady
+        ? (item.route_count > 0 ? (item.route_count + ' route' + (item.route_count === 1 ? '' : 's')) : 'Free Play')
+        : (item.status === 'missing' ? 'No disc' : item.status);
+
+      const rightBox = document.createElement('span');
+      rightBox.className = 'ch-foot-right';
+      if (missingAudio) {
+        const warn = document.createElement('span');
+        warn.className = 'ch-audio-warn';
+        warn.textContent = '♪!';
+        warn.title = item.audio_notes.filter(n => n.missing).map(n => n.text).join('; ');
+        rightBox.appendChild(warn);
+      }
+      if (isReady) {
+        const playMini = document.createElement('button');
+        playMini.className = 'ch-play-mini';
+        playMini.textContent = '▶';
+        playMini.title = 'Play Now (Free Play): ' + item.name;
+        playMini.onclick = async ev => {
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          inspectedTitleKey = item.key;
+          const res = await apiPost('/api/tv/tune', { title: item.key, human: true });
+          if (res && res.ok) {
+            applyTvStatus(res);
+            stage.focus();
+            showToast('Free Play: ' + item.name);
+          }
+        };
+        rightBox.appendChild(playMini);
+      }
+      foot.append(routeTxt, rightBox);
+
+      const bar = document.createElement('div');
+      bar.className = 'ch-bar';
+      const fill = document.createElement('div');
+      fill.className = 'ch-bar-fill ' + (isReady ? 'ready' : (isErr ? 'error' : 'missing'));
+      bar.appendChild(fill);
+
+      tile.append(top, name, foot, bar);
+      tile.onclick = async () => {
+        inspectedTitleKey = item.key;
+        setDeckTab('play');
+        if (!isReady) {
+          updateSignalCard();
+          renderDeckInspector();
+          renderChannelGuide();
+          renderEpgRail();
+          return;
+        }
+        updateSignalCard();
+        renderDeckInspector();
+        renderChannelGuide();
+        renderEpgRail();
+        const res = await apiPost('/api/tv/tune', { title: item.key, human: false, agent: false });
+        if (res && res.ok) {
+          applyTvStatus(res);
+          showToast('Tuned CH ' + padCh(item.index) + ' · ' + item.name);
+        }
+      };
+      epgRail.appendChild(tile);
+    }
+  }
+
+  // SSE /api/tv/events + Playlist & Roster Synchronization
   let tvSse = null;
   function connectTvSse() {
     if (tvSse) { try { tvSse.close(); } catch (_) {} }
@@ -1362,7 +2359,13 @@ html, body {
       const res = await fetch('/api/tv/playlist', { cache: 'no-store' });
       if (!res.ok) return;
       tvPlaylist = await res.json();
+      if (Array.isArray(tvPlaylist.roster) && tvPlaylist.roster.length > 0) {
+        tvRoster = tvPlaylist.roster;
+      }
       renderChannelGuide();
+      renderDeckInspector();
+      renderEpgRail();
+      updateSignalCard();
     } catch (_) {}
   }
 
@@ -1373,11 +2376,23 @@ html, body {
     btnSendEsc.title = 'Send Escape key to guest game (Ctrl+Esc)';
   }
 
-  async function fetchChildMeta() {
+  // Bounded retry on 503/boot races so mouseMode & escapeQuits never get stuck
+  async function fetchChildMeta(attempt) {
+    const tryNum = attempt || 0;
     const gen = currentGeneration;
+    clearTimeout(metaRetryTimer);
+    metaRetryTimer = null;
     try {
       const res = await fetch('/api/meta', { cache: 'no-store' });
-      if (!res.ok || gen !== currentGeneration) return;
+      if (gen !== currentGeneration) return;
+      if (!res || !res.ok) {
+        if (tryNum < 3) {
+          metaRetryTimer = setTimeout(() => {
+            if (gen === currentGeneration) fetchChildMeta(tryNum + 1);
+          }, 400);
+        }
+        return;
+      }
       const data = await res.json();
       if (gen !== currentGeneration) return;
       const guide = data && data.guide ? data.guide : {};
@@ -1387,12 +2402,19 @@ html, body {
       btnSendEsc.title = escapeQuits
         ? 'Warning: Escape quits this title (Ctrl+Esc)'
         : 'Send Escape key to guest game (Ctrl+Esc)';
-    } catch (_) {}
+    } catch (_) {
+      if (gen === currentGeneration && tryNum < 3) {
+        metaRetryTimer = setTimeout(() => {
+          if (gen === currentGeneration) fetchChildMeta(tryNum + 1);
+        }, 400);
+      }
+    }
   }
 
   function updateTuningOverlayText(st) {
     const np = st.now_playing;
-    tuningTitle.textContent = np ? (np.title_name || np.title) : 'LEGO TV';
+    const nameMap = buildTitleNameMap();
+    tuningTitle.textContent = np ? (np.title_name || nameMap[np.title] || np.title) : 'LEGO TV';
     tuningSub.textContent = np
       ? (np.route ? ('Route: ' + np.route) : (tvMode === 'agent' ? 'Agent Live Stage' : 'Free Play'))
       : 'Tuning next channel…';
@@ -1401,6 +2423,13 @@ html, body {
   function applyTvStatus(st) {
     if (!st || !st.ok) return;
     tvStatus = st;
+    receivedStatusOnce = true;
+
+    if (typeof st.local_audio === 'boolean') {
+      serverLocalAudio = st.local_audio;
+      updateSoundUi();
+    }
+
     const prevMode = tvMode;
     tvMode = st.mode || 'script';
     agentClaimed = Boolean(st.agent_claimed);
@@ -1412,13 +2441,21 @@ html, body {
       lastFeedSeq = 0;
       clearDragState();
       cancelPendingMove();
+      clearQueuedMoves();
+      heldKeys = [];
+      renderInputStrip();
+      npPace.textContent = '1.0×';
       resetChildMetaDefaults();
-      fetchChildMeta();
-      if (tvPlaylist) renderChannelGuide();
+      if (st.now_playing) fetchChildMeta(0);
+
+      // Clear inspected ready-title pin when broadcast switches automatically
+      if (inspectedTitleKey) {
+        const curInsp = findRosterItem(inspectedTitleKey);
+        if (curInsp && curInsp.status === 'ready') inspectedTitleKey = null;
+      }
 
       if (isInitialGeneration) {
-        // WS keyframe may already have rendered before SSE/status caught up: preserve it!
-        if (!hasRenderedFrame) {
+        if (!hasRenderedFrame && !isZeroDiscState()) {
           updateTuningOverlayText(st);
           tuningOverlay.classList.add('visible');
           scheduleFallbackFrameFetch(videoEpoch);
@@ -1428,11 +2465,21 @@ html, body {
         wsPointerLocked = false;
         hasRenderedFrame = false;
         if (wasm) wasm.video_reset();
-        resetAudioPlayback();
-        updateTuningOverlayText(st);
-        tuningOverlay.classList.add('visible');
-        scheduleFallbackFrameFetch(videoEpoch);
+        resetAudioPlayback(true);
+        if (!isZeroDiscState()) {
+          updateTuningOverlayText(st);
+          tuningOverlay.classList.add('visible');
+          scheduleFallbackFrameFetch(videoEpoch);
+        }
       }
+    }
+
+    // Clear stale human-mode telemetry when leaving Human back to Script
+    if (prevMode !== tvMode && tvMode === 'script') {
+      heldKeys = [];
+      localMouseBtn = null;
+      renderInputStrip();
+      npPace.textContent = '1.0×';
     }
 
     // Mode pill & stage border
@@ -1448,27 +2495,21 @@ html, body {
     btnTakeover.textContent = tvMode === 'human' ? 'Release (Esc)' : 'Take Over';
     btnTakeover.classList.toggle('release', tvMode === 'human');
     btnReleaseAgent.style.display = (tvMode === 'agent' || agentClaimed) ? 'inline-block' : 'none';
+    if (tabLiveAgent) tabLiveAgent.classList.toggle('has-agent', tvMode === 'agent' || agentClaimed);
     syncCursorVisibility();
 
-    // Auto-expand Live Agent panel whenever Agent mode activates (unless manually dismissed for this generation)
+    // Auto-switch Right Deck to Live Agent whenever Agent mode activates (unless manually dismissed for this generation)
     if ((tvMode === 'agent' || agentClaimed) && agentDismissedGen !== currentGeneration) {
-      if (!agentDrawer.classList.contains('open')) {
-        agentDrawer.classList.add('open');
-        btnAgentPanel.classList.add('active');
-      }
+      if (activeDeckTab !== 'agent') setDeckTab('agent');
     }
     if (prevMode !== tvMode) {
-      wakeHud();
+      scheduleOverlayDraw();
       if (tvMode === 'human') stage.focus();
     }
 
-    // Now Playing readout
+    // Now Playing telemetry
     const np = st.now_playing;
     if (np) {
-      npTitle.textContent = np.title_name || np.title;
-      npRoute.textContent = np.route
-        ? np.route
-        : (tvMode === 'agent' ? 'Agent Live' : 'Free Play');
       const flipStr = np.max_flip > 0 ? ('#' + np.flips + ' / ' + np.max_flip) : ('#' + np.flips);
       npFlip.textContent = flipStr;
       npClock.textContent = formatClock(np.declared_ms);
@@ -1476,8 +2517,6 @@ html, body {
       const pct = np.max_flip > 0 ? Math.min(100, (np.flips / np.max_flip) * 100) : 0;
       progressFill.style.width = pct.toFixed(1) + '%';
     } else {
-      npTitle.textContent = 'Starting…';
-      npRoute.textContent = '';
       npFlip.textContent = 'flip —';
       npClock.textContent = '00:00';
       npSource.textContent = '';
@@ -1486,7 +2525,8 @@ html, body {
 
     // Up Next readout
     if (st.up_next) {
-      upNextVal.textContent = (st.up_next.title_name || st.up_next.title) + ' · ' + st.up_next.route;
+      const nameMap = buildTitleNameMap();
+      upNextVal.textContent = (st.up_next.title_name || nameMap[st.up_next.title] || st.up_next.title) + ' · ' + st.up_next.route;
     } else {
       upNextVal.textContent = '—';
     }
@@ -1494,22 +2534,21 @@ html, body {
     btnShuffle.classList.toggle('active', Boolean(st.shuffle));
     btnPinShow.classList.toggle('active', Boolean(st.cycle_paused));
     btnPinShow.textContent = st.cycle_paused ? 'Pinned' : 'Pin Show';
+
+    renderDeckInspector();
+    if (tvPlaylist) renderChannelGuide();
+    renderEpgRail();
+    updateSignalCard();
   }
 
-  // Channel Guide rendering
+  // Route Reel & Ready Titles rendering
   function renderChannelGuide() {
     if (!tvPlaylist) return;
     const runnable = Array.isArray(tvPlaylist.runnable_titles) ? tvPlaylist.runnable_titles : [];
     const entries = Array.isArray(tvPlaylist.entries) ? tvPlaylist.entries : [];
-
-    // Build key -> display name map from playlist entries (fallback to key)
-    const nameMap = {};
-    for (const e of entries) {
-      if (e.title && e.title_name) nameMap[e.title] = e.title_name;
-    }
+    const nameMap = buildTitleNameMap();
 
     document.getElementById('runnableCount').textContent = runnable.length + ' ready';
-    document.getElementById('routeCount').textContent = entries.length + ' routes';
 
     const launchEl = document.getElementById('titleLaunchList');
     launchEl.textContent = '';
@@ -1523,28 +2562,26 @@ html, body {
       btns.className = 'title-row-btns';
 
       const bHuman = document.createElement('button');
-      bHuman.className = 'btn sm takeover';
-      bHuman.textContent = 'Free Play';
+      bHuman.className = 'btn xs takeover';
+      bHuman.textContent = 'Play';
       bHuman.onclick = async () => {
+        inspectedTitleKey = key;
         const res = await apiPost('/api/tv/tune', { title: key, human: true });
         if (res && res.ok) {
           applyTvStatus(res);
-          guideDrawer.classList.remove('open');
-          btnGuide.classList.remove('active');
           stage.focus();
           showToast('Free Play: ' + (nameMap[key] || key));
         }
       };
 
       const bAgent = document.createElement('button');
-      bAgent.className = 'btn sm violet';
-      bAgent.textContent = 'Agent Stage';
+      bAgent.className = 'btn xs violet';
+      bAgent.textContent = 'Agent';
       bAgent.onclick = async () => {
+        inspectedTitleKey = key;
         const res = await apiPost('/api/tv/tune', { title: key, agent: true });
         if (res && res.ok) {
           applyTvStatus(res);
-          guideDrawer.classList.remove('open');
-          btnGuide.classList.remove('active');
           showToast('Agent Stage: ' + (nameMap[key] || key));
         }
       };
@@ -1558,8 +2595,16 @@ html, body {
     listEl.textContent = '';
     const activeTitle = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.title : '';
     const activeRoute = tvStatus && tvStatus.now_playing ? tvStatus.now_playing.route : '';
+    const filterKey = routeFilterScope === 'title' ? (inspectedTitleKey || activeTitle) : null;
+    const visibleEntries = filterKey ? entries.filter(e => e.title === filterKey) : entries;
 
-    for (const entry of entries) {
+    document.getElementById('routeCount').textContent = visibleEntries.length + ' route' + (visibleEntries.length === 1 ? '' : 's');
+    if (btnRouteScope) {
+      btnRouteScope.textContent = routeFilterScope === 'title' ? 'Title' : 'All';
+      btnRouteScope.classList.toggle('active', routeFilterScope === 'title');
+    }
+
+    for (const entry of visibleEntries) {
       const li = document.createElement('li');
       const isPlaying = entry.title === activeTitle && entry.route === activeRoute;
       li.className = 'route-item' + (isPlaying ? ' playing' : '');
@@ -1568,7 +2613,7 @@ html, body {
       top.className = 'route-item-top';
       const tName = document.createElement('span');
       tName.className = 'route-item-title';
-      tName.textContent = entry.title_name || entry.title;
+      tName.textContent = entry.title_name || nameMap[entry.title] || entry.title;
       const badge = document.createElement('span');
       badge.className = 'badge ' + (isPlaying ? 'live' : (entry.source === 'disk' ? 'disk' : 'bundled'));
       badge.textContent = isPlaying ? 'ON AIR' : (entry.source || 'bundled');
@@ -1584,11 +2629,13 @@ html, body {
 
       li.append(top, sub);
       li.onclick = async () => {
+        inspectedTitleKey = entry.title;
+        updateSignalCard();
         const res = await apiPost('/api/tv/tune', { index: entry.index, human: false, agent: false });
         if (res && res.ok) {
           applyTvStatus(res);
           renderChannelGuide();
-          showToast('Tuned: ' + (entry.title_name || entry.title) + ' — ' + entry.route);
+          showToast('Tuned: ' + (entry.title_name || nameMap[entry.title] || entry.title) + ' — ' + entry.route);
         }
       };
       listEl.appendChild(li);
@@ -1598,6 +2645,7 @@ html, body {
   // Child Status & Live Agent State Polling (only active when needed)
   function spawnRipple(x, y, color) {
     ripples.push({ x, y, t0: performance.now(), color: color || '#f5c518' });
+    scheduleOverlayDraw();
   }
 
   function renderInputStrip() {
@@ -1628,6 +2676,7 @@ html, body {
       if (typeof st.pointer_shown === 'boolean') pointerShown = st.pointer_shown;
       if (typeof st.cursor_visible === 'boolean') cursorVisible = st.cursor_visible;
       syncCursorVisibility();
+      scheduleOverlayDraw();
     }
     heldKeys = Array.isArray(st.held_keys) ? st.held_keys : [];
     renderInputStrip();
@@ -1705,8 +2754,8 @@ html, body {
 
   let pollBusy = false;
   async function pollChildDetails() {
-    if (pollBusy || document.hidden) return;
-    const wantAgent = tvMode === 'agent' || agentClaimed || agentDrawer.classList.contains('open');
+    if (pollBusy || document.hidden || isZeroDiscState()) return;
+    const wantAgent = tvMode === 'agent' || agentClaimed || (!theaterMode && activeDeckTab === 'agent');
     const wantStatus = tvMode === 'human' || wantAgent;
     if (!wantStatus) return;
     pollBusy = true;
@@ -1730,8 +2779,15 @@ html, body {
   }
   setInterval(pollChildDetails, 450);
 
-  // Overlay Loop: Pointer Reticle & Click Ripples
+  // Demand-driven Overlay Loop (Pointer Reticle & Click Ripples — zero idle RAF burn!)
+  function scheduleOverlayDraw() {
+    if (document.hidden || overlayRafId) return;
+    overlayRafId = requestAnimationFrame(drawOverlay);
+  }
+
   function drawOverlay(now) {
+    overlayRafId = 0;
+    const ts = typeof now === 'number' ? now : performance.now();
     ovCtx.clearRect(0, 0, overlay.width, overlay.height);
     if (showReticle) {
       if (cursorVisible) {
@@ -1755,22 +2811,24 @@ html, body {
         ovCtx.restore();
       }
 
-      ripples = ripples.filter(r => now - r.t0 < 520);
+      ripples = ripples.filter(r => ts - r.t0 < 520);
       for (const r of ripples) {
-        const p = (now - r.t0) / 520;
+        const p = (ts - r.t0) / 520;
         ovCtx.save();
         ovCtx.strokeStyle = r.color;
-        ovCtx.globalAlpha = 1 - p;
+        ovCtx.globalAlpha = Math.max(0, 1 - p);
         ovCtx.lineWidth = 2;
         ovCtx.beginPath();
         ovCtx.arc(r.x, r.y, 4 + p * 26, 0, Math.PI * 2);
         ovCtx.stroke();
         ovCtx.restore();
       }
+      if (!document.hidden && ripples.length > 0) {
+        overlayRafId = requestAnimationFrame(drawOverlay);
+      }
     }
-    requestAnimationFrame(drawOverlay);
   }
-  requestAnimationFrame(drawOverlay);
+  scheduleOverlayDraw();
 
   // Stage Coordinate Mapping via WASM (letterbox-safe, <= 1 px accuracy)
   function mapStageCoords(ev) {
@@ -1803,6 +2861,7 @@ html, body {
   }
   async function releaseTakeover() {
     cancelPendingMove();
+    clearQueuedMoves();
     clearDragState();
     const res = await apiPost('/api/tv/release', {});
     if (res && res.ok) {
@@ -1815,9 +2874,72 @@ html, body {
     else enterTakeover();
   };
 
-  function enqueueAct(body) {
-    actQueue = actQueue.then(() => apiPost('/api/act', body)).catch(() => {});
+  if (btnPlayFree) {
+    btnPlayFree.onclick = async () => {
+      const key = getSelectedOrActiveTitleKey();
+      const item = findRosterItem(key);
+      if (!item || item.status !== 'ready') {
+        showToast('Select a ready title to Play Now');
+        return;
+      }
+      inspectedTitleKey = item.key;
+      updateSignalCard();
+      const res = await apiPost('/api/tv/tune', { title: item.key, human: true });
+      if (res && res.ok) {
+        applyTvStatus(res);
+        stage.focus();
+        showToast('Free Play: ' + item.name);
+      }
+    };
   }
+
+  if (btnAgentStage) {
+    btnAgentStage.onclick = async () => {
+      const key = getSelectedOrActiveTitleKey();
+      const item = findRosterItem(key);
+      if (!item || item.status !== 'ready') {
+        showToast('Select a ready title for Agent Stage');
+        return;
+      }
+      inspectedTitleKey = item.key;
+      updateSignalCard();
+      const res = await apiPost('/api/tv/tune', { title: item.key, agent: true });
+      if (res && res.ok) {
+        applyTvStatus(res);
+        setDeckTab('agent');
+        showToast('Agent Stage: ' + item.name);
+      }
+    };
+  }
+
+  // Coalescing Action Queue: drops stale queued `move` actions while keeping clicks/keys strictly ordered
+  function clearQueuedMoves() {
+    for (let i = pendingActs.length - 1; i >= 0; i--) {
+      if (pendingActs[i] && pendingActs[i].action === 'move') pendingActs.splice(i, 1);
+    }
+  }
+  async function drainActQueue() {
+    if (actInFlight) return;
+    actInFlight = true;
+    try {
+      while (pendingActs.length > 0) {
+        const next = pendingActs.shift();
+        await apiPost('/api/act', next);
+      }
+    } finally {
+      actInFlight = false;
+      if (pendingActs.length > 0) drainActQueue();
+    }
+  }
+  function enqueueAct(body) {
+    if (body && body.action === 'move' && pendingActs.length > 0 && pendingActs[pendingActs.length - 1].action === 'move') {
+      pendingActs[pendingActs.length - 1] = body;
+    } else {
+      pendingActs.push(body);
+    }
+    drainActQueue();
+  }
+
   function cancelPendingMove() {
     clearTimeout(moveTimer);
     moveTimer = null;
@@ -1825,12 +2947,16 @@ html, body {
   }
   function sendHumanMove(x, y) {
     lastMoveSent = performance.now();
-    if (!wsPointerLocked && !(mouseMode && mouseMode.is_relative)) pointerPos = [x, y];
+    if (!wsPointerLocked && !(mouseMode && mouseMode.is_relative)) {
+      pointerPos = [x, y];
+      scheduleOverlayDraw();
+    }
     enqueueAct({ action: 'move', x, y, glide_flips: 1, source: 'human', wait: false, auto_step: false });
   }
 
   function bindStageListeners(el) {
     el.addEventListener('contextmenu', ev => { if (tvMode === 'human') ev.preventDefault(); });
+    el.addEventListener('pointercancel', clearDragState);
     el.addEventListener('pointerleave', () => {
       cancelPendingMove();
       coordReadout.textContent = frameW + '×' + frameH;
@@ -1870,6 +2996,11 @@ html, body {
     });
   }
   bindStageListeners(stage);
+  window.addEventListener('pointercancel', clearDragState);
+  window.addEventListener('blur', () => {
+    cancelPendingMove();
+    clearDragState();
+  });
   window.addEventListener('pointerup', ev => {
     if (!dragStart) return;
     const start = dragStart;
@@ -1895,18 +3026,54 @@ html, body {
     }
   });
 
-  // Keyboard handling
+  // Keyboard handling (EPG channel surf in non-human mode, macOS-safe Human forwarding)
   let lastKeySendMs = 0;
   window.addEventListener('keydown', ev => {
+    maybeAutoUnlockSound();
     const tag = document.activeElement && document.activeElement.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
-    // Global TV shortcuts when NOT in Human Takeover
+    // Global TV & EPG shortcuts when NOT in Human Takeover
     if (tvMode !== 'human') {
-      if (ev.code === 'KeyG' && !ev.metaKey && !ev.ctrlKey) { btnGuide.click(); return; }
-      if (ev.code === 'KeyA' && !ev.metaKey && !ev.ctrlKey) { btnAgentPanel.click(); return; }
-      if (ev.code === 'KeyF' && !ev.metaKey && !ev.ctrlKey) { btnFullscreen.click(); return; }
-      if (ev.code === 'KeyM' && !ev.metaKey && !ev.ctrlKey) { btnSound.click(); return; }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.code === 'Digit0') {
+        const ch0 = document.getElementById('epgCh00');
+        if (ch0) ch0.click();
+        return;
+      }
+      if (/^Digit[1-9]$/.test(ev.code)) {
+        const idx = parseInt(ev.code.slice(5), 10);
+        const roster = buildEffectiveRoster();
+        const item = roster.find(r => r.index === idx);
+        if (item) {
+          inspectedTitleKey = item.key;
+          setDeckTab('play');
+          if (item.status === 'ready') {
+            updateSignalCard();
+            renderDeckInspector();
+            renderChannelGuide();
+            renderEpgRail();
+            apiPost('/api/tv/tune', { title: item.key, human: false, agent: false }).then(res => {
+              if (res && res.ok) {
+                applyTvStatus(res);
+                showToast('Tuned CH ' + padCh(item.index) + ' · ' + item.name);
+              }
+            });
+          } else {
+            updateSignalCard();
+            renderDeckInspector();
+            renderChannelGuide();
+            renderEpgRail();
+          }
+        }
+        return;
+      }
+      if (ev.code === 'BracketLeft' || ev.code === 'ArrowLeft') { btnPrev.click(); return; }
+      if (ev.code === 'BracketRight' || ev.code === 'ArrowRight') { btnNext.click(); return; }
+      if (ev.code === 'KeyG') { btnGuide.click(); return; }
+      if (ev.code === 'KeyA') { btnAgentPanel.click(); return; }
+      if (ev.code === 'KeyF') { btnFullscreen.click(); return; }
+      if (ev.code === 'KeyM') { btnSound.click(); return; }
       return;
     }
 
@@ -1915,7 +3082,7 @@ html, body {
     // - Ctrl+Esc intentionally sends Escape to the guest game
     if (ev.code === 'Escape') {
       ev.preventDefault();
-      if (ev.ctrlKey) {
+      if (ev.ctrlKey && !ev.metaKey) {
         enqueueAct({ action: 'key_hold', key: 'Escape', hold_flips: 3, source: 'human', wait: false, auto_step: true });
         showToast('Sent Escape to game');
       } else {
@@ -1923,6 +3090,9 @@ html, body {
       }
       return;
     }
+
+    // Never hijack macOS Cmd+R / Cmd+W / Cmd+T / Cmd+L or Ctrl+browser shortcuts!
+    if (ev.metaKey || ev.ctrlKey) return;
 
     const routeKey = CODE_TO_ROUTE_KEY[ev.code];
     if (!routeKey) return;
@@ -1968,39 +3138,69 @@ html, body {
     if (res && res.ok) applyTvStatus(res);
   };
 
-  // Drawers & Top Controls
+  // Docked Deck Tabs & Top Controls
+  if (tabPlayRoutes) {
+    tabPlayRoutes.onclick = () => {
+      if (theaterMode) setTheaterMode(false);
+      setDeckTab('play');
+    };
+  }
+  if (tabLiveAgent) {
+    tabLiveAgent.onclick = () => {
+      if (theaterMode) setTheaterMode(false);
+      agentDismissedGen = -1;
+      setDeckTab('agent');
+    };
+  }
+  if (btnRouteScope) {
+    btnRouteScope.onclick = () => {
+      routeFilterScope = routeFilterScope === 'all' ? 'title' : 'all';
+      renderChannelGuide();
+    };
+  }
+
   btnGuide.onclick = () => {
-    const open = guideDrawer.classList.toggle('open');
-    btnGuide.classList.toggle('active', open);
-    if (open) fetchPlaylist();
-    wakeHud();
+    if (theaterMode) {
+      setTheaterMode(false);
+      setDeckTab('play');
+    } else if (activeDeckTab !== 'play') {
+      setDeckTab('play');
+    } else {
+      fetchPlaylist();
+    }
   };
   document.getElementById('btnCloseGuide').onclick = () => {
-    guideDrawer.classList.remove('open');
-    btnGuide.classList.remove('active');
-    wakeHud();
+    setTheaterMode(true);
   };
   document.getElementById('btnRefreshPlaylist').onclick = async () => {
     const res = await apiPost('/api/tv/refresh-playlist', {});
     if (res && res.ok) {
       tvPlaylist = res;
+      if (Array.isArray(res.roster) && res.roster.length > 0) tvRoster = res.roster;
       renderChannelGuide();
+      renderDeckInspector();
+      renderEpgRail();
+      updateSignalCard();
       showToast('Refreshed routes (' + (res.playlist_len || 0) + ' entries)');
     }
   };
 
   btnAgentPanel.onclick = () => {
-    const open = agentDrawer.classList.toggle('open');
-    btnAgentPanel.classList.toggle('active', open);
-    if (!open) agentDismissedGen = currentGeneration;
-    else { agentDismissedGen = -1; pollChildDetails(); }
-    wakeHud();
+    if (theaterMode) {
+      setTheaterMode(false);
+      agentDismissedGen = -1;
+      setDeckTab('agent');
+    } else if (activeDeckTab === 'agent') {
+      agentDismissedGen = currentGeneration;
+      setDeckTab('play');
+    } else {
+      agentDismissedGen = -1;
+      setDeckTab('agent');
+    }
   };
   document.getElementById('btnCloseAgent').onclick = () => {
-    agentDrawer.classList.remove('open');
-    btnAgentPanel.classList.remove('active');
     agentDismissedGen = currentGeneration;
-    wakeHud();
+    setDeckTab('play');
   };
   btnReleaseAgent.onclick = async () => {
     const res = await apiPost('/api/tv/agent/release', {});
@@ -2013,11 +3213,10 @@ html, body {
   btnReticle.onclick = () => {
     showReticle = !showReticle;
     btnReticle.classList.toggle('active', showReticle);
+    scheduleOverlayDraw();
   };
   btnPinHud.onclick = () => {
-    hudPinned = !hudPinned;
-    btnPinHud.classList.toggle('active', hudPinned);
-    wakeHud();
+    setTheaterMode(!theaterMode);
   };
   btnFullscreen.onclick = () => {
     if (!document.fullscreenElement) {
@@ -2045,27 +3244,34 @@ html, body {
     pollChildDetails();
   };
 
-  // Boot WASM module first, then open persistent SSE + WebSocket streams
+  // Boot WASM module first (checks res.ok, clones once for streaming fallback — never double-fetches)
   async function loadWasm() {
+    const res = await fetch('/tv.wasm', { cache: 'no-cache' });
+    if (!res || !res.ok) {
+      throw new Error('Failed to fetch /tv.wasm (HTTP ' + (res ? res.status : 'network') + ')');
+    }
     if (typeof WebAssembly.instantiateStreaming === 'function') {
+      const fallbackRes = typeof res.clone === 'function' ? res.clone() : null;
       try {
-        const res = await WebAssembly.instantiateStreaming(
-          fetch('/tv.wasm', { cache: 'no-cache' }),
-          {}
-        );
-        return res.instance.exports;
-      } catch (_) {
-        // Fallback to ArrayBuffer instantiation
+        const streamed = await WebAssembly.instantiateStreaming(res, {});
+        return streamed.instance.exports;
+      } catch (streamErr) {
+        if (fallbackRes) {
+          const raw = await fallbackRes.arrayBuffer();
+          const inst = await WebAssembly.instantiate(raw, {});
+          return inst.instance.exports;
+        }
+        throw streamErr;
       }
     }
-    const raw = await (await fetch('/tv.wasm', { cache: 'no-cache' })).arrayBuffer();
-    const res = await WebAssembly.instantiate(raw, {});
-    return res.instance.exports;
+    const raw = await res.arrayBuffer();
+    const inst = await WebAssembly.instantiate(raw, {});
+    return inst.instance.exports;
   }
 
   async function boot() {
     fitViewport();
-    wakeHud();
+    renderEpgRail();
     try {
       wasm = await loadWasm();
     } catch (err) {

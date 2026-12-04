@@ -3,6 +3,14 @@
 One heading per version, newest first. What each part of a tool's version means is in
 [ADR-0007](../../docs/adr/0007-every-crate-carries-its-own-version.md).
 
+## 0.2.0 — 2026-12-03
+
+Broadcast Deck front door, 9-title roster API, and single-instance daemon upgrades (#496, #497, #498):
+
+- 9-title catalog roster probing and API (`GET /api/tv/roster` + `roster` embedded in `GET /api/tv/playlist`), `local_audio` status flag in `GET /api/tv/status` and `GET /api/tv/roster`, and bounded channel-history backtracking (`MAX_CHANNEL_HISTORY`) for shuffle `POST /api/tv/prev` navigation (#496).
+- Single-instance `lego-tv` handoff (detecting an already-running daemon and tuning/focusing it cleanly instead of failing on port bind), persistent user save-data root for Human Free Play launches (while keeping Script/Agent segments ephemeral), `--audio` CLI alias, and daemon reliability improvements (#497).
+- Production Broadcast Deck `/tv` UI merging Variant A's monospace ASCII 4-stud LEGO brick + `LEGACY` logo with Variant C's docked studio layout (`tools/tv/src/tv.html`, `tests/tv_wasm_vm.rs`, #498): top broadcast bar with `Host Audio` indicator & CRT scanline toggle, 4:3 stage with SMPTE Disc Diagnostic / 0-disc card, docked Right Control Deck (`Play & Routes` + `Live Agent` tabs with inline Human controls), bottom horizontal EPG Channel Rail (`CH 00 · LEGO TV` + `CH 01`–`CH 09` with `0`–`9` keyboard surfing), and 12 live browser reliability fixes (`res.ok` + `res.clone()` single-fetch `/tv.wasm` loader, transient WebGPU upload 2D fallback, smooth WebAudio gain-ramp stop & `audioWs.onclose` reset, guarded `localStorage`, macOS `Cmd+*` shortcut passthrough in Human mode, `pointercancel`/`blur` drag cleanup, coalesced `move` action queue, stale Script telemetry reset, bounded `/api/meta` 503 retries, demand-driven overlay RAF, 0-disc empty-playlist state, and routeless title display names).
+
 ## 0.1.0 — 2026-12-01
 
 Initial zero-crate `lego-tv` daemon (`tools/tv`, #461):
