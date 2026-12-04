@@ -795,7 +795,8 @@ html, body {
   font-family: var(--mono); font-size: 9px; font-weight: 800;
   padding: 0 5px; border-radius: 3px; cursor: pointer; line-height: 15px;
 }
-.ch-play-mini:hover { background: var(--lego-yellow); color: #090c12; }
+.ch-play-mini:hover:not(:disabled) { background: var(--lego-yellow); color: #090c12; }
+.ch-play-mini:disabled { opacity: 0.42; cursor: not-allowed; }
 
 .ch-bar {
   height: 3px; border-radius: 2px; background: rgba(148, 163, 184, 0.14);
@@ -1255,6 +1256,9 @@ html, body {
   let tvRoster = [];
   let childStatus = null;
   let nativePlaying = null;
+  let nativeLaunchPending = false;
+  let nativeStartedWallMs = null;
+  let nativeClockTimer = null;
   let currentGeneration = -1;
   let tvMode = 'script'; // 'script' | 'agent' | 'human'
   let agentClaimed = false;
@@ -1822,10 +1826,31 @@ html, body {
     applyVolume();
   });
 
+  function restoreAudioGainNow() {
+    if (!soundEnabled || !gainNode || !audioCtx || !gainNode.gain) return;
+    const now = audioCtx.currentTime || 0;
+    const target = getSliderVolume();
+    try {
+      if (typeof gainNode.gain.cancelScheduledValues === 'function') {
+        gainNode.gain.cancelScheduledValues(now);
+      }
+      if (typeof gainNode.gain.setValueAtTime === 'function') {
+        gainNode.gain.setValueAtTime(target, now);
+      }
+      gainNode.gain.value = target;
+    } catch (_) {
+      try { gainNode.gain.value = target; } catch (_) {}
+    }
+    applyVolume();
+  }
+
   function stopActiveAudioSources(restoreGainAfterRamp) {
     const sources = Array.from(activeAudioSources);
     activeAudioSources.clear();
-    if (sources.length === 0) return;
+    if (sources.length === 0) {
+      if (restoreGainAfterRamp && soundEnabled) restoreAudioGainNow();
+      return;
+    }
 
     const canRamp = Boolean(
       gainNode && audioCtx && gainNode.gain &&
@@ -1860,6 +1885,7 @@ html, body {
       try { src.onended = null; src.stop(); } catch (_) {}
       try { src.disconnect(); } catch (_) {}
     }
+    if (restoreGainAfterRamp && soundEnabled) restoreAudioGainNow();
   }
 
   function resetAudioPlayback(restoreGain) {
@@ -1925,7 +1951,7 @@ html, body {
 
   function connectAudioWs() {
     disconnectAudioWs();
-    if (!soundEnabled) return;
+    if (!soundEnabled || nativePlaying) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(proto + '//' + location.host + '/api/audio');
     ws.binaryType = 'arraybuffer';
@@ -1936,8 +1962,8 @@ html, body {
     ws.onclose = () => {
       if (audioWs !== ws) return;
       audioWs = null;
-      resetAudioPlayback(true);
-      if (soundEnabled) audioRetryTimer = setTimeout(connectAudioWs, 1000);
+      resetAudioPlayback(!nativePlaying);
+      if (soundEnabled && !nativePlaying) audioRetryTimer = setTimeout(connectAudioWs, 1000);
     };
   }
 
@@ -1962,15 +1988,12 @@ html, body {
         gainNode.gain.value = getSliderVolume();
         gainNode.connect(audioCtx.destination);
       } else {
-        try {
-          gainNode.gain.cancelScheduledValues(audioCtx.currentTime);
-          gainNode.gain.setValueAtTime(getSliderVolume(), audioCtx.currentTime);
-        } catch (_) {}
+        restoreAudioGainNow();
       }
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume().catch(() => {});
       }
-      if (!soundEnabled) return;
+      if (!soundEnabled || nativePlaying) return;
       resetAudioPlayback(true);
       connectAudioWs();
     } else {
@@ -1980,10 +2003,22 @@ html, body {
   }
   btnSound.onclick = () => setSoundEnabled(!soundEnabled, true);
 
+  function isNativeLaunchTarget(target) {
+    let node = target;
+    while (node) {
+      if (node === btnPlayNative || node.id === 'btnPlayNative') return true;
+      if (node.classList && typeof node.classList.contains === 'function' && (node.classList.contains('ch-play-mini') || node.classList.contains('btn-native-launch'))) {
+        return true;
+      }
+      node = node.parentNode || null;
+    }
+    return false;
+  }
+
   function maybeAutoUnlockSound(ev) {
-    if (!receivedStatusOnce || serverLocalAudio || userTouchedSound || soundEnabled) return;
+    if (nativePlaying || nativeLaunchPending || !receivedStatusOnce || serverLocalAudio || userTouchedSound || soundEnabled) return;
     if (!(window.AudioContext || window.webkitAudioContext)) return;
-    if (ev && ev.target && (ev.target === btnSound || (typeof btnSound.contains === 'function' && btnSound.contains(ev.target)))) {
+    if (ev && ev.target && (ev.target === btnSound || (typeof btnSound.contains === 'function' && btnSound.contains(ev.target)) || isNativeLaunchTarget(ev.target))) {
       return;
     }
     userTouchedSound = true;
@@ -2057,6 +2092,46 @@ html, body {
     return ready ? ready.key : null;
   }
 
+  function guardNativeBusy() {
+    if (!nativePlaying) return false;
+    const nameMap = buildTitleNameMap();
+    const label = nativePlaying.title_name || nameMap[nativePlaying.title] || nativePlaying.title || 'the game';
+    showToast('Close ' + label + ' native window first');
+    return true;
+  }
+
+  function currentNativeElapsedMs() {
+    if (!nativePlaying) return 0;
+    const serverMs = (nativePlaying.started_secs || 0) * 1000;
+    const wallMs = nativeStartedWallMs !== null ? Math.max(0, Date.now() - nativeStartedWallMs) : serverMs;
+    return Math.max(serverMs, wallMs);
+  }
+
+  function renderNativeClockReadout() {
+    if (!nativePlaying) return;
+    const elapsedStr = formatClock(currentNativeElapsedMs());
+    if (signalPath) {
+      signalPath.textContent = 'PID ' + nativePlaying.pid + ' · Elapsed ' + elapsedStr;
+    }
+    npClock.textContent = elapsedStr;
+  }
+
+  function syncNativeClockTimer() {
+    if (nativePlaying) {
+      nativeStartedWallMs = Date.now() - ((nativePlaying.started_secs || 0) * 1000);
+      renderNativeClockReadout();
+      if (!nativeClockTimer) {
+        nativeClockTimer = setInterval(renderNativeClockReadout, 1000);
+      }
+    } else {
+      if (nativeClockTimer) {
+        clearInterval(nativeClockTimer);
+        nativeClockTimer = null;
+      }
+      nativeStartedWallMs = null;
+    }
+  }
+
   // Disc Diagnostic / Native Window Active / 0-Disc SMPTE Signal Card
   function updateSignalCard() {
     if (!signalCard) return;
@@ -2067,7 +2142,6 @@ html, body {
       signalCard.classList.add('is-native');
       const nameMap = buildTitleNameMap();
       const titleName = nativePlaying.title_name || nameMap[nativePlaying.title] || nativePlaying.title || 'LEGO Game';
-      const elapsedStr = formatClock((nativePlaying.started_secs || 0) * 1000);
       if (signalTag) {
         signalTag.className = 'signal-tag native';
         signalTag.textContent = 'NATIVE WINDOW ACTIVE';
@@ -2076,9 +2150,7 @@ html, body {
       if (signalReason) {
         signalReason.textContent = 'Running in native host window for full host performance — LEGO TV broadcast is paused and will resume automatically when you close the game window.';
       }
-      if (signalPath) {
-        signalPath.textContent = 'PID ' + nativePlaying.pid + ' · Elapsed ' + elapsedStr;
-      }
+      renderNativeClockReadout();
       signalCard.classList.add('visible');
       return;
     }
@@ -2155,7 +2227,7 @@ html, body {
     const activeItem = nativePlaying
       ? findRosterItem(nativePlaying.title)
       : (activeNp ? findRosterItem(activeNp.title) : null);
-    const focusItem = inspected || activeItem;
+    const focusItem = nativePlaying ? activeItem : (inspected || activeItem);
 
     if (deckChannelBadge) {
       if (nativePlaying) {
@@ -2298,11 +2370,13 @@ html, body {
     tvNum.className = 'ch-num';
     tvNum.textContent = 'CH 00';
     const tvPip = document.createElement('span');
-    tvPip.className = 'ch-pip ' + (readyCount > 0 ? 'tv-live' : 'missing');
+    tvPip.className = 'ch-pip ' + (nativePlaying ? 'missing' : (readyCount > 0 ? 'tv-live' : 'missing'));
     const tvDot = document.createElement('span');
     tvDot.className = 'ch-pip-dot';
     const tvPipTxt = document.createElement('span');
-    tvPipTxt.textContent = readyCount > 0 ? (tvMode === 'script' ? 'AUTO' : tvMode.toUpperCase()) : 'IDLE';
+    tvPipTxt.textContent = nativePlaying
+      ? 'PAUSED'
+      : (readyCount > 0 ? (tvMode === 'script' ? 'AUTO' : tvMode.toUpperCase()) : 'IDLE');
     tvPip.append(tvDot, tvPipTxt);
     tvTop.append(tvNum, tvPip);
 
@@ -2324,6 +2398,7 @@ html, body {
 
     tvTile.append(tvTop, tvName, tvFoot, tvBar);
     tvTile.onclick = async () => {
+      if (guardNativeBusy()) return;
       inspectedTitleKey = null;
       updateSignalCard();
       renderDeckInspector();
@@ -2347,13 +2422,14 @@ html, body {
     for (const item of roster) {
       const tile = document.createElement('div');
       const isPlaying = item.key === activeTitle;
+      const isNative = Boolean(nativePlaying && nativePlaying.title === item.key);
       const isSelected = inspectedTitleKey === item.key;
       const isReady = item.status === 'ready';
       const isErr = item.status === 'wrapped' || item.status === 'mismatch' || item.status === 'error';
       const missingAudio = Array.isArray(item.audio_notes) && item.audio_notes.some(n => n.missing);
 
       tile.className = 'ch-tile'
-        + (isPlaying ? ' on-air' : '')
+        + ((isPlaying || isNative) ? ' on-air' : '')
         + (isSelected ? ' selected' : '')
         + (!isReady ? ' is-unavail' : '');
       tile.dataset.ch = String(item.index);
@@ -2366,12 +2442,12 @@ html, body {
       num.textContent = 'CH ' + padCh(item.index);
 
       const pip = document.createElement('span');
-      const pipCls = isPlaying ? 'live' : (isReady ? 'ready' : (isErr ? 'error' : 'missing'));
+      const pipCls = (isPlaying || isNative) ? 'live' : (isReady ? 'ready' : (isErr ? 'error' : 'missing'));
       pip.className = 'ch-pip ' + pipCls;
       const dot = document.createElement('span');
       dot.className = 'ch-pip-dot';
       const pipLbl = document.createElement('span');
-      pipLbl.textContent = isPlaying ? 'ON AIR' : (isReady ? 'READY' : item.status.toUpperCase());
+      pipLbl.textContent = isNative ? 'NATIVE' : (isPlaying ? 'ON AIR' : (isReady ? 'READY' : item.status.toUpperCase()));
       pip.append(dot, pipLbl);
       top.append(num, pip);
 
@@ -2418,6 +2494,7 @@ html, body {
 
       tile.append(top, name, foot, bar);
       tile.onclick = async () => {
+        if (guardNativeBusy()) return;
         inspectedTitleKey = item.key;
         setDeckTab('play');
         if (!isReady) {
@@ -2520,6 +2597,21 @@ html, body {
       : 'Tuning next channel…';
   }
 
+  function hasResumableBroadcast(st) {
+    if (st && st.now_playing) return true;
+    if (st && typeof st.playlist_len === 'number') return st.playlist_len > 0;
+    return Boolean(tvPlaylist && Array.isArray(tvPlaylist.entries) && tvPlaylist.entries.length > 0);
+  }
+
+  function resumeBrowserAudioAfterNative() {
+    if (!soundEnabled || nativePlaying) return;
+    restoreAudioGainNow();
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    if (!audioWs) connectAudioWs();
+  }
+
   function applyTvStatus(st) {
     if (!st || !st.ok) return;
     tvStatus = st;
@@ -2534,6 +2626,7 @@ html, body {
     const prevNative = nativePlaying;
     nativePlaying = st.native_playing || null;
     const exitedNative = Boolean(prevNative && !nativePlaying);
+    const canResumeBroadcast = hasResumableBroadcast(st);
     tvMode = st.mode || 'script';
     agentClaimed = Boolean(st.agent_claimed);
 
@@ -2570,24 +2663,30 @@ html, body {
         disconnectAudioWs();
         resetAudioPlayback(false);
       } else if (isInitialGeneration) {
-        if (!hasRenderedFrame && !isZeroDiscState()) {
+        if (!hasRenderedFrame && !isZeroDiscState() && canResumeBroadcast) {
           updateTuningOverlayText(st);
           tuningOverlay.classList.add('visible');
           scheduleFallbackFrameFetch(videoEpoch);
+        } else if (!canResumeBroadcast) {
+          clearFallbackFrameTimer();
+          tuningOverlay.classList.remove('visible');
         }
       } else {
         videoEpoch++;
         wsPointerLocked = false;
         hasRenderedFrame = false;
         if (wasm) wasm.video_reset();
-        if (exitedNative && soundEnabled && !audioWs) {
-          connectAudioWs();
-        }
         resetAudioPlayback(true);
-        if (!isZeroDiscState()) {
+        if (exitedNative) {
+          resumeBrowserAudioAfterNative();
+        }
+        if (!isZeroDiscState() && canResumeBroadcast) {
           updateTuningOverlayText(st);
           tuningOverlay.classList.add('visible');
           scheduleFallbackFrameFetch(videoEpoch);
+        } else {
+          clearFallbackFrameTimer();
+          tuningOverlay.classList.remove('visible');
         }
       }
     } else if (nativePlaying) {
@@ -2602,16 +2701,19 @@ html, body {
       wsPointerLocked = false;
       hasRenderedFrame = false;
       if (wasm) wasm.video_reset();
-      if (soundEnabled && !audioWs) {
-        connectAudioWs();
-      }
       resetAudioPlayback(true);
-      if (!isZeroDiscState()) {
+      resumeBrowserAudioAfterNative();
+      if (!isZeroDiscState() && canResumeBroadcast) {
         updateTuningOverlayText(st);
         tuningOverlay.classList.add('visible');
         scheduleFallbackFrameFetch(videoEpoch);
+      } else {
+        clearFallbackFrameTimer();
+        tuningOverlay.classList.remove('visible');
       }
     }
+
+    syncNativeClockTimer();
 
     // Clear stale human-mode telemetry when leaving Human back to Script
     if (prevMode !== tvMode && tvMode === 'script') {
@@ -2667,7 +2769,7 @@ html, body {
     const np = st.now_playing;
     if (nativePlaying) {
       npFlip.textContent = 'PID ' + nativePlaying.pid;
-      npClock.textContent = formatClock((nativePlaying.started_secs || 0) * 1000);
+      npClock.textContent = formatClock(currentNativeElapsedMs());
       npSource.textContent = '[native]';
       progressFill.style.width = '100%';
     } else if (np) {
@@ -2692,6 +2794,10 @@ html, body {
       upNextVal.textContent = '—';
     }
 
+    btnPrev.disabled = Boolean(nativePlaying);
+    btnNext.disabled = Boolean(nativePlaying);
+    btnShuffle.disabled = Boolean(nativePlaying);
+    btnPinShow.disabled = Boolean(nativePlaying);
     btnShuffle.classList.toggle('active', Boolean(st.shuffle));
     btnPinShow.classList.toggle('active', Boolean(st.cycle_paused));
     btnPinShow.textContent = st.cycle_paused ? 'Pinned' : 'Pin Show';
@@ -2729,7 +2835,7 @@ html, body {
       btns.className = 'title-row-btns';
 
       const bNative = document.createElement('button');
-      bNative.className = 'btn xs takeover';
+      bNative.className = 'btn xs takeover btn-native-launch';
       bNative.textContent = 'Native';
       bNative.title = 'Play Native (full host window): ' + (nameMap[key] || key);
       bNative.disabled = Boolean(nativePlaying);
@@ -2806,6 +2912,7 @@ html, body {
 
       li.append(top, sub);
       li.onclick = async () => {
+        if (guardNativeBusy()) return;
         inspectedTitleKey = entry.title;
         updateSignalCard();
         const res = await apiPost('/api/tv/tune', { index: entry.index, human: false, agent: false });
@@ -3057,20 +3164,22 @@ html, body {
   };
 
   async function launchNativeTitle(key, displayName) {
-    if (nativePlaying) {
-      showToast('Native window already running: ' + (nativePlaying.title_name || nativePlaying.title));
-      return;
-    }
+    if (guardNativeBusy() || nativeLaunchPending) return;
     const item = findRosterItem(key);
     if (!item || item.status !== 'ready') {
       showToast('Select a ready title to Play Native');
       return;
     }
     inspectedTitleKey = item.key;
-    const res = await apiPost('/api/tv/launch-native', { title: item.key, audio: true });
-    if (res && res.ok) {
-      applyTvStatus(res);
-      showToast('Launched Native Window: ' + (displayName || item.name));
+    nativeLaunchPending = true;
+    try {
+      const res = await apiPost('/api/tv/launch-native', { title: item.key, audio: true });
+      if (res && res.ok) {
+        applyTvStatus(res);
+        showToast('Launched Native Window: ' + (displayName || item.name));
+      }
+    } finally {
+      nativeLaunchPending = false;
     }
   }
 
@@ -3249,11 +3358,13 @@ html, body {
     if (tvMode !== 'human') {
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.code === 'Digit0') {
+        if (guardNativeBusy()) return;
         const ch0 = document.getElementById('epgCh00');
         if (ch0) ch0.click();
         return;
       }
       if (/^Digit[1-9]$/.test(ev.code)) {
+        if (guardNativeBusy()) return;
         const idx = parseInt(ev.code.slice(5), 10);
         const roster = buildEffectiveRoster();
         const item = roster.find(r => r.index === idx);
@@ -3281,8 +3392,8 @@ html, body {
         }
         return;
       }
-      if (ev.code === 'BracketLeft' || ev.code === 'ArrowLeft') { btnPrev.click(); return; }
-      if (ev.code === 'BracketRight' || ev.code === 'ArrowRight') { btnNext.click(); return; }
+      if (ev.code === 'BracketLeft' || ev.code === 'ArrowLeft') { if (guardNativeBusy()) return; btnPrev.click(); return; }
+      if (ev.code === 'BracketRight' || ev.code === 'ArrowRight') { if (guardNativeBusy()) return; btnNext.click(); return; }
       if (ev.code === 'KeyG') { btnGuide.click(); return; }
       if (ev.code === 'KeyA') { btnAgentPanel.click(); return; }
       if (ev.code === 'KeyF') { btnFullscreen.click(); return; }
@@ -3334,19 +3445,26 @@ html, body {
 
   // TV Channel Controls
   btnPrev.onclick = async () => {
+    if (guardNativeBusy()) return;
     const res = await apiPost('/api/tv/prev', {});
     if (res && res.ok) applyTvStatus(res);
   };
   btnNext.onclick = async () => {
+    if (guardNativeBusy()) return;
     const res = await apiPost('/api/tv/next', {});
     if (res && res.ok) applyTvStatus(res);
   };
-  upNextBox.onclick = () => btnNext.click();
+  upNextBox.onclick = () => {
+    if (guardNativeBusy()) return;
+    btnNext.click();
+  };
   btnShuffle.onclick = async () => {
+    if (guardNativeBusy()) return;
     const res = await apiPost('/api/tv/shuffle', {});
     if (res && res.ok) applyTvStatus(res);
   };
   btnPinShow.onclick = async () => {
+    if (guardNativeBusy()) return;
     const res = await apiPost('/api/tv/pause-cycle', {});
     if (res && res.ok) applyTvStatus(res);
   };

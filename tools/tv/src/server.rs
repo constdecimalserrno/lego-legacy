@@ -754,9 +754,6 @@ where
         ("GET", "/api/tv/playlist") => HttpResponse::json(200, state.playlist_json()),
         ("GET", "/api/tv/roster") => HttpResponse::json(200, state.roster_json()),
         ("POST", "/api/tv/next") => {
-            if let Some(conflict) = native_running_conflict(state) {
-                return conflict;
-            }
             if let Err(resp) =
                 call_supervisor_with(send_supervisor, |reply| SupervisorCmd::Next { reply })
             {
@@ -766,9 +763,6 @@ where
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/prev") => {
-            if let Some(conflict) = native_running_conflict(state) {
-                return conflict;
-            }
             if let Err(resp) =
                 call_supervisor_with(send_supervisor, |reply| SupervisorCmd::Prev { reply })
             {
@@ -778,9 +772,6 @@ where
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/tune") => {
-            if let Some(conflict) = native_running_conflict(state) {
-                return conflict;
-            }
             let obj = match parse_optional_json_object(&req.body) {
                 Ok(o) => o,
                 Err(resp) => return resp,
@@ -846,9 +837,6 @@ where
                 Some(JsonValue::Bool(b)) => *b,
                 Some(_) => return HttpResponse::error_json(400, "`audio` must be a boolean"),
             };
-            if let Some(conflict) = native_running_conflict(state) {
-                return conflict;
-            }
             let resolved = match state.read(|s| s.resolve_runnable_title(title)) {
                 Ok(t) => t,
                 Err(e) => return HttpResponse::error_json(404, &e),
@@ -866,14 +854,14 @@ where
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/takeover") => {
-            if let Some(conflict) = native_running_conflict(state) {
-                return conflict;
-            }
             // Capture generation before blocking child I/O and re-check under lock
             // so a concurrent channel switch or idle/mid-switch state cannot leave
             // TvState.mode out of sync with the child.
             let (gen_before, maybe_addr) = state.active_child();
             let Some(addr) = maybe_addr else {
+                if let Some(conflict) = native_running_conflict(state) {
+                    return conflict;
+                }
                 return HttpResponse::error_json(409, "no active game ready for takeover; retry");
             };
             if let Err(e) =
@@ -903,9 +891,6 @@ where
             HttpResponse::json(200, state.status_json_at(now_ms))
         }
         ("POST", "/api/tv/agent/claim") => {
-            if let Some(conflict) = native_running_conflict(state) {
-                return conflict;
-            }
             let (gen_before, needs_abort, maybe_addr) = state.read(|s| {
                 (
                     s.generation,
@@ -914,6 +899,9 @@ where
                 )
             });
             let Some(addr) = maybe_addr else {
+                if let Some(conflict) = native_running_conflict(state) {
+                    return conflict;
+                }
                 return HttpResponse::error_json(
                     409,
                     "no active game ready for agent claim; retry",
@@ -1852,8 +1840,9 @@ mod tests {
             Some(2)
         );
 
-        // 4. While native_playing is active, concurrent launch-native, tune, next, prev,
-        //    takeover, and agent/claim all return 409 Conflict.
+        // 4. While native_playing is active, supervisor returns 409 for launch-native/tune/next/prev
+        //    (so exited native processes can be reaped immediately without stale pre-check 409s),
+        //    and takeover/agent/claim return 409 because no active headless child exists.
         for (path, body) in [
             ("/api/tv/launch-native", &br#"{"title":"lego-racers"}"#[..]),
             ("/api/tv/tune", &br#"{"title":"lego-racers"}"#[..]),
@@ -1867,7 +1856,28 @@ mod tests {
                 &state,
                 &RealHttpTransport,
                 5_000,
-                |_| Err(HttpResponse::error_json(500, "unexpected supervisor call")),
+                |cmd| {
+                    match cmd {
+                        SupervisorCmd::LaunchNative { reply, .. } => {
+                            let _ = reply.send(Err((
+                                409,
+                                "native game `LEGO Racers` is already running; close it first"
+                                    .to_owned(),
+                            )));
+                        }
+                        SupervisorCmd::Next { reply }
+                        | SupervisorCmd::Prev { reply }
+                        | SupervisorCmd::Tune { reply, .. } => {
+                            let _ = reply
+                                .send(Err("native game `LEGO Racers` is running; close it first"
+                                    .to_owned()));
+                        }
+                        _ => {
+                            return Err(HttpResponse::error_json(500, "unexpected supervisor call"))
+                        }
+                    }
+                    Ok(())
+                },
             ))?;
             assert_eq!(
                 code, 409,

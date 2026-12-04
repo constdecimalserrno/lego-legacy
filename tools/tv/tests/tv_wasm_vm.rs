@@ -1022,7 +1022,7 @@ function makeMockElement(id, tag, initialClasses) {
     },
     getBoundingClientRect() { return { left: 0, top: 0, width: el.width, height: el.height }; },
     focus() {},
-    click() { if (typeof el.onclick === 'function') el.onclick(); },
+    click() { if (el.disabled) return; if (typeof el.onclick === 'function') el.onclick(); },
     append(...nodes) { for (const n of nodes) { children.push(n); n.parentNode = el; } },
     appendChild(n) { children.push(n); n.parentNode = el; return n; },
     replaceWith(replacement) {
@@ -1073,6 +1073,8 @@ function createBrowserEnv(opts) {
   const fetchPosts = [];
   const windowListeners = new Map();
   let createdWebGpu = null;
+  let createdAudioCtx = null;
+  let createdGainNode = null;
   let resolveDeviceLost = null;
   let adapterAvailable = Boolean(opts.webgpu);
   let throwOnWriteTexture = Boolean(opts.throwOnWriteTexture);
@@ -1155,6 +1157,47 @@ function createBrowserEnv(opts) {
       this.data = data;
       this.width = w;
       this.height = h;
+    }
+  }
+
+  class MockAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.currentTime = 0;
+      this.destination = { _kind: 'dest' };
+      this.resumeCalls = 0;
+      createdAudioCtx = this;
+    }
+    resume() {
+      this.resumeCalls++;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    createGain() {
+      const gainParam = {
+        value: 1,
+        ramps: [],
+        cancelScheduledValues() {},
+        setValueAtTime(v) { this.value = v; },
+        linearRampToValueAtTime(v) { this.value = v; this.ramps.push(v); },
+        setTargetAtTime(v) { this.value = v; }
+      };
+      const node = { gain: gainParam, connect() {} };
+      createdGainNode = node;
+      return node;
+    }
+    createBuffer(channels, frames, rate) {
+      return { channels, frames, rate, copyToChannel() {} };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null,
+        connect() {},
+        start() {},
+        stop() { if (typeof this.onended === 'function') this.onended(); },
+        disconnect() {}
+      };
     }
   }
 
@@ -1260,11 +1303,13 @@ function createBrowserEnv(opts) {
       addEventListener() {}
     },
     window: {
+      AudioContext: MockAudioContext,
       addEventListener(type, fn) {
         if (!windowListeners.has(type)) windowListeners.set(type, []);
         windowListeners.get(type).push(fn);
       }
     },
+    Date: { now() { return nowMs; } },
     location: { protocol: 'http:', host: '127.0.0.1:8080' },
     navigator: { gpu: gpuMock },
     GPUTextureUsage: { COPY_DST: 0x02, TEXTURE_BINDING: 0x04 },
@@ -1301,6 +1346,9 @@ function createBrowserEnv(opts) {
     // Test helpers
     getElement(id) { return elements.get(id); },
     getVideoWs() { return wsSockets.find(s => s.url.includes('/api/stream')); },
+    getAudioWsSockets() { return wsSockets.filter(s => s.url.includes('/api/audio')); },
+    getAudioCtx() { return createdAudioCtx; },
+    getGainNode() { return createdGainNode; },
     getSse() { return sseSources[0]; },
     getGpu() { return createdWebGpu; },
     getFetchCalls() { return fetchCalls; },
@@ -1340,7 +1388,7 @@ function createBrowserEnv(opts) {
 
 function runTvScriptInEnv(env) {
   const argNames = [
-    'document', 'window', 'location', 'navigator', 'GPUTextureUsage', 'getComputedStyle',
+    'document', 'window', 'Date', 'location', 'navigator', 'GPUTextureUsage', 'getComputedStyle',
     'localStorage', 'performance', 'requestAnimationFrame', 'setTimeout', 'clearTimeout',
     'setInterval', 'clearInterval', 'fetch', 'WebSocket', 'EventSource', 'ImageData',
     'WebAssembly'
@@ -1536,14 +1584,36 @@ async function runTests() {
   });
   assertTrue(plainWPrevented, 'normal gameplay KeyW must be prevented and forwarded in Human mode');
 
-  // === Scenario 6: Play Native button posts /api/tv/launch-native & SSE native_playing UI lifecycle ===
+  // === Scenario 6: Play Native button posts /api/tv/launch-native, WebAudio pause/restore, live clock, EPG badges & 0-route exit ===
   const btnPlayNative = envDeck.getElement('btnPlayNative');
   const btnPlayFree = envDeck.getElement('btnPlayFree');
   const btnTakeover = envDeck.getElement('btnTakeover');
   const btnAgentStage = envDeck.getElement('btnAgentStage');
+  const btnPrev = envDeck.getElement('btnPrev');
+  const btnNext = envDeck.getElement('btnNext');
+  const btnShuffle = envDeck.getElement('btnShuffle');
+  const btnPinShow = envDeck.getElement('btnPinShow');
+  const btnSound = envDeck.getElement('btnSound');
   assertTrue(btnPlayNative !== null, 'btnPlayNative element exists');
   assertTrue(!btnPlayNative.disabled, 'btnPlayNative enabled when ready title active');
 
+  // Enable browser WebAudio and simulate an active audio packet so gain ramps down when native starts.
+  btnSound.click();
+  await flushMicrotasks();
+  assertEq(envDeck.getAudioWsSockets().length, 1, 'enabling sound opens one /api/audio WS');
+  const audioWsBefore = envDeck.getAudioWsSockets()[0];
+  assertTrue(envDeck.getGainNode() !== null, 'AudioContext gainNode created');
+  assertEq(envDeck.getGainNode().gain.value, 0.8, 'initial gain matches 80% slider');
+  // Feed a valid 1-frame stereo audio WS packet (seq=1, rate=22050, 2 i16 samples) so activeAudioSources is non-empty.
+  const pkt = new Uint8Array(12);
+  new DataView(pkt.buffer).setUint32(0, 1, true);
+  new DataView(pkt.buffer).setUint32(4, 22050, true);
+  new DataView(pkt.buffer).setInt16(8, 1000, true);
+  new DataView(pkt.buffer).setInt16(10, -1000, true);
+  audioWsBefore.onmessage({ data: pkt.buffer });
+
+  // Pointerdown on btnPlayNative must not crash or unlock extra audio; clicking posts /api/tv/launch-native.
+  envDeck.dispatchWindowEvent('pointerdown', { target: btnPlayNative });
   btnPlayNative.click();
   await flushMicrotasks();
   const nativePost = envDeck.getFetchPosts().find(p => p.url === '/api/tv/launch-native');
@@ -1551,15 +1621,17 @@ async function runTests() {
   assertEq(nativePost.body.title, 'legoland', 'launch-native posts active ready title');
   assertEq(nativePost.body.audio, true, 'launch-native posts audio: true');
 
-  // SSE delivers active native_playing: hides tuningOverlay, shows native signal card, disables buttons.
+  // SSE delivers active native_playing: hides tuningOverlay, shows native signal card, disables buttons, closes /api/audio.
   envDeck.getSse().emit('tv', {
     ok: true,
     generation: 2,
     mode: 'script',
     local_audio: true,
+    playlist_len: 1,
     now_playing: null,
     native_playing: { title: 'legoland', title_name: 'LEGOLAND', pid: 4321, started_secs: 65 }
   });
+  assertTrue(audioWsBefore.closed, 'native_playing disconnects active /api/audio WS');
   assertTrue(!envDeck.getElement('tuningOverlay').classList.contains('visible'), 'native_playing hides tuningOverlay');
   assertTrue(envDeck.getElement('signalCard').classList.contains('visible'), 'native_playing shows signalCard');
   assertTrue(envDeck.getElement('signalCard').classList.contains('is-native'), 'native_playing applies .is-native styling');
@@ -1567,29 +1639,88 @@ async function runTests() {
   assertTrue(envDeck.getElement('modePill').className.includes('mode-native'), 'modePill uses mode-native class');
   assertEq(envDeck.getElement('signalTitle').textContent, 'LEGOLAND', 'native signal card shows title name');
   assertTrue(envDeck.getElement('signalPath').textContent.includes('4321'), 'native signal card shows PID');
-  assertTrue(envDeck.getElement('signalPath').textContent.includes('01:05'), 'native signal card shows elapsed clock');
+  assertTrue(envDeck.getElement('signalPath').textContent.includes('01:05'), 'native signal card shows initial elapsed clock');
   assertTrue(btnPlayNative.disabled, 'btnPlayNative disabled while native window active');
   assertTrue(btnPlayFree.disabled, 'btnPlayFree disabled while native window active');
   assertTrue(btnTakeover.disabled, 'btnTakeover disabled while native window active');
   assertTrue(btnAgentStage.disabled, 'btnAgentStage disabled while native window active');
+  assertTrue(btnPrev.disabled && btnNext.disabled && btnShuffle.disabled && btnPinShow.disabled, 'transport buttons disabled during native_playing');
 
-  // SSE clears native_playing when game closes: hides native card, shows tuningOverlay, restores controls.
+  // Verify CH 00 shows PAUSED and CH 07 (LEGOLAND) shows NATIVE.
+  assertEq(rail.children[0].children[0].children[1].children[1].textContent, 'PAUSED', 'CH 00 pip shows PAUSED during native');
+  assertEq(rail.children[7].children[0].children[1].children[1].textContent, 'NATIVE', 'running native title tile shows NATIVE');
+
+  // Browser WebAudio MUST NOT connect/reconnect during native_playing even if toggled or retried.
+  const audioCountDuringNative = envDeck.getAudioWsSockets().length;
+  btnSound.click(); // disable
+  await flushMicrotasks();
+  btnSound.click(); // re-enable while native active -> must NOT open /api/audio yet
+  await flushMicrotasks();
+  assertEq(envDeck.getAudioWsSockets().length, audioCountDuringNative, 'WebAudio must not open /api/audio while native_playing is active');
+
+  // Live 1s elapsed clock ticks forward while native_playing is active.
+  envDeck.advanceTime(2000);
+  assertTrue(envDeck.getElement('signalPath').textContent.includes('01:07'), 'native signal card elapsed clock ticks live');
+  assertEq(envDeck.getElement('npClock').textContent, '01:07', 'deck npClock ticks live during native');
+
+  // Simulate gain having been ramped to 0.0001 on pause, then SSE clears native_playing:
+  // gain MUST restore to slider volume (0.8) and /api/audio WS MUST reconnect!
+  envDeck.getGainNode().gain.value = 0.0001;
+  envDeck.getAudioCtx().state = 'suspended';
   envDeck.getSse().emit('tv', {
     ok: true,
     generation: 3,
     mode: 'script',
     local_audio: true,
+    playlist_len: 1,
     now_playing: { title: 'legoland', title_name: 'LEGOLAND', route: 'intro', flips: 1, max_flip: 100, declared_ms: 50 },
     native_playing: null
   });
   assertTrue(!envDeck.getElement('signalCard').classList.contains('visible'), 'clearing native_playing hides signalCard');
   assertTrue(!envDeck.getElement('signalCard').classList.contains('is-native'), 'clearing native_playing removes .is-native');
-  assertTrue(envDeck.getElement('tuningOverlay').classList.contains('visible'), 'clearing native_playing shows tuningOverlay until resumed frame arrives');
+  assertTrue(envDeck.getElement('tuningOverlay').classList.contains('visible'), 'clearing native_playing with playlist shows tuningOverlay until resumed frame arrives');
   assertEq(envDeck.getElement('modeLabel').textContent, 'SCRIPT', 'modeLabel restores SCRIPT');
+  assertEq(envDeck.getGainNode().gain.value, 0.8, 'gainNode.gain restores to slider volume (0.8) after exiting native_playing');
+  assertEq(envDeck.getAudioWsSockets().length, audioCountDuringNative + 1, '/api/audio WS reconnects after exiting native_playing');
   assertTrue(!btnPlayNative.disabled, 'btnPlayNative re-enabled after native exit');
   assertTrue(!btnPlayFree.disabled, 'btnPlayFree re-enabled after native exit');
   assertTrue(!btnTakeover.disabled, 'btnTakeover re-enabled after native exit');
   assertTrue(!btnAgentStage.disabled, 'btnAgentStage re-enabled after native exit');
+  assertTrue(!btnPrev.disabled && !btnNext.disabled && !btnShuffle.disabled && !btnPinShow.disabled, 'transport buttons re-enabled after native exit');
+
+  // Verify 0-route ready title exiting native_playing does NOT leave tuningOverlay stuck visible.
+  const envZeroRoute = createBrowserEnv({
+    webgpu: false,
+    statusPayload: {
+      ok: true,
+      generation: 1,
+      mode: 'script',
+      playlist_len: 0,
+      runnable_titles: ['lego-alpha-team'],
+      now_playing: null,
+      native_playing: { title: 'lego-alpha-team', title_name: 'LEGO Alpha Team', pid: 5555, started_secs: 10 }
+    },
+    playlistPayload: {
+      ok: true,
+      playlist_len: 0,
+      runnable_titles: ['lego-alpha-team'],
+      entries: [],
+      roster: sampleRoster
+    }
+  });
+  runTvScriptInEnv(envZeroRoute);
+  await flushMicrotasks();
+  assertTrue(!envZeroRoute.getElement('tuningOverlay').classList.contains('visible'), '0-route native hides tuningOverlay');
+  envZeroRoute.getSse().emit('tv', {
+    ok: true,
+    generation: 2,
+    mode: 'script',
+    playlist_len: 0,
+    runnable_titles: ['lego-alpha-team'],
+    now_playing: null,
+    native_playing: null
+  });
+  assertTrue(!envZeroRoute.getElement('tuningOverlay').classList.contains('visible'), '0-route title exiting native must NOT leave tuningOverlay stuck visible');
 }
 
 let testErr = null;

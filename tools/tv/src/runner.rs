@@ -1,7 +1,9 @@
 //! Child process supervisor, ephemeral `--data-root` lifecycle, and atomic
 //! session registry for `lego-tv` (#461, #474).
 
-use crate::playlist::{build_playlist, BuiltPlaylist, PlaylistConfig, RouteSource};
+use crate::playlist::{
+    binary_available_in, build_playlist, BuiltPlaylist, PlaylistConfig, RouteSource,
+};
 use crate::proxy::{
     apply_child_mode_effect_via, child_get_json_via, child_post_json, ChildHttpTransport,
     RealHttpTransport,
@@ -293,6 +295,12 @@ impl NativeChildLauncher {
         Self {
             inner: Some(Arc::new(f)),
         }
+    }
+
+    /// Returns `true` when a custom callback launcher is configured.
+    #[must_use]
+    pub const fn is_custom(&self) -> bool {
+        self.inner.is_some()
     }
 
     /// Build the native host-window [`Command`] for `spec`.
@@ -765,7 +773,7 @@ impl ManagedNativeChild {
             return;
         }
         self.stopped = true;
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -808,6 +816,15 @@ pub trait SupervisorBackend: ChildHttpTransport {
         ephemeral_data_root: bool,
         stop: &AtomicBool,
     ) -> Result<Self::Child, String>;
+
+    /// Verify that a native host binary for `title_key` is available before
+    /// stopping the active headless broadcast (#500).
+    ///
+    /// # Errors
+    /// Returns an error if the native binary is missing or cannot be located.
+    fn native_binary_available(&self, _title_key: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Spawn one native host-window game for `title_key` (#500).
     ///
@@ -871,6 +888,22 @@ impl SupervisorBackend for RealSupervisorBackend {
         stop: &AtomicBool,
     ) -> Result<Self::Child, String> {
         ManagedChild::spawn(title_key, route, ephemeral_data_root, &self.config, stop)
+    }
+
+    fn native_binary_available(&self, title_key: &str) -> Result<(), String> {
+        if self.config.native_launcher.is_custom() {
+            return Ok(());
+        }
+        let resolved = resolve_title_binary(title_key);
+        if resolved.is_file() {
+            return Ok(());
+        }
+        if binary_available_in(title_key, None, std::env::var_os("PATH").as_deref()) {
+            return Ok(());
+        }
+        Err(format!(
+            "native title binary `{title_key}` not found (checked beside executable, play-kit/, target/release/, and PATH)"
+        ))
     }
 
     fn spawn_native_child(
@@ -1370,12 +1403,31 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         }
     }
 
+    /// Poll any active native process for exit and clear native state immediately
+    /// when it has terminated so incoming commands never see a stale `409` (#500).
+    fn reap_exited_native(&mut self) -> bool {
+        let exited = self
+            .native
+            .as_mut()
+            .is_some_and(|native| native.child.try_wait());
+        if exited {
+            if let Some(mut finished_native) = self.native.take() {
+                finished_native.child.stop();
+            }
+            self.state.write(TvState::clear_native);
+            true
+        } else {
+            false
+        }
+    }
+
     fn launch_native(
         &mut self,
         title: &str,
         audio: bool,
         now_ms: u64,
     ) -> Result<(), (u16, String)> {
+        self.reap_exited_native();
         if let Some(native) = &self.native {
             return Err((
                 409,
@@ -1390,6 +1442,12 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
             .read(|s| s.resolve_runnable_title(title))
             .map_err(|e| (404, e))?;
 
+        // Verify native binary availability BEFORE stopping the live headless
+        // broadcast so a missing binary never disrupts active playback.
+        self.backend
+            .native_binary_available(&resolved.key)
+            .map_err(|e| (500, e))?;
+
         // Stop any active headless broadcast child first so the native game gets
         // 100% of host CPU/GPU and zero competing background audio.
         self.state.write(TvState::clear_active_child);
@@ -1397,16 +1455,23 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
             prev.child.stop();
         }
 
-        let child = self
-            .backend
-            .spawn_native_child(&resolved.key, audio)
-            .map_err(|e| (500, e))?;
+        let child = match self.backend.spawn_native_child(&resolved.key, audio) {
+            Ok(child) => child,
+            Err(e) => {
+                // If playlist is empty, clear stale `now_playing` & mode right
+                // away instead of leaving a dead Human/Agent segment behind.
+                if self.state.read(|s| s.playlist.is_empty()) {
+                    self.state.write(|s| {
+                        s.on_child_exit();
+                        s.now_playing = None;
+                    });
+                }
+                return Err((500, e));
+            }
+        };
         let pid = child.pid();
         self.state
             .write(|s| s.begin_native(&resolved.key, &resolved.name, pid, now_ms));
-        if let Err(e) = self.backend.update_session_title(&resolved.key) {
-            eprintln!("lego-tv: warning: failed to update session registry: {e}");
-        }
         self.native = Some(ActiveNative {
             child,
             title_name: resolved.name,
@@ -1422,6 +1487,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
         match cmd {
             SupervisorCmd::Shutdown => false,
             SupervisorCmd::Next { reply } => {
+                self.reap_exited_native();
                 if let Some(native) = &self.native {
                     let _ = reply.send(Err(format!(
                         "native game `{}` is running; close it first",
@@ -1450,6 +1516,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 true
             }
             SupervisorCmd::Prev { reply } => {
+                self.reap_exited_native();
                 if let Some(native) = &self.native {
                     let _ = reply.send(Err(format!(
                         "native game `{}` is running; close it first",
@@ -1478,6 +1545,7 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 human,
                 reply,
             } => {
+                self.reap_exited_native();
                 if let Some(native) = &self.native {
                     let _ = reply.send(Err(format!(
                         "native game `{}` is running; close it first",
@@ -1521,25 +1589,8 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
 
         // While a native host-window game is running, pause headless broadcast
         // cycling until the native process exits (#500).
-        if let Some(native) = self.native.as_mut() {
-            if !native.child.try_wait() {
-                return;
-            }
-            if let Some(mut finished_native) = self.native.take() {
-                finished_native.child.stop();
-            }
-            self.state.write(TvState::clear_native);
-            let (playlist_len, cycle_paused, cur_idx) = self
-                .state
-                .read(|s| (s.playlist.len(), s.cycle_paused, s.channel_index));
-            if playlist_len > 0 && cycle_paused {
-                let target = cur_idx % playlist_len;
-                if let Err(e) = self.switch_to_index(target, ChildModeEffect::None, now_ms) {
-                    eprintln!("lego-tv: resume after native failed: {e}");
-                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                }
-                return;
-            }
+        if self.native.is_some() && !self.reap_exited_native() {
+            return;
         }
 
         // Enforce `--agent-idle-secs`.
@@ -1588,9 +1639,9 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                 }
             }
         } else {
-            let (playlist_len, mode, cycle_paused) = self
+            let (playlist_len, mode, cycle_paused, cur_idx) = self
                 .state
-                .read(|s| (s.playlist.len(), s.mode, s.cycle_paused));
+                .read(|s| (s.playlist.len(), s.mode, s.cycle_paused, s.channel_index));
             if playlist_len > 0 {
                 if mode != TvMode::Script {
                     // No active child remains (e.g. a failed Human/Agent tune or channel
@@ -1598,9 +1649,44 @@ impl<B: SupervisorBackend> SupervisorEngine<B> {
                     // Restore Script mode so auto-recovery resumes instead of sticking in 503.
                     self.state.write(TvState::on_child_exit);
                 }
-                if !cycle_paused {
-                    should_advance = true;
+                if cycle_paused {
+                    // `cycle_paused` pins the current show rather than leaving the TV
+                    // dead on 503 with zero active child (e.g. after a failed native
+                    // spawn or post-native resume). Restart `cur_idx` with backoff (#500).
+                    if !self.stop.load(Ordering::Relaxed) {
+                        if let Some(until_ms) = self.backoff_until_ms {
+                            if now_ms < until_ms {
+                                return;
+                            }
+                            self.backoff_until_ms = None;
+                        }
+                        if self.consecutive_failures >= playlist_len {
+                            self.backoff_until_ms =
+                                Some(now_ms.saturating_add(SPAWN_FAILURE_BACKOFF_MS));
+                            self.consecutive_failures = 0;
+                            return;
+                        }
+                        let target = cur_idx % playlist_len;
+                        match self.switch_to_index(target, ChildModeEffect::None, now_ms) {
+                            Ok(()) => {
+                                self.consecutive_failures = 0;
+                                self.backoff_until_ms = None;
+                            }
+                            Err(e) => {
+                                eprintln!("lego-tv: pinned segment {target} restart failed: {e}");
+                                self.consecutive_failures =
+                                    self.consecutive_failures.saturating_add(1);
+                            }
+                        }
+                    }
+                    return;
                 }
+                should_advance = true;
+            } else if mode != TvMode::Script || self.state.read(|s| s.now_playing.is_some()) {
+                self.state.write(|s| {
+                    s.on_child_exit();
+                    s.now_playing = None;
+                });
             }
         }
 
@@ -2390,6 +2476,218 @@ mod tests {
         assert!(state.read(|s| s.native_playing.is_none()));
         assert_eq!(engine.backend().headless_spawns, 2);
         assert!(state.active_child().1.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn launch_native_reaps_exited_before_cmd_preserves_broadcast_on_missing_bin_and_recovers_pinned(
+    ) -> Result<(), String> {
+        use crate::playlist::{PlaylistEntry, RunnableTitle};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct StubChild {
+            addr: SocketAddr,
+            stopped: Arc<AtomicBool>,
+        }
+        impl ChildHandle for StubChild {
+            fn control_addr(&self) -> SocketAddr {
+                self.addr
+            }
+            fn try_exited(&mut self) -> bool {
+                self.stopped.load(Ordering::Relaxed)
+            }
+            fn stop(&mut self) {
+                self.stopped.store(true, Ordering::Relaxed);
+            }
+        }
+        struct StubNative {
+            pid: u32,
+            exited: Arc<AtomicBool>,
+        }
+        impl NativeChildHandle for StubNative {
+            fn pid(&self) -> u32 {
+                self.pid
+            }
+            fn try_wait(&mut self) -> bool {
+                self.exited.load(Ordering::Relaxed)
+            }
+            fn stop(&mut self) {
+                self.exited.store(true, Ordering::Relaxed);
+            }
+        }
+        struct EdgeBackend {
+            next_port: u16,
+            headless_spawns: usize,
+            last_headless_stopped: Option<Arc<AtomicBool>>,
+            binary_ok: bool,
+            fail_native_spawn: bool,
+            session_updates: Vec<String>,
+            native_exited: Arc<AtomicBool>,
+        }
+        impl ChildHttpTransport for EdgeBackend {
+            type Stream = io::Cursor<Vec<u8>>;
+            fn exchange(
+                &self,
+                _addr: SocketAddr,
+                _request_wire: &[u8],
+                _timeout: Duration,
+            ) -> Result<Self::Stream, String> {
+                let body =
+                    r#"{"ok":true,"flip":5,"route_active":true,"declared_ms":50,"finished":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                Ok(io::Cursor::new(resp.into_bytes()))
+            }
+        }
+        impl SupervisorBackend for EdgeBackend {
+            type Child = StubChild;
+            type NativeChild = StubNative;
+            fn spawn_child(
+                &mut self,
+                _title_key: &str,
+                _route: Option<&RouteSource>,
+                _ephemeral_data_root: bool,
+                _stop: &AtomicBool,
+            ) -> Result<Self::Child, String> {
+                self.headless_spawns += 1;
+                let port = self.next_port;
+                self.next_port = self.next_port.saturating_add(1);
+                let stopped = Arc::new(AtomicBool::new(false));
+                self.last_headless_stopped = Some(Arc::clone(&stopped));
+                Ok(StubChild {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    stopped,
+                })
+            }
+            fn native_binary_available(&self, title_key: &str) -> Result<(), String> {
+                if self.binary_ok {
+                    Ok(())
+                } else {
+                    Err(format!("missing binary `{title_key}`"))
+                }
+            }
+            fn spawn_native_child(
+                &mut self,
+                _title_key: &str,
+                _audio: bool,
+            ) -> Result<Self::NativeChild, String> {
+                if self.fail_native_spawn {
+                    return Err("simulated spawn_native_child error".to_owned());
+                }
+                self.native_exited.store(false, Ordering::Relaxed);
+                Ok(StubNative {
+                    pid: 8888,
+                    exited: Arc::clone(&self.native_exited),
+                })
+            }
+            fn refresh_playlist(&mut self) -> Result<BuiltPlaylist, String> {
+                Err("unused".to_owned())
+            }
+            fn update_session_title(&mut self, title_key: &str) -> Result<(), String> {
+                self.session_updates.push(title_key.to_owned());
+                Ok(())
+            }
+        }
+
+        let entries = vec![PlaylistEntry {
+            title_key: "lego-racers".to_owned(),
+            title_name: "LEGO Racers".to_owned(),
+            route_name: "first-race".to_owned(),
+            source: RouteSource::Bundled(""),
+            max_flip: 100,
+            events: 2,
+        }];
+        let titles = vec![RunnableTitle {
+            key: "lego-racers".to_owned(),
+            name: "LEGO Racers".to_owned(),
+        }];
+        let state = SharedState::new(TvState::new(entries, titles, false, 300));
+        let stop = Arc::new(AtomicBool::new(false));
+        let native_exited = Arc::new(AtomicBool::new(false));
+        let backend = EdgeBackend {
+            next_port: 44_000,
+            headless_spawns: 0,
+            last_headless_stopped: None,
+            binary_ok: false,
+            fail_native_spawn: false,
+            session_updates: Vec::new(),
+            native_exited: Arc::clone(&native_exited),
+        };
+        let mut engine =
+            SupervisorEngine::new(backend, state.clone(), stop, Duration::from_secs(8), None);
+        engine.start_initial(1_000);
+        let initial_stopped = engine
+            .backend()
+            .last_headless_stopped
+            .clone()
+            .ok_or("missing initial child")?;
+        assert_eq!(engine.backend().session_updates.len(), 1);
+
+        // 1. Missing native binary returns 500 WITHOUT killing the live headless broadcast.
+        let (tx, rx) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::LaunchNative {
+                title: "racers".to_owned(),
+                audio: true,
+                reply: tx,
+            },
+            1_500,
+        );
+        assert_eq!(
+            rx.recv().map_err(|e| e.to_string())?.err().map(|(c, _)| c),
+            Some(500)
+        );
+        assert!(!initial_stopped.load(Ordering::Relaxed));
+        assert!(state.active_child().1.is_some());
+
+        // 2. Launch native does NOT overwrite SessionRegistry with non-controllable native title.
+        engine.backend_mut().binary_ok = true;
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::LaunchNative {
+                title: "racers".to_owned(),
+                audio: true,
+                reply: tx2,
+            },
+            2_000,
+        );
+        rx2.recv().map_err(|e| e.to_string())?.map_err(|(_, m)| m)?;
+        assert_eq!(engine.backend().session_updates.len(), 1);
+
+        // 3. When native exits, incoming command IMMEDIATELY reaps it before checking 409 (no tick needed).
+        native_exited.store(true, Ordering::Relaxed);
+        let (tx3, rx3) = mpsc::sync_channel(1);
+        engine.handle_cmd(SupervisorCmd::Next { reply: tx3 }, 2_010);
+        rx3.recv().map_err(|e| e.to_string())??;
+        assert!(state.read(|s| s.native_playing.is_none()));
+        assert!(state.active_child().1.is_some());
+
+        // 4. Under `cycle_paused = true`, a failed `spawn_native_child` recovers on next `tick()`
+        //    instead of deadlocking on 503 with zero active child.
+        state.write(|s| s.set_cycle_paused(Some(true)));
+        engine.backend_mut().fail_native_spawn = true;
+        let (tx4, rx4) = mpsc::sync_channel(1);
+        engine.handle_cmd(
+            SupervisorCmd::LaunchNative {
+                title: "racers".to_owned(),
+                audio: true,
+                reply: tx4,
+            },
+            3_000,
+        );
+        assert_eq!(
+            rx4.recv().map_err(|e| e.to_string())?.err().map(|(c, _)| c),
+            Some(500)
+        );
+        assert!(state.active_child().1.is_none());
+
+        engine.tick(3_100);
+        assert!(
+            state.active_child().1.is_some(),
+            "pinned show must restart on next tick after failed native spawn"
+        );
         Ok(())
     }
 }
